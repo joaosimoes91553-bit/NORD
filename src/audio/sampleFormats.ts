@@ -1,0 +1,1120 @@
+import { readFileSlice } from '../utils/ns4Inspector';
+import { OrganParams, PianoParams, SynthParams } from '../types/synth';
+import {
+  NORD_SAMPLE_RATE,
+  NpnoRuntimeBank,
+  createNpnoRuntimeBank,
+  getOrDecodeNpnoStroke,
+  prewarmNpnoAnchorStrokes,
+} from './nordNpnoDecoder';
+import {
+  NsmpRuntimeBank,
+  createNsmpRuntimeBank,
+  getOrDecodeNsmpStroke,
+} from './nordNsmpDecoder';
+
+export type SampleFormatType =
+  | 'sf2'
+  | 'sf3'
+  | 'sfz'
+  | 'npno'
+  | 'nsmp'
+  | 'nsmp3'
+  | 'nsmp4'
+  | 'audio';
+
+export interface SampleZoneSpec {
+  id: string;
+  loKey: number;
+  hiKey: number;
+  loVel: number;
+  hiVel: number;
+  rootKey: number;
+  tuneCents: number;
+  gain: number;
+  pan: number;
+  loopMode: 'none' | 'continuous' | 'sustain';
+  loopStartSec?: number;
+  loopEndSec?: number;
+  attackSec: number;
+  decaySec: number;
+  sustainLevel: number;
+  releaseSec: number;
+  loadBuffer: (ctx: BaseAudioContext) => Promise<AudioBuffer | null>;
+}
+
+export interface ParsedInstrumentPreset {
+  id: string;
+  name: string;
+  presetName: string;
+  bankLabel?: string;
+  format: SampleFormatType;
+  fileName: string;
+  isPlayableSample: boolean;
+  zones: SampleZoneSpec[];
+  npnoBank?: NpnoRuntimeBank;
+  nsmpBank?: NsmpRuntimeBank;
+  nordFallbackHint?: {
+    category: 'piano' | 'organ' | 'synth';
+    pianoModel?: PianoParams['model'];
+    organModel?: OrganParams['model'];
+    synthPreset?: Partial<SynthParams>;
+  };
+}
+
+export function createNsmpPresetFromBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): ParsedInstrumentPreset {
+  const bank = createNsmpRuntimeBank(buffer);
+  const lower = fileName.toLowerCase();
+  const format: SampleFormatType = lower.endsWith('.nsmp4')
+    ? 'nsmp4'
+    : lower.endsWith('.nsmp3')
+      ? 'nsmp3'
+      : 'nsmp';
+  const cleanTitle = bank.index.name || fileName.replace(/\.(nsmp4|nsmp3|nsmp)$/i, '').trim();
+
+  const zones: SampleZoneSpec[] = bank.index.zones.map((z, idx) => {
+    return {
+      id: `nsmp-${idx}`,
+      loKey: z.lowKey,
+      hiKey: z.highKey,
+      loVel: z.velMin,
+      hiVel: z.velMax,
+      rootKey: z.rootKey,
+      tuneCents: z.detuneCents,
+      gain: z.gainLinear,
+      pan: 0,
+      loopMode: z.hasLoop ? 'continuous' : 'none',
+      loopStartSec: z.hasLoop ? 0 : undefined,
+      loopEndSec: z.hasLoop ? 1.5 : undefined,
+      attackSec: 0.005,
+      decaySec: 1.2,
+      sustainLevel: 0.9,
+      releaseSec: 0.3,
+      loadBuffer: async (audioCtx: BaseAudioContext) => {
+        const reg = getOrDecodeNsmpStroke(bank, z.strokeIndex, audioCtx);
+        return reg.buffer;
+      },
+    };
+  });
+
+  return {
+    id: `${idPrefix}:${format}:${cleanTitle}`,
+    name: cleanTitle,
+    presetName: `${cleanTitle} (${bank.index.layout})`,
+    bankLabel: `Nord Sample Library (${bank.index.layout})`,
+    format,
+    fileName,
+    isPlayableSample: zones.length > 0,
+    zones,
+    nsmpBank: bank,
+  };
+}
+
+export async function parseNsmpFile(
+  file: File,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): Promise<ParsedInstrumentPreset> {
+  const buffer = await file.arrayBuffer();
+  return createNsmpPresetFromBuffer(buffer, file.name, idPrefix, ctx);
+}
+
+export async function parseNpnoFile(
+  file: File,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): Promise<ParsedInstrumentPreset> {
+  const buffer = await file.arrayBuffer();
+  return createNpnoPresetFromBuffer(buffer, file.name, idPrefix, ctx);
+}
+
+export function createNpnoPresetFromBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): ParsedInstrumentPreset {
+  const bank = createNpnoRuntimeBank(buffer);
+  prewarmNpnoAnchorStrokes(bank, ctx);
+
+  const format: SampleFormatType = 'npno';
+  const cleanTitle =
+    bank.index.longName ||
+    (bank.index.variant ? `${bank.index.name} ${bank.index.variant}` : bank.index.name) ||
+    fileName.replace(/\.npno$/i, '').trim();
+
+  const roots = bank.index.coveredRoots;
+  const rootRanges = new Map<number, { lo: number; hi: number }>();
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    const prev = i > 0 ? roots[i - 1] : 0;
+    const next = i + 1 < roots.length ? roots[i + 1] : 127;
+    const lo = i === 0 ? 0 : Math.floor((prev + r) / 2) + 1;
+    const hi = i + 1 === roots.length ? 127 : Math.floor((r + next) / 2);
+    rootRanges.set(r, { lo, hi });
+  }
+
+  const zones: SampleZoneSpec[] = bank.index.strokes.map((s) => {
+    const rng = rootRanges.get(s.rootMidi) ?? { lo: 0, hi: 127 };
+    const hasLoop = s.loopLenFrames > 0;
+    const decayTimeSec =
+      hasLoop && s.decayDbPerSec > 0
+        ? Math.max(1.5, Math.min(24, 40 / s.decayDbPerSec))
+        : Math.max(1.5, s.frames / NORD_SAMPLE_RATE);
+
+    return {
+      id: `npno-${s.strokeIndex}`,
+      loKey: rng.lo,
+      hiKey: rng.hi,
+      loVel: s.velMin,
+      hiVel: s.velMax,
+      rootKey: s.rootMidi,
+      tuneCents: bank.index.fineTuneCents[s.rootMidi] ?? 0,
+      gain: s.gainLinear,
+      pan: 0,
+      loopMode: hasLoop ? 'continuous' : 'none',
+      loopStartSec: hasLoop ? s.loopStartFrame / NORD_SAMPLE_RATE : undefined,
+      loopEndSec: hasLoop ? (s.loopStartFrame + s.loopLenFrames) / NORD_SAMPLE_RATE : undefined,
+      attackSec: 0.002,
+      decaySec: decayTimeSec,
+      sustainLevel: hasLoop && s.decayDbPerSec > 0 ? 0.01 : 0.95,
+      releaseSec: 0.28,
+      loadBuffer: async (audioCtx: BaseAudioContext) => {
+        const reg = getOrDecodeNpnoStroke(bank, s.strokeIndex, audioCtx);
+        return reg.buffer;
+      },
+    };
+  });
+
+  const verTag = `v${bank.index.libraryVersion}`;
+  return {
+    id: `${idPrefix}:${format}:${cleanTitle}`,
+    name: bank.index.name || cleanTitle,
+    presetName: `${cleanTitle} (${verTag})`,
+    bankLabel: bank.index.description || `Nord Piano ${verTag}`,
+    format,
+    fileName,
+    isPlayableSample: bank.index.strokes.length > 0,
+    zones,
+    npnoBank: bank,
+  };
+}
+
+export async function parseNordLibraryFile(
+  file: File,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): Promise<ParsedInstrumentPreset> {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.nsmp') || lower.endsWith('.nsmp3') || lower.endsWith('.nsmp4')) {
+    return parseNsmpFile(file, idPrefix, ctx);
+  }
+  if (lower.endsWith('.npno')) {
+    return parseNpnoFile(file, idPrefix, ctx);
+  }
+  const cleanName = file.name.replace(/\.(nsmp4|nsmp3|nsmp|npno)$/i, '').trim();
+  return {
+    id: `${idPrefix}:nsmp:${cleanName}`,
+    name: cleanName,
+    presetName: cleanName,
+    format: 'nsmp',
+    fileName: file.name,
+    isPlayableSample: false,
+    zones: [],
+  };
+}
+interface Sf2PresetHeader {
+  name: string;
+  preset: number;
+  bank: number;
+  bagNdx: number;
+}
+
+interface Sf2InstHeader {
+  name: string;
+  bagNdx: number;
+}
+
+interface Sf2SampleHeader {
+  name: string;
+  start: number;
+  end: number;
+  startLoop: number;
+  endLoop: number;
+  sampleRate: number;
+  originalKey: number;
+  correction: number;
+  sampleLink: number;
+  sampleType: number;
+}
+
+interface Sf2GenMap {
+  startAddrsOffset: number;
+  endAddrsOffset: number;
+  startloopAddrsOffset: number;
+  endloopAddrsOffset: number;
+  pan: number;
+  attackVolEnv?: number;
+  decayVolEnv?: number;
+  sustainVolEnv?: number;
+  releaseVolEnv?: number;
+  instrument?: number;
+  loKey: number;
+  hiKey: number;
+  loVel: number;
+  hiVel: number;
+  initialAttenuation: number;
+  coarseTune: number;
+  fineTune: number;
+  sampleID?: number;
+  sampleModes?: number;
+  overridingRootKey?: number;
+  hasPan: boolean;
+}
+
+function readAscii(bytes: Uint8Array, start: number, len: number): string {
+  let out = '';
+  const end = Math.min(bytes.length, start + len);
+  for (let i = start; i < end; i++) {
+    const c = bytes[i];
+    if (c === 0) break;
+    out += String.fromCharCode(c);
+  }
+  return out.trim();
+}
+
+function defaultGenMap(): Sf2GenMap {
+  return {
+    startAddrsOffset: 0,
+    endAddrsOffset: 0,
+    startloopAddrsOffset: 0,
+    endloopAddrsOffset: 0,
+    pan: 0,
+    loKey: 0,
+    hiKey: 127,
+    loVel: 0,
+    hiVel: 127,
+    initialAttenuation: 0,
+    coarseTune: 0,
+    fineTune: 0,
+    hasPan: false,
+  };
+}
+
+function applySf2Generators(
+  target: Sf2GenMap,
+  pgenView: DataView,
+  genStart: number,
+  genEnd: number
+): void {
+  const maxGen = Math.floor(pgenView.byteLength / 4);
+  const safeEnd = Math.min(genEnd, maxGen);
+  for (let g = Math.max(0, genStart); g < safeEnd; g++) {
+    const off = g * 4;
+    const oper = pgenView.getUint16(off, true);
+    const amountI16 = pgenView.getInt16(off + 2, true);
+    const amountU16 = pgenView.getUint16(off + 2, true);
+    const lo = pgenView.getUint8(off + 2);
+    const hi = pgenView.getUint8(off + 3);
+
+    switch (oper) {
+      case 0:
+        target.startAddrsOffset += amountI16;
+        break;
+      case 1:
+        target.endAddrsOffset += amountI16;
+        break;
+      case 2:
+        target.startloopAddrsOffset += amountI16;
+        break;
+      case 3:
+        target.endloopAddrsOffset += amountI16;
+        break;
+      case 4:
+        target.startAddrsOffset += amountI16 * 32768;
+        break;
+      case 12:
+        target.endAddrsOffset += amountI16 * 32768;
+        break;
+      case 17:
+        target.pan += amountI16;
+        target.hasPan = true;
+        break;
+      case 34:
+        target.attackVolEnv = (target.attackVolEnv ?? 0) + amountI16;
+        break;
+      case 36:
+        target.decayVolEnv = (target.decayVolEnv ?? 0) + amountI16;
+        break;
+      case 37:
+        target.sustainVolEnv = (target.sustainVolEnv ?? 0) + amountI16;
+        break;
+      case 38:
+        target.releaseVolEnv = (target.releaseVolEnv ?? 0) + amountI16;
+        break;
+      case 41:
+        target.instrument = amountU16;
+        break;
+      case 43:
+        target.loKey = Math.max(target.loKey, Math.min(lo, hi));
+        target.hiKey = Math.min(target.hiKey, Math.max(lo, hi));
+        break;
+      case 44:
+        target.loVel = Math.max(target.loVel, Math.min(lo, hi));
+        target.hiVel = Math.min(target.hiVel, Math.max(lo, hi));
+        break;
+      case 45:
+        target.startloopAddrsOffset += amountI16 * 32768;
+        break;
+      case 48:
+        target.initialAttenuation += amountI16;
+        break;
+      case 50:
+        target.endloopAddrsOffset += amountI16 * 32768;
+        break;
+      case 51:
+        target.coarseTune += amountI16;
+        break;
+      case 52:
+        target.fineTune += amountI16;
+        break;
+      case 53:
+        target.sampleID = amountU16;
+        break;
+      case 54:
+        target.sampleModes = amountU16;
+        break;
+      case 58:
+        if (amountI16 >= 0 && amountI16 <= 127) {
+          target.overridingRootKey = amountI16;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+function sf2TimecentsToSec(tc: number | undefined, fallbackSec: number): number {
+  if (tc === undefined) return fallbackSec;
+  if (tc <= -11900) return fallbackSec;
+  return Math.max(0.002, Math.min(20, Math.pow(2, tc / 1200)));
+}
+
+export async function parseSoundFontFile(
+  file: File,
+  idPrefix: string
+): Promise<ParsedInstrumentPreset[]> {
+  if (file.size < 32) {
+    throw new Error(`${file.name}: arquivo SoundFont inválido ou vazio.`);
+  }
+
+  const headerBytes = await readFileSlice(file, 0, 12);
+  const riffId = readAscii(headerBytes, 0, 4);
+  const formId = readAscii(headerBytes, 8, 4);
+  if (riffId !== 'RIFF' || formId !== 'sfbk') {
+    throw new Error(
+      `${file.name}: cabeçalho inválido (esperado RIFF/sfbk, encontrado "${riffId}/${formId}").`
+    );
+  }
+
+  const headerView = new DataView(
+    headerBytes.buffer,
+    headerBytes.byteOffset,
+    headerBytes.byteLength
+  );
+  const riffSize = headerView.getUint32(4, true);
+  const riffEnd = Math.min(file.size, 8 + riffSize);
+
+  let smplOffset = -1;
+  let smplSize = 0;
+  let sm24Offset = -1;
+  let sm24Size = 0;
+  let pdtaBytes: Uint8Array | null = null;
+
+  let pos = 12;
+  while (pos + 8 <= riffEnd) {
+    const chBytes = await readFileSlice(file, pos, Math.min(riffEnd, pos + 12));
+    if (chBytes.byteLength < 8) break;
+    const chView = new DataView(chBytes.buffer, chBytes.byteOffset, chBytes.byteLength);
+    const chId = readAscii(chBytes, 0, 4);
+    const chSize = chView.getUint32(4, true);
+    const payloadStart = pos + 8;
+    const payloadEnd = Math.min(riffEnd, payloadStart + chSize);
+
+    if (chId === 'LIST' && chBytes.byteLength >= 12) {
+      const listType = readAscii(chBytes, 8, 4);
+      if (listType === 'sdta') {
+        let subPos = pos + 12;
+        while (subPos + 8 <= payloadEnd) {
+          const subHdr = await readFileSlice(file, subPos, subPos + 8);
+          if (subHdr.byteLength < 8) break;
+          const subView = new DataView(subHdr.buffer, subHdr.byteOffset, subHdr.byteLength);
+          const subId = readAscii(subHdr, 0, 4);
+          const subSize = subView.getUint32(4, true);
+          if (subId === 'smpl') {
+            smplOffset = subPos + 8;
+            smplSize = Math.min(subSize, Math.max(0, payloadEnd - smplOffset));
+          } else if (subId === 'sm24') {
+            sm24Offset = subPos + 8;
+            sm24Size = Math.min(subSize, Math.max(0, payloadEnd - sm24Offset));
+          }
+          subPos += 8 + subSize + (subSize & 1);
+        }
+      } else if (listType === 'pdta') {
+        pdtaBytes = await readFileSlice(file, pos + 12, payloadEnd);
+      }
+    }
+
+    const step = 8 + chSize + (chSize & 1);
+    if (step <= 8) break;
+    pos += step;
+  }
+
+  if (smplOffset < 0 || smplSize <= 0) {
+    throw new Error(`${file.name}: bloco de áudio "sdta/smpl" não encontrado.`);
+  }
+  if (!pdtaBytes || pdtaBytes.byteLength < 32) {
+    throw new Error(`${file.name}: tabela de presets "pdta" não encontrada.`);
+  }
+
+  const pdtaChunks = new Map<string, Uint8Array>();
+  const pdtaView = new DataView(
+    pdtaBytes.buffer,
+    pdtaBytes.byteOffset,
+    pdtaBytes.byteLength
+  );
+  let pPos = 0;
+  while (pPos + 8 <= pdtaBytes.byteLength) {
+    const id = readAscii(pdtaBytes, pPos, 4);
+    const sz = pdtaView.getUint32(pPos + 4, true);
+    const start = pPos + 8;
+    const end = Math.min(pdtaBytes.byteLength, start + sz);
+    pdtaChunks.set(id, pdtaBytes.subarray(start, end));
+    const step = 8 + sz + (sz & 1);
+    if (step <= 8) break;
+    pPos += step;
+  }
+
+  const phdrBuf = pdtaChunks.get('phdr');
+  const pbagBuf = pdtaChunks.get('pbag');
+  const pgenBuf = pdtaChunks.get('pgen');
+  const instBuf = pdtaChunks.get('inst');
+  const ibagBuf = pdtaChunks.get('ibag');
+  const igenBuf = pdtaChunks.get('igen');
+  const shdrBuf = pdtaChunks.get('shdr');
+
+  if (!phdrBuf || !pbagBuf || !pgenBuf || !instBuf || !ibagBuf || !igenBuf || !shdrBuf) {
+    throw new Error(`${file.name}: estrutura pdta incompleta no SoundFont.`);
+  }
+
+  const makeView = (u8: Uint8Array) => new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+
+  const phdrView = makeView(phdrBuf);
+  const phdrCount = Math.floor(phdrBuf.byteLength / 38);
+  const phdrs: Sf2PresetHeader[] = [];
+  for (let i = 0; i < phdrCount; i++) {
+    const off = i * 38;
+    phdrs.push({
+      name: readAscii(phdrBuf, off, 20),
+      preset: phdrView.getUint16(off + 20, true),
+      bank: phdrView.getUint16(off + 22, true),
+      bagNdx: phdrView.getUint16(off + 24, true),
+    });
+  }
+
+  const pbagView = makeView(pbagBuf);
+  const pbagCount = Math.floor(pbagBuf.byteLength / 4);
+  const pbagGenNdx = new Uint16Array(pbagCount);
+  for (let i = 0; i < pbagCount; i++) {
+    pbagGenNdx[i] = pbagView.getUint16(i * 4, true);
+  }
+  const pgenView = makeView(pgenBuf);
+
+  const instView = makeView(instBuf);
+  const instCount = Math.floor(instBuf.byteLength / 22);
+  const insts: Sf2InstHeader[] = [];
+  for (let i = 0; i < instCount; i++) {
+    const off = i * 22;
+    insts.push({
+      name: readAscii(instBuf, off, 20),
+      bagNdx: instView.getUint16(off + 20, true),
+    });
+  }
+
+  const ibagView = makeView(ibagBuf);
+  const ibagCount = Math.floor(ibagBuf.byteLength / 4);
+  const ibagGenNdx = new Uint16Array(ibagCount);
+  for (let i = 0; i < ibagCount; i++) {
+    ibagGenNdx[i] = ibagView.getUint16(i * 4, true);
+  }
+  const igenView = makeView(igenBuf);
+
+  const shdrView = makeView(shdrBuf);
+  const shdrCount = Math.floor(shdrBuf.byteLength / 46);
+  const shdrs: Sf2SampleHeader[] = [];
+  for (let i = 0; i < shdrCount; i++) {
+    const off = i * 46;
+    shdrs.push({
+      name: readAscii(shdrBuf, off, 20),
+      start: shdrView.getUint32(off + 20, true),
+      end: shdrView.getUint32(off + 24, true),
+      startLoop: shdrView.getUint32(off + 28, true),
+      endLoop: shdrView.getUint32(off + 32, true),
+      sampleRate: shdrView.getUint32(off + 36, true),
+      originalKey: shdrView.getUint8(off + 40),
+      correction: shdrView.getInt8(off + 41),
+      sampleLink: shdrView.getUint16(off + 42, true),
+      sampleType: shdrView.getUint16(off + 44, true),
+    });
+  }
+
+  // If file <= 64 MB, preload smpl payload into RAM once so preset switching and playback never hit IPC latency
+  let ramSmpl: Uint8Array | null = null;
+  let ramSm24: Uint8Array | null = null;
+  if (file.size <= 64 * 1024 * 1024) {
+    ramSmpl = await readFileSlice(file, smplOffset, smplOffset + smplSize);
+    if (sm24Offset > 0 && sm24Size > 0) {
+      ramSm24 = await readFileSlice(file, sm24Offset, sm24Offset + sm24Size);
+    }
+  }
+
+  const isSf3Ext = file.name.toLowerCase().endsWith('.sf3');
+  const format: SampleFormatType = isSf3Ext ? 'sf3' : 'sf2';
+  const cleanFileName = file.name.replace(/\.(sf2|sf3)$/i, '').trim();
+
+  // Shared decoded sample cache per (sampleIndex, startOffset, endOffset) across all presets in this file
+  const decodedCache = new Map<string, Promise<AudioBuffer | null>>();
+
+  const loadSfSampleBuffer = (
+    ctx: BaseAudioContext,
+    sh: Sf2SampleHeader,
+    sampleId: number,
+    startOffsetSamples: number,
+    endOffsetSamples: number
+  ): Promise<AudioBuffer | null> => {
+    const isCompressedSf3 = (sh.sampleType & 0x10) !== 0 || isSf3Ext;
+    const sStart = Math.max(0, sh.start + (isCompressedSf3 ? 0 : startOffsetSamples));
+    const sEnd = Math.max(sStart, sh.end + (isCompressedSf3 ? 0 : endOffsetSamples));
+    const cacheKey = `${sampleId}:${sStart}:${sEnd}`;
+    const existing = decodedCache.get(cacheKey);
+    if (existing) return existing;
+
+    const task = (async (): Promise<AudioBuffer | null> => {
+      try {
+        if (sEnd <= sStart) return null;
+
+        if (isCompressedSf3) {
+          const byteStart = sStart;
+          const byteEnd = Math.min(smplSize, sEnd);
+          if (byteEnd <= byteStart) return null;
+          const rawSlice = ramSmpl
+            ? ramSmpl.subarray(byteStart, byteEnd)
+            : await readFileSlice(file, smplOffset + byteStart, smplOffset + byteEnd);
+          const isOgg =
+            rawSlice.byteLength >= 4 &&
+            rawSlice[0] === 0x4f &&
+            rawSlice[1] === 0x67 &&
+            rawSlice[2] === 0x67 &&
+            rawSlice[3] === 0x53;
+          if (isOgg || isSf3Ext) {
+            const copy = new Uint8Array(rawSlice.byteLength);
+            copy.set(rawSlice);
+            try {
+              return await ctx.decodeAudioData(copy.buffer);
+            } catch {
+              if ((sh.sampleType & 0x10) !== 0) return null;
+            }
+          }
+        }
+
+        // Standard 16-bit (or 24-bit with sm24) PCM SoundFont sample
+        const maxSamples = Math.floor(smplSize / 2);
+        const clampedStart = Math.min(maxSamples, sStart);
+        const clampedEnd = Math.min(maxSamples, sEnd);
+        const frameCount = clampedEnd - clampedStart;
+        if (frameCount <= 0) return null;
+
+        const byteStart = clampedStart * 2;
+        const byteEnd = clampedEnd * 2;
+        const pcmBytes = ramSmpl
+          ? ramSmpl.subarray(byteStart, byteEnd)
+          : await readFileSlice(file, smplOffset + byteStart, smplOffset + byteEnd);
+
+        const pcmView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+        const actualFrames = Math.min(frameCount, Math.floor(pcmBytes.byteLength / 2));
+        if (actualFrames <= 0) return null;
+
+        const hasSm24 = sm24Offset > 0 && sm24Size >= clampedEnd;
+        let sm24Bytes: Uint8Array | null = null;
+        if (hasSm24) {
+          sm24Bytes = ramSm24
+            ? ramSm24.subarray(clampedStart, clampedEnd)
+            : await readFileSlice(file, sm24Offset + clampedStart, sm24Offset + clampedEnd);
+        }
+
+        const rawRate = sh.sampleRate > 0 ? sh.sampleRate : 44100;
+        const targetRate = rawRate >= 8000 && rawRate <= 192000 ? rawRate : 44100;
+        const buf = ctx.createBuffer(1, actualFrames, targetRate);
+        const ch = buf.getChannelData(0);
+
+        if (sm24Bytes && sm24Bytes.byteLength >= actualFrames) {
+          for (let i = 0; i < actualFrames; i++) {
+            const hi16 = pcmView.getInt16(i * 2, true);
+            const lo8 = sm24Bytes[i];
+            const val24 = (hi16 << 8) | lo8;
+            ch[i] = val24 / 8388608;
+          }
+        } else {
+          for (let i = 0; i < actualFrames; i++) {
+            ch[i] = pcmView.getInt16(i * 2, true) / 32768;
+          }
+        }
+        return buf;
+      } catch {
+        return null;
+      }
+    })();
+
+    decodedCache.set(cacheKey, task);
+    return task;
+  };
+
+  // Pre-extract instrument zones so shared instruments don't need repeated decoding
+  type RawInstZone = {
+    gens: Sf2GenMap;
+  };
+  const getInstZones = (instIdx: number): RawInstZone[] => {
+    if (instIdx < 0 || instIdx + 1 >= insts.length) return [];
+    const bagStart = insts[instIdx].bagNdx;
+    const bagEnd = Math.min(ibagCount - 1, insts[instIdx + 1].bagNdx);
+    if (bagEnd <= bagStart) return [];
+
+    let globalGens = defaultGenMap();
+    const out: RawInstZone[] = [];
+
+    for (let b = bagStart; b < bagEnd; b++) {
+      const gStart = ibagGenNdx[b];
+      const gEnd = ibagGenNdx[b + 1];
+      const local = defaultGenMap();
+      applySf2Generators(local, igenView, gStart, gEnd);
+
+      // First bag without sampleID is the instrument's global zone
+      if (b === bagStart && local.sampleID === undefined) {
+        globalGens = local;
+        continue;
+      }
+      if (local.sampleID === undefined) continue;
+
+      const merged: Sf2GenMap = {
+        startAddrsOffset: globalGens.startAddrsOffset + local.startAddrsOffset,
+        endAddrsOffset: globalGens.endAddrsOffset + local.endAddrsOffset,
+        startloopAddrsOffset: globalGens.startloopAddrsOffset + local.startloopAddrsOffset,
+        endloopAddrsOffset: globalGens.endloopAddrsOffset + local.endloopAddrsOffset,
+        pan: local.hasPan ? local.pan : globalGens.pan,
+        hasPan: local.hasPan || globalGens.hasPan,
+        attackVolEnv: local.attackVolEnv ?? globalGens.attackVolEnv,
+        decayVolEnv: local.decayVolEnv ?? globalGens.decayVolEnv,
+        sustainVolEnv: local.sustainVolEnv ?? globalGens.sustainVolEnv,
+        releaseVolEnv: local.releaseVolEnv ?? globalGens.releaseVolEnv,
+        loKey: local.loKey !== 0 || local.hiKey !== 127 ? local.loKey : globalGens.loKey,
+        hiKey: local.loKey !== 0 || local.hiKey !== 127 ? local.hiKey : globalGens.hiKey,
+        loVel: local.loVel !== 0 || local.hiVel !== 127 ? local.loVel : globalGens.loVel,
+        hiVel: local.loVel !== 0 || local.hiVel !== 127 ? local.hiVel : globalGens.hiVel,
+        initialAttenuation: local.initialAttenuation + globalGens.initialAttenuation,
+        coarseTune: local.coarseTune + globalGens.coarseTune,
+        fineTune: local.fineTune + globalGens.fineTune,
+        sampleID: local.sampleID,
+        sampleModes: local.sampleModes ?? globalGens.sampleModes,
+        overridingRootKey: local.overridingRootKey ?? globalGens.overridingRootKey,
+      };
+      out.push({ gens: merged });
+    }
+    return out;
+  };
+
+  const presets: ParsedInstrumentPreset[] = [];
+  const totalPresets = Math.max(0, phdrs.length - 1);
+
+  for (let p = 0; p < totalPresets; p++) {
+    const hdr = phdrs[p];
+    if (hdr.name === 'EOP') continue;
+    const pBagStart = hdr.bagNdx;
+    const pBagEnd = Math.min(pbagCount - 1, phdrs[p + 1].bagNdx);
+    if (pBagEnd <= pBagStart) continue;
+
+    let pGlobal = defaultGenMap();
+    const zones: SampleZoneSpec[] = [];
+
+    for (let pb = pBagStart; pb < pBagEnd; pb++) {
+      const gStart = pbagGenNdx[pb];
+      const gEnd = pbagGenNdx[pb + 1];
+      const pLocal = defaultGenMap();
+      applySf2Generators(pLocal, pgenView, gStart, gEnd);
+
+      if (pb === pBagStart && pLocal.instrument === undefined) {
+        pGlobal = pLocal;
+        continue;
+      }
+      if (pLocal.instrument === undefined) continue;
+
+      const pKeyLo = Math.max(pGlobal.loKey, pLocal.loKey);
+      const pKeyHi = Math.min(pGlobal.hiKey, pLocal.hiKey);
+      const pVelLo = Math.max(pGlobal.loVel, pLocal.loVel);
+      const pVelHi = Math.min(pGlobal.hiVel, pLocal.hiVel);
+      if (pKeyLo > pKeyHi || pVelLo > pVelHi) continue;
+
+      const instZones = getInstZones(pLocal.instrument);
+      for (let zi = 0; zi < instZones.length; zi++) {
+        const iz = instZones[zi].gens;
+        if (iz.sampleID === undefined || iz.sampleID >= shdrs.length) continue;
+        const sh = shdrs[iz.sampleID];
+        // Skip ROM samples and empty samples
+        if ((sh.sampleType & 0x8000) !== 0) continue;
+        if (sh.name === 'EOS') continue;
+
+        const loKey = Math.max(pKeyLo, iz.loKey);
+        const hiKey = Math.min(pKeyHi, iz.hiKey);
+        const loVel = Math.max(pVelLo, iz.loVel);
+        const hiVel = Math.min(pVelHi, iz.hiVel);
+        if (loKey > hiKey || loVel > hiVel) continue;
+
+        const isCompressed = (sh.sampleType & 0x10) !== 0 || isSf3Ext;
+        const sStart = sh.start + (isCompressed ? 0 : iz.startAddrsOffset);
+        const sEnd = sh.end + (isCompressed ? 0 : iz.endAddrsOffset);
+        if (sEnd <= sStart) continue;
+
+        const rawRate = sh.sampleRate > 0 ? sh.sampleRate : 44100;
+        const effectiveBufRate = rawRate >= 8000 && rawRate <= 192000 ? rawRate : 44100;
+        const ratePitchAdjustCents =
+          rawRate !== effectiveBufRate ? Math.log2(rawRate / effectiveBufRate) * 1200 : 0;
+
+        const rootKey =
+          iz.overridingRootKey !== undefined
+            ? iz.overridingRootKey
+            : sh.originalKey <= 127
+              ? sh.originalKey
+              : 60;
+
+        const totalCoarse = pGlobal.coarseTune + pLocal.coarseTune + iz.coarseTune;
+        const totalFine = pGlobal.fineTune + pLocal.fineTune + iz.fineTune + sh.correction;
+        const tuneCents = totalCoarse * 100 + totalFine + ratePitchAdjustCents;
+
+        const totalAttenCb = Math.max(
+          0,
+          pGlobal.initialAttenuation + pLocal.initialAttenuation + iz.initialAttenuation
+        );
+        const gain = Math.max(0.06, Math.min(1, Math.pow(10, -totalAttenCb / 200)));
+
+        const panRaw = iz.pan + pLocal.pan + pGlobal.pan;
+        let pan = Math.max(-1, Math.min(1, panRaw / 500));
+        if (!iz.hasPan && !pLocal.hasPan && !pGlobal.hasPan) {
+          if ((sh.sampleType & 2) !== 0) pan = 0.85;
+          else if ((sh.sampleType & 4) !== 0) pan = -0.85;
+        }
+
+        const modeBits = (iz.sampleModes ?? 0) & 0x03;
+        const loopMode: SampleZoneSpec['loopMode'] =
+          modeBits === 1 ? 'continuous' : modeBits === 3 ? 'sustain' : 'none';
+
+        let loopStartSec: number | undefined;
+        let loopEndSec: number | undefined;
+        if (loopMode !== 'none') {
+          if (isCompressed) {
+            if (sh.endLoop > sh.startLoop) {
+              loopStartSec = sh.startLoop / effectiveBufRate;
+              loopEndSec = sh.endLoop / effectiveBufRate;
+            }
+          } else {
+            const ls = sh.startLoop + iz.startloopAddrsOffset - sStart;
+            const le = sh.endLoop + iz.endloopAddrsOffset - sStart;
+            const totalFrames = sEnd - sStart;
+            if (ls >= 0 && le > ls && le <= totalFrames) {
+              loopStartSec = ls / effectiveBufRate;
+              loopEndSec = Math.min((totalFrames - 1) / effectiveBufRate, le / effectiveBufRate);
+            }
+          }
+        }
+
+        const attTc =
+          (iz.attackVolEnv ?? -12000) +
+          (pLocal.attackVolEnv ?? 0) +
+          (pGlobal.attackVolEnv ?? 0);
+        const decTc =
+          (iz.decayVolEnv ?? -12000) +
+          (pLocal.decayVolEnv ?? 0) +
+          (pGlobal.decayVolEnv ?? 0);
+        const relTc =
+          (iz.releaseVolEnv ?? -9000) +
+          (pLocal.releaseVolEnv ?? 0) +
+          (pGlobal.releaseVolEnv ?? 0);
+        const sustCb = Math.max(
+          0,
+          (iz.sustainVolEnv ?? 0) +
+            (pLocal.sustainVolEnv ?? 0) +
+            (pGlobal.sustainVolEnv ?? 0)
+        );
+
+        const attackSec = sf2TimecentsToSec(attTc, 0.004);
+        const decaySec = sf2TimecentsToSec(decTc, 1.4);
+        const releaseSec = sf2TimecentsToSec(relTc, 0.25);
+        const sustainLevel = Math.max(0.01, Math.min(1, Math.pow(10, -sustCb / 200)));
+
+        const sampleIdRef = iz.sampleID;
+        const startOff = iz.startAddrsOffset;
+        const endOff = iz.endAddrsOffset;
+
+        zones.push({
+          id: `sf-${hdr.bank}-${hdr.preset}-${zones.length}`,
+          loKey,
+          hiKey,
+          loVel,
+          hiVel,
+          rootKey,
+          tuneCents,
+          gain,
+          pan,
+          loopMode,
+          loopStartSec,
+          loopEndSec,
+          attackSec,
+          decaySec,
+          sustainLevel,
+          releaseSec,
+          loadBuffer: (ctx: BaseAudioContext) =>
+            loadSfSampleBuffer(ctx, sh, sampleIdRef, startOff, endOff),
+        });
+      }
+    }
+
+    if (zones.length === 0) continue;
+
+    const bankTag = `${String(hdr.bank).padStart(3, '0')}:${String(hdr.preset).padStart(3, '0')}`;
+    const displayName = hdr.name || cleanFileName;
+    presets.push({
+      id: `${idPrefix}:${format}:${hdr.bank}:${hdr.preset}:${displayName}`,
+      name: displayName,
+      presetName: `${bankTag} · ${displayName}`,
+      bankLabel: cleanFileName,
+      format,
+      fileName: file.name,
+      isPlayableSample: true,
+      zones,
+    });
+  }
+
+  presets.sort((a, b) => a.presetName.localeCompare(b.presetName));
+  return presets;
+}
+
+const NOTE_NAME_SEMITONES: Record<string, number> = {
+  c: 0,
+  'c#': 1,
+  db: 1,
+  d: 2,
+  'd#': 3,
+  eb: 3,
+  e: 4,
+  f: 5,
+  'f#': 6,
+  gb: 6,
+  g: 7,
+  'g#': 8,
+  ab: 8,
+  a: 9,
+  'a#': 10,
+  bb: 10,
+  b: 11,
+};
+
+function parseSfzNote(val: string, fallback: number): number {
+  const trimmed = val.trim().toLowerCase();
+  if (/^-?\d+$/.test(trimmed)) {
+    return Math.max(0, Math.min(127, Number(trimmed)));
+  }
+  const m = /^([a-g][#b]?)(-?\d)$/.exec(trimmed);
+  if (!m) return fallback;
+  const semi = NOTE_NAME_SEMITONES[m[1]];
+  if (semi === undefined) return fallback;
+  const oct = Number(m[2]);
+  return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
+}
+
+export async function parseSfzFile(
+  sfzFile: File,
+  folderFileMap: Map<string, File>,
+  idPrefix: string
+): Promise<ParsedInstrumentPreset | null> {
+  const text = await sfzFile.text();
+  const cleanName = sfzFile.name.replace(/\.sfz$/i, '').trim();
+  const sfzRel = ((sfzFile as File & { webkitRelativePath?: string }).webkitRelativePath || sfzFile.name).replace(/\\/g, '/');
+  const sfzDir = sfzRel.includes('/') ? sfzRel.slice(0, sfzRel.lastIndexOf('/') + 1).toLowerCase() : '';
+
+  let defaultPath = '';
+  const globalOps: Record<string, string> = {};
+  const groupOps: Record<string, string> = {};
+  const regionList: Array<Record<string, string>> = [];
+  type SfzSection = 'none' | 'control' | 'global' | 'group' | 'region';
+  let currentSection: SfzSection = 'none';
+  let currentRegion: Record<string, string> | null = null;
+
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+
+    const tokenRegex = /<(control|global|group|region)>|([a-zA-Z0-9_]+)=([^\s<]+)/g;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRegex.exec(line)) !== null) {
+      if (match[1]) {
+        const sec = match[1].toLowerCase() as SfzSection;
+        currentSection = sec;
+        if (sec === 'group') {
+          Object.keys(groupOps).forEach((k) => delete groupOps[k]);
+        } else if (sec === 'region') {
+          currentRegion = { ...globalOps, ...groupOps };
+          regionList.push(currentRegion);
+        }
+      } else if (match[2]) {
+        const key = match[2].toLowerCase();
+        let val = match[3];
+        if (key === 'sample') {
+          // Capture remainder of line up to next opcode if path contains spaces
+          const afterEq = line.slice(match.index + key.length + 1);
+          const nextOp = afterEq.search(/\s+[a-zA-Z_][a-zA-Z0-9_]*=/);
+          val = (nextOp >= 0 ? afterEq.slice(0, nextOp) : afterEq).trim();
+          tokenRegex.lastIndex = match.index + key.length + 1 + val.length;
+        }
+        if (currentSection === 'control' && key === 'default_path') {
+          defaultPath = val.replace(/\\/g, '/');
+        } else if (currentSection === 'global') {
+          globalOps[key] = val;
+        } else if (currentSection === 'group') {
+          groupOps[key] = val;
+        } else if (currentSection === 'region' && currentRegion) {
+          currentRegion[key] = val;
+        }
+      }
+    }
+  }
+
+  const bufferCache = new Map<File, Promise<AudioBuffer | null>>();
+  const zones: SampleZoneSpec[] = [];
+
+  for (let i = 0; i < regionList.length; i++) {
+    const r = regionList[i];
+    if (!r.sample) continue;
+    const normSample = `${defaultPath}${r.sample}`.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    const baseName = normSample.split('/').pop() ?? normSample;
+    const sampleFile =
+      folderFileMap.get(`${sfzDir}${normSample}`) ??
+      folderFileMap.get(normSample) ??
+      folderFileMap.get(baseName);
+    if (!sampleFile) continue;
+
+    const keyVal = r.key ? parseSfzNote(r.key, 60) : undefined;
+    const loKey = r.lokey ? parseSfzNote(r.lokey, 0) : keyVal ?? 0;
+    const hiKey = r.hikey ? parseSfzNote(r.hikey, 127) : keyVal ?? 127;
+    const rootKey = r.pitch_keycenter ? parseSfzNote(r.pitch_keycenter, 60) : keyVal ?? loKey;
+    const loVel = r.lovel ? Math.max(0, Math.min(127, Number(r.lovel) || 0)) : 0;
+    const hiVel = r.hivel ? Math.max(0, Math.min(127, Number(r.hivel) || 127)) : 127;
+    const tuneCents = (Number(r.tune) || 0) + (Number(r.transpose) || 0) * 100;
+    const volDb = Number(r.volume) || 0;
+    const gain = Math.max(0.05, Math.min(1.5, Math.pow(10, volDb / 20)));
+    const pan = Math.max(-1, Math.min(1, (Number(r.pan) || 0) / 100));
+    const loopRaw = (r.loop_mode ?? 'no_loop').toLowerCase();
+    const loopMode: SampleZoneSpec['loopMode'] =
+      loopRaw === 'loop_continuous'
+        ? 'continuous'
+        : loopRaw === 'loop_sustain'
+          ? 'sustain'
+          : 'none';
+
+    zones.push({
+      id: `sfz-${i}`,
+      loKey,
+      hiKey,
+      loVel,
+      hiVel,
+      rootKey,
+      tuneCents,
+      gain,
+      pan,
+      loopMode,
+      attackSec: Math.max(0.003, Number(r.ampeg_attack) || 0.004),
+      decaySec: Math.max(0.03, Number(r.ampeg_decay) || 1.5),
+      sustainLevel: Math.max(0.01, Math.min(1, (Number(r.ampeg_sustain ?? 100) || 100) / 100)),
+      releaseSec: Math.max(0.04, Number(r.ampeg_release) || 0.28),
+      loadBuffer: (ctx: BaseAudioContext) => {
+        let p = bufferCache.get(sampleFile);
+        if (!p) {
+          p = sampleFile
+            .arrayBuffer()
+            .then((ab) => ctx.decodeAudioData(ab))
+            .catch(() => null);
+          bufferCache.set(sampleFile, p);
+        }
+        return p;
+      },
+    });
+  }
+
+  return {
+    id: `${idPrefix}:sfz:${cleanName}`,
+    name: cleanName,
+    presetName: cleanName,
+    format: 'sfz',
+    fileName: sfzFile.name,
+    isPlayableSample: zones.length > 0,
+    zones,
+  };
+}
+
+export function createAudioFilePreset(
+  file: File,
+  idPrefix: string
+): ParsedInstrumentPreset {
+  const cleanName = file.name.replace(/\.(wav|ogg|flac|mp3|aif|aiff)$/i, '').trim();
+  let cache: Promise<AudioBuffer | null> | null = null;
+  const loadBuffer = (ctx: BaseAudioContext) => {
+    if (!cache) {
+      cache = file
+        .arrayBuffer()
+        .then((ab) => ctx.decodeAudioData(ab))
+        .catch(() => null);
+    }
+    return cache;
+  };
+  return {
+    id: `${idPrefix}:audio:${cleanName}`,
+    name: cleanName,
+    presetName: cleanName,
+    format: 'audio',
+    fileName: file.name,
+    isPlayableSample: true,
+    zones: [
+      {
+        id: 'audio-0',
+        loKey: 0,
+        hiKey: 127,
+        loVel: 0,
+        hiVel: 127,
+        rootKey: 60,
+        tuneCents: 0,
+        gain: 1,
+        pan: 0,
+        loopMode: 'none',
+        attackSec: 0.004,
+        decaySec: 1.5,
+        sustainLevel: 1,
+        releaseSec: 0.35,
+        loadBuffer,
+      },
+    ],
+  };
+}

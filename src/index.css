@@ -1,0 +1,157 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* ND Matrix 1 "Slate Matrix" Tokens (from style.rs & visual-style-and-panel.md) */
+    --chassis-base: #151c29;
+    --chassis-light: #1e2839;
+    --chassis-dark: #0b1018;
+    --module-slate-top: #2b3a52;
+    --module-slate-bg: #243249;
+    --module-slate-dark: #1a2538;
+    --module-header-bar: #0d121b;
+    --group-border: #7f97ba;
+
+    /* Section accents */
+    --acc-master: #35e0e8;
+    --acc-organ: #f0a63c;
+    --acc-piano: #2fd0b8;
+    --acc-program: #35e0e8;
+    --acc-synth: #9a87ff;
+    --acc-fx: #4cb0ff;
+
+    --accent: #35e0e8;
+    --accent-dim: #1f9aa2;
+    --led-green: #3de8a8;
+    --led-amber: #ffbc24;
+    --bone-hi: #e3ddcc;
+    --bone: #d3ccb9;
+    --bone-lo: #bdb6a2;
+    --oled-bg: #06090e;
+    --oled-fg: #bff6f2;
+    --key-white: #f7f1e0;
+    --key-white-pressed: #d3efe9;
+
+    --tex-dots: radial-gradient(rgba(195, 220, 255, 0.055) 1px, transparent 0);
+    --tex-dots-ink: radial-gradient(rgba(10, 14, 22, 0.06) 1px, transparent 0);
+  }
+
+  body {
+    font-family: var(--font-mono);
+    background-color: #0b0e13;
+    color: #eef2f6;
+    overflow-x: hidden;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.slate-chassis-bg {
+  background-image:
+    var(--tex-dots),
+    linear-gradient(180deg, #1c2536 0%, #182131 14%, #131a28 84%, #0f1520 100%);
+  background-size: 6px 6px, 100% 100%;
+}
+
+.slate-module-bg {
+  background-image:
+    var(--tex-dots),
+    linear-gradient(180deg, #2b3a52 0%, #243249 52%, #1e2a3f 100%);
+  background-size: 6px 6px, 100% 100%;
+}
+
+.slate-bone-panel {
+  background-image:
+    var(--tex-dots-ink),
+    linear-gradient(180deg, #e0dac9 0%, #cfc8b4 100%);
+  background-size: 6px 6px, 100% 100%;
+  color: #121821;
+}
+
+.slate-side-cheek {
+  background-image:
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.18) 0px, rgba(0, 0, 0, 0.18) 1px, transparent 1px, transparent 3px),
+    linear-gradient(180deg, #2f3a4f 0%, #263044 4%, #1f2839 35%, #1a2231 82%, #131a26 100%);
+}
+
+/* Hexagonal graphite knob with brushed aluminum cap & cyan pointer */
+.slate-knob-body {
+  clip-path: polygon(50% 0%, 93.3% 25%, 93.3% 75%, 50% 100%, 6.7% 75%, 6.7% 25%);
+  background:
+    repeating-conic-gradient(from 0deg, rgba(190, 215, 255, 0.1) 0deg 60deg, rgba(0, 0, 0, 0.3) 60deg 120deg),
+    radial-gradient(circle at 32% 28%, #3d4a62 0%, #1f2838 58%, #0e1420 100%);
+}
+
+.slate-knob-cap {
+  background: conic-gradient(from 25deg, #eceff4, #aab3c1, #f2f4f8, #8b95a5, #eceff4);
+  box-shadow: inset 0 0 0 0.8px rgba(0, 0, 0, 0.45), inset 0 1px 1px rgba(220, 235, 255, 0.6);
+}
+
+/* Square-cornered tile cap button with center groove */
+.slate-tile-btn {
+  border-radius: 2px;
+  background: linear-gradient(180deg, #1b2231 0%, #121825 55%, #0b0f18 100%);
+  border: 1px solid #05080d;
+  padding: 2px 3px;
+  box-shadow: 0 2px 3px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(150, 185, 235, 0.15);
+}
+
+.slate-tile-cap {
+  width: 100%;
+  height: 100%;
+  border-radius: 1px;
+  background:
+    linear-gradient(180deg, transparent 44%, rgba(0, 0, 0, 0.38) 44% 56%, transparent 56%) center / 62% 100% no-repeat,
+    linear-gradient(180deg, #4a5873 0%, #36435d 42%, #283349 100%);
+}
+
+.slate-tile-cap.bone {
+  background:
+    linear-gradient(180deg, transparent 44%, rgba(0, 0, 0, 0.3) 44% 56%, transparent 56%) center / 62% 100% no-repeat,
+    linear-gradient(180deg, #efe9d9 0%, #d7d0bc 45%, #bcb5a1 100%);
+}
+
+.slate-tile-cap.cyan {
+  background:
+    linear-gradient(180deg, transparent 44%, rgba(0, 40, 44, 0.38) 44% 56%, transparent 56%) center / 62% 100% no-repeat,
+    linear-gradient(180deg, #7ef3f7 0%, #3adfe7 48%, #1ea9b2 100%);
+}
+
+.slate-oled {
+  background: #06090e;
+  border: 2px solid #1b2026;
+  color: #bff6f2;
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(220, 235, 255, 0.14);
+}
+
+/* Range slider fallback for modals */
+input[type='range'].stage-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].stage-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #253249;
+}
+
+input[type='range'].stage-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 2px;
+  background: #35e0e8;
+  border: 1px solid #06090e;
+}

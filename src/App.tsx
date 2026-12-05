@@ -1,0 +1,1723 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
+import {
+  FACTORY_PROGRAMS,
+  NATIVE_FACTORY_PROGRAM_IDS,
+  cloneProgram,
+  createEmptyProgram,
+} from './data/factoryPrograms';
+import { StageAudioEngine } from './audio/StageAudioEngine';
+import {
+  ALL_LAYER_IDS,
+  FxRackParams,
+  LayerConfig,
+  LayerId,
+  MidiRoutingMode,
+  OrganParams,
+  PianoParams,
+  SplitCrossfade,
+  StageProgram,
+  SynthParams,
+  cloneFxRack,
+  getLayerFx,
+} from './types/synth';
+import { ActiveModal, TopBar } from './components/TopBar';
+import { BayFocusMode, NdMatrixPanel } from './components/NdMatrixPanel';
+import { BottomBar, PanelViewPreset } from './components/BottomBar';
+import { AudioMidiModal, MediaAudioDevice } from './components/AudioMidiModal';
+import { Ns4ToolkitPanel } from './components/Ns4ToolkitPanel';
+import { ProgramBankGrid } from './components/ProgramBankGrid';
+import { SplitRouterPanel } from './components/SplitRouterPanel';
+import { ChannelBanksPanel } from './components/ChannelBanksPanel';
+import { SavePresetModal } from './components/SavePresetModal';
+import { ParsedInstrumentPreset } from './audio/sampleFormats';
+import { ButtonStyleMode, PanelColorTheme } from './utils/nordThemePlate';
+import {
+  AudioDiagnostics,
+  AudioSettings,
+  DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_MIDI_MAPPINGS,
+  MIDI_CONTROL_BY_ID,
+  MidiControlBehavior,
+  MidiEventLog,
+  MidiMapping,
+  MidiMessageType,
+  formatMidiMappingBadge,
+} from './types/midiAudio';
+
+const PROGRAMS_STORAGE_KEY = 'nd_stage4_programs_v4';
+const FAVS_CLEARED_KEY = 'nd_stage4_favs_cleared_v1';
+const NATIVE_PROGRAMS_CLEARED_KEY = 'nd_stage4_native_cleared_v1';
+const AUDIO_SETTINGS_KEY = 'nd_stage4_audio_settings_v1';
+const MIDI_MAP_STORAGE_KEY = 'nd_stage4_midi_map_v1';
+
+export default function App() {
+  const [programs, setPrograms] = useState<StageProgram[]>(() => {
+    const needsNativeClear = (() => {
+      try {
+        return !localStorage.getItem(NATIVE_PROGRAMS_CLEARED_KEY);
+      } catch {
+        return false;
+      }
+    })();
+    const needsFavClear = (() => {
+      try {
+        return !localStorage.getItem(FAVS_CLEARED_KEY);
+      } catch {
+        return false;
+      }
+    })();
+
+    let loaded: StageProgram[] | null = null;
+    try {
+      const raw = localStorage.getItem(PROGRAMS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as StageProgram[];
+        if (Array.isArray(parsed)) {
+          loaded = parsed.map((p) => cloneProgram(p));
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    let baseList = loaded ?? FACTORY_PROGRAMS.map((p) => cloneProgram(p));
+    let changed = false;
+
+    if (needsNativeClear) {
+      baseList = baseList.filter((p) => !NATIVE_FACTORY_PROGRAM_IDS.has(p.id));
+      changed = true;
+    }
+
+    if (needsFavClear) {
+      baseList = baseList.map((p) => ({ ...p, favorite: false }));
+      changed = true;
+    }
+
+    if (changed) {
+      try {
+        localStorage.setItem(PROGRAMS_STORAGE_KEY, JSON.stringify(baseList));
+        localStorage.setItem(NATIVE_PROGRAMS_CLEARED_KEY, '1');
+        localStorage.setItem(FAVS_CLEARED_KEY, '1');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return baseList;
+  });
+  const [selectedProgramId, setSelectedProgramId] = useState<string>(
+    () => programs[0]?.id ?? 'INIT'
+  );
+  const [program, setProgram] = useState<StageProgram>(() =>
+    programs[0] ? cloneProgram(programs[0]) : createEmptyProgram()
+  );
+
+  const [activeOrganLayer, setActiveOrganLayer] = useState<'organA' | 'organB'>('organA');
+  const [activePianoLayer, setActivePianoLayer] = useState<'pianoA' | 'pianoB'>('pianoA');
+  const [activeSynthLayer, setActiveSynthLayer] = useState<'synthA' | 'synthB' | 'synthC'>('synthA');
+  const [fxFocusLayer, setFxFocusLayer] = useState<LayerId>('synthA');
+  const [transposeSemitones, setTransposeSemitones] = useState(0);
+
+  const [viewPreset, setViewPreset] = useState<PanelViewPreset>('complete');
+  const [bayFocus, setBayFocus] = useState<BayFocusMode>('fit');
+  const [buttonStyle, setButtonStyle] = useState<ButtonStyleMode>('nord');
+  const [panelTheme, setPanelTheme] = useState<PanelColorTheme>('nord-red');
+  const [showKeybed, setShowKeybed] = useState(false);
+  const [showPresetGrid, setShowPresetGrid] = useState(true);
+  const [activeModal, setActiveModal] = useState<ActiveModal>('none');
+  const [isSaveModalOpen, setIsSaveModalOpen] = useState(false);
+  const [zoomScale, setZoomScale] = useState(1.0);
+  const [textScale, setTextScale] = useState(1.0);
+  const [paramHint, setParamHint] = useState<string | null>(null);
+
+  const [audioActive, setAudioActive] = useState(false);
+  const [activeNotes, setActiveNotes] = useState<Set<number>>(() => new Set());
+  const [sustainDown, setSustainDown] = useState(false);
+
+  const [midiSupported, setMidiSupported] = useState(false);
+  const [midiInputs, setMidiInputs] = useState<string[]>([]);
+  const [midiOutputs, setMidiOutputs] = useState<string[]>([]);
+  const [selectedMidiInput, setSelectedMidiInput] = useState<string>('all');
+  const [midiRefreshToken, setMidiRefreshToken] = useState(0);
+
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => {
+    try {
+      const raw = localStorage.getItem(AUDIO_SETTINGS_KEY);
+      if (raw) {
+        return { ...DEFAULT_AUDIO_SETTINGS, ...(JSON.parse(raw) as Partial<AudioSettings>) };
+      }
+    } catch {
+      // Ignore
+    }
+    return DEFAULT_AUDIO_SETTINGS;
+  });
+  const [audioOutputs, setAudioOutputs] = useState<MediaAudioDevice[]>([]);
+  const [audioDiagnostics, setAudioDiagnostics] = useState<AudioDiagnostics>({
+    sinkIdSupported: false,
+    actualSampleRate: 48000,
+    baseLatencyMs: 0,
+    outputLatencyMs: 0,
+    maxChannelCount: 2,
+    state: 'uninitialized',
+  });
+
+  const [midiMappings, setMidiMappings] = useState<MidiMapping[]>(() => {
+    try {
+      const raw = localStorage.getItem(MIDI_MAP_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as MidiMapping[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore
+    }
+    return DEFAULT_MIDI_MAPPINGS;
+  });
+  const [midiLearnActive, setMidiLearnActive] = useState(false);
+  const [armedMidiControlId, setArmedMidiControlId] = useState<string | null>(null);
+  const [midiLogs, setMidiLogs] = useState<MidiEventLog[]>([]);
+
+  const midiExecutorRef = useRef<
+    ((
+      controlId: string,
+      normalizedValue: number,
+      isTrigger: boolean,
+      deltaSteps?: number,
+      behavior?: MidiControlBehavior
+    ) => void) | null
+  >(null);
+  const midiOutPortsRef = useRef<Map<string, MIDIOutput>>(new Map());
+  const logSeqRef = useRef(1);
+  const prevCcValRef = useRef<Record<string, number>>({});
+  const prevViewTrigTimeRef = useRef<Record<string, number>>({});
+
+  const engineRef = useRef<StageAudioEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new StageAudioEngine(program, audioSettings);
+  }
+
+  const refreshDiagnostics = useCallback(() => {
+    if (engineRef.current) {
+      setAudioDiagnostics(engineRef.current.getDiagnostics());
+      setAudioActive(engineRef.current.isRunning());
+    }
+  }, []);
+
+  const refreshAudioDevices = useCallback(async (requestPermission = false) => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      if (requestPermission && navigator.mediaDevices.getUserMedia) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach((t) => t.stop());
+        } catch {
+          // Permission declined or unavailable; still attempt enumerateDevices
+        }
+      }
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const outs = devs
+        .filter((d) => d.kind === 'audiooutput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Saída de Áudio #${idx + 1}`,
+        }));
+      setAudioOutputs(outs);
+    } catch {
+      // Ignore enumeration errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAudioDevices(false);
+    refreshDiagnostics();
+  }, [refreshAudioDevices, refreshDiagnostics]);
+
+  useEffect(() => {
+    engineRef.current?.updateProgram(program);
+  }, [program]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    let lastShown = 0;
+    let disposed = false;
+    eng.setDiagnosticHandler((msg) => {
+      const now = Date.now();
+      if (now - lastShown > 900) {
+        lastShown = now;
+        setParamHint(msg);
+      }
+    });
+    void eng.sampleLibrary.restorePersistedNpno(eng.getContext()).then((restored) => {
+      if (disposed || restored.size === 0) return;
+      setProgram((prev) => {
+        const nextLayers = { ...prev.layers };
+        let changed = false;
+        restored.forEach((preset, layerId) => {
+          nextLayers[layerId] = {
+            ...nextLayers[layerId],
+            customInstrument: {
+              id: preset.id,
+              name: preset.name,
+              presetName: preset.presetName,
+              format: preset.format,
+              fileName: preset.fileName,
+              zoneCount: preset.zones.length,
+            },
+          };
+          changed = true;
+        });
+        return changed ? { ...prev, layers: nextLayers } : prev;
+      });
+    });
+    return () => {
+      disposed = true;
+      eng.setDiagnosticHandler(null);
+      eng.dispose();
+    };
+  }, []);
+
+  const persistAudioSettings = useCallback((next: AudioSettings) => {
+    try {
+      localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const persistMidiMappings = useCallback((next: MidiMapping[]) => {
+    try {
+      localStorage.setItem(MIDI_MAP_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleUpdateAudioSettings = useCallback(
+    (patch: Partial<AudioSettings>) => {
+      setAudioSettings((prev) => {
+        const next = { ...prev, ...patch };
+        persistAudioSettings(next);
+        void engineRef.current?.updateAudioSettings(next).then(() => {
+          refreshDiagnostics();
+        });
+        return next;
+      });
+    },
+    [persistAudioSettings, refreshDiagnostics]
+  );
+
+  const ensureAudio = useCallback(async () => {
+    if (!engineRef.current) return;
+    const running = await engineRef.current.ensureStarted();
+    setAudioActive(running);
+    refreshDiagnostics();
+  }, [refreshDiagnostics]);
+
+  const handleNoteOn = useCallback(
+    (midi: number, velocity = 100, channel = 1) => {
+      if (!audioActive) {
+        void ensureAudio();
+      }
+      engineRef.current?.noteOn(midi, velocity, channel);
+      setActiveNotes((prev) => {
+        if (prev.has(midi)) return prev;
+        const next = new Set(prev);
+        next.add(midi);
+        return next;
+      });
+    },
+    [audioActive, ensureAudio]
+  );
+
+  const handleNoteOff = useCallback((midi: number, channel?: number) => {
+    engineRef.current?.noteOff(midi, channel);
+    setActiveNotes((prev) => {
+      if (!prev.has(midi)) return prev;
+      const next = new Set(prev);
+      next.delete(midi);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSustain = useCallback((down: boolean) => {
+    setSustainDown(down);
+    engineRef.current?.setSustain(down);
+  }, []);
+
+  const handlePanic = useCallback(() => {
+    engineRef.current?.panic();
+    setActiveNotes(new Set());
+    setSustainDown(false);
+  }, []);
+
+  const handleUpsertMidiMapping = useCallback(
+    (mapping: MidiMapping) => {
+      setMidiMappings((prev) => {
+        const idx = prev.findIndex((m) => m.controlId === mapping.controlId);
+        const next = idx >= 0 ? prev.map((m, i) => (i === idx ? mapping : m)) : [...prev, mapping];
+        persistMidiMappings(next);
+        return next;
+      });
+    },
+    [persistMidiMappings]
+  );
+
+  const handleRemoveMidiMapping = useCallback(
+    (controlId: string) => {
+      setMidiMappings((prev) => {
+        const next = prev.filter((m) => m.controlId !== controlId);
+        persistMidiMappings(next);
+        return next;
+      });
+    },
+    [persistMidiMappings]
+  );
+
+  const handleArmMidiControl = useCallback((controlId: string | null) => {
+    if (controlId) {
+      setMidiLearnActive(true);
+      setArmedMidiControlId(controlId);
+      const label = MIDI_CONTROL_BY_ID[controlId]?.label ?? controlId;
+      setParamHint(`MIDI LEARN: Mova controle MIDI para "${label}"`);
+    } else {
+      setArmedMidiControlId(null);
+    }
+  }, []);
+
+  const stepModuleFocus = useCallback((dir: -1 | 1) => {
+    const order: BayFocusMode[] = ['org', 'pno_prg', 'syn', 'fx', 'org_pno_prg', 'syn_fx'];
+    const labels: Record<BayFocusMode, string> = {
+      fit: 'PANEL COMPLETO',
+      org: 'ORGAN',
+      pno_prg: 'PIANO+PROGRAM',
+      syn: 'SYNTH',
+      fx: 'LAYER EFFECTS',
+      org_pno_prg: 'ORGAN + PIANO + PROGRAM',
+      syn_fx: 'SYNTH + LAYER EFFECT',
+    };
+    setViewPreset((vp) => (vp === 'stacked_keys' ? 'complete' : vp));
+    setZoomScale(1.0);
+    setBayFocus((prev) => {
+      let next: BayFocusMode;
+      if (prev === 'fit') {
+        next = dir > 0 ? order[0] : order[order.length - 1];
+      } else {
+        const idx = order.indexOf(prev);
+        next = order[(idx + dir + order.length) % order.length];
+      }
+      setParamHint(`MÓDULO: ${labels[next]}`);
+      return next;
+    });
+  }, []);
+
+  const toggleFullPanelView = useCallback(() => {
+    setZoomScale(1.0);
+    setViewPreset('complete');
+    setBayFocus((prev) => {
+      const next: BayFocusMode = prev === 'fit' ? 'org' : 'fit';
+      setParamHint(next === 'fit' ? 'VISÃO: PANEL COMPLETO' : 'MÓDULO: ORGAN');
+      return next;
+    });
+  }, []);
+
+  const midiStateRef = useRef({
+    selectedMidiInput,
+    audioSettings,
+    midiMappings,
+    armedMidiControlId,
+    programs,
+    midiRouting: program.midiRouting,
+  });
+  midiStateRef.current = {
+    selectedMidiInput,
+    audioSettings,
+    midiMappings,
+    armedMidiControlId,
+    programs,
+    midiRouting: program.midiRouting,
+  };
+
+  useEffect(() => {
+    const nav = navigator as Navigator & {
+      requestMIDIAccess?: () => Promise<MIDIAccess>;
+    };
+    if (!nav.requestMIDIAccess) {
+      setMidiSupported(false);
+      return;
+    }
+    setMidiSupported(true);
+
+    let midiAccess: MIDIAccess | null = null;
+
+    const pushLog = (
+      deviceName: string,
+      channel: number,
+      summary: string,
+      matchedControl?: string
+    ) => {
+      const now = new Date();
+      const timestamp = now.toTimeString().slice(0, 8);
+      setMidiLogs((prev) => [
+        { id: logSeqRef.current++, timestamp, deviceName, channel, summary, matchedControl },
+        ...prev.slice(0, 24),
+      ]);
+    };
+
+    const bindPorts = () => {
+      if (!midiAccess) return;
+      const inNames: string[] = [];
+      const outNames: string[] = [];
+      midiOutPortsRef.current.clear();
+
+      midiAccess.outputs.forEach((output) => {
+        if (output.name) {
+          outNames.push(output.name);
+          midiOutPortsRef.current.set(output.name, output);
+        }
+      });
+
+      midiAccess.inputs.forEach((input) => {
+        if (input.name) inNames.push(input.name);
+        input.onmidimessage = (event: MIDIMessageEvent) => {
+          const st = midiStateRef.current;
+          if (st.selectedMidiInput !== 'all' && input.name !== st.selectedMidiInput) return;
+          const data = event.data;
+          if (!data || data.length < 2) return;
+
+          if (st.audioSettings.midiThru && st.audioSettings.midiOutputId !== 'none') {
+            const outPort = midiOutPortsRef.current.get(st.audioSettings.midiOutputId);
+            try {
+              outPort?.send(Array.from(data));
+            } catch {
+              // Ignore send error
+            }
+          }
+
+          const status = data[0] & 0xf0;
+          const ch = (data[0] & 0x0f) + 1;
+          const d1 = data[1];
+          const d2 = data[2] ?? 0;
+          const devName = input.name ?? 'MIDI In';
+
+          // 1. MIDI LEARN CAPTURE
+          if (st.armedMidiControlId) {
+            let capturedType: MidiMessageType | null = null;
+            let capturedNum = d1;
+            if (status === 0xb0) {
+              capturedType = 'cc';
+              capturedNum = d1;
+            } else if (status === 0x90 && d2 > 0) {
+              capturedType = 'note';
+              capturedNum = d1;
+            } else if (status === 0xe0) {
+              capturedType = 'pb';
+              capturedNum = 0;
+            } else if (status === 0xc0) {
+              capturedType = 'pc';
+              capturedNum = d1;
+            }
+
+            if (capturedType) {
+              const targetId = st.armedMidiControlId;
+              const ctrlDef = MIDI_CONTROL_BY_ID[targetId];
+              const newMapping: MidiMapping = {
+                controlId: targetId,
+                msgType: capturedType,
+                channel: 0, // Omni by default for smooth workflow; editable in modal
+                number: capturedNum,
+                min: 0,
+                max: 1,
+                invert: false,
+                behavior:
+                  targetId === 'pedal:sustain'
+                    ? 'momentary'
+                    : ctrlDef?.kind === 'button'
+                      ? 'toggle'
+                      : 'absolute',
+              };
+              handleUpsertMidiMapping(newMapping);
+              setArmedMidiControlId(null);
+              const badge = formatMidiMappingBadge(newMapping);
+              setParamHint(`MAPEADO: ${ctrlDef?.label ?? targetId} -> ${badge}`);
+              pushLog(devName, ch, `LEARN ${badge}`, ctrlDef?.label ?? targetId);
+              return;
+            }
+          }
+
+          // 2. MATCH CUSTOM MIDI MAPPINGS
+          const matchedMappings = st.midiMappings.filter((m) => {
+            if (m.channel !== 0 && m.channel !== ch) return false;
+            if (m.msgType === 'cc' && status === 0xb0 && m.number === d1) return true;
+            if (m.msgType === 'note' && status === 0x90 && d2 > 0 && m.number === d1) return true;
+            if (m.msgType === 'pb' && status === 0xe0) return true;
+            if (m.msgType === 'pc' && status === 0xc0 && m.number === d1) return true;
+            return false;
+          });
+
+          if (matchedMappings.length > 0) {
+            matchedMappings.forEach((m) => {
+              let rawNorm = 0;
+              let isTrigger = false;
+              let deltaSteps = 0;
+
+              if (m.msgType === 'cc') {
+                rawNorm = d2 / 127;
+                const key = `${ch}:${d1}`;
+                const prev = prevCcValRef.current[key] ?? 0;
+                prevCcValRef.current[key] = d2;
+                const nowMs = performance.now();
+                const lastViewTrig = prevViewTrigTimeRef.current[key] ?? 0;
+                const repeatedHighPress =
+                  m.controlId.startsWith('view:') && d2 === 127 && nowMs - lastViewTrig > 140;
+                isTrigger = (d2 >= 64 && prev < 64) || repeatedHighPress;
+                if (isTrigger && m.controlId.startsWith('view:')) {
+                  prevViewTrigTimeRef.current[key] = nowMs;
+                }
+                if (m.behavior === 'relative') {
+                  deltaSteps = d2 >= 64 ? -(128 - d2) : d2;
+                }
+              } else if (m.msgType === 'note') {
+                rawNorm = d2 / 127;
+                isTrigger = d2 > 0;
+              } else if (m.msgType === 'pb') {
+                const val14 = ((d2 << 7) | d1) / 16383;
+                rawNorm = val14;
+                isTrigger = true;
+              } else if (m.msgType === 'pc') {
+                rawNorm = 1;
+                isTrigger = true;
+              }
+
+              const directed = m.invert ? 1 - rawNorm : rawNorm;
+              const scaled = m.min + directed * (m.max - m.min);
+
+              if (m.controlId === 'pedal:sustain') {
+                const rawDown = directed >= 0.5;
+                const effectiveDown =
+                  st.audioSettings.sustainPolarity === 'Inverted' ? !rawDown : rawDown;
+                handleToggleSustain(effectiveDown);
+              } else if (m.controlId === 'view:module-prev') {
+                if (m.behavior === 'relative' && deltaSteps !== 0) {
+                  stepModuleFocus(deltaSteps > 0 ? -1 : 1);
+                } else if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
+                  stepModuleFocus(-1);
+                }
+              } else if (m.controlId === 'view:module-next') {
+                if (m.behavior === 'relative' && deltaSteps !== 0) {
+                  stepModuleFocus(deltaSteps > 0 ? 1 : -1);
+                } else if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
+                  stepModuleFocus(1);
+                }
+              } else if (m.controlId === 'view:module-full') {
+                if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
+                  toggleFullPanelView();
+                }
+              } else if (
+                m.controlId === 'view:module-org' ||
+                m.controlId === 'view:module-pno' ||
+                m.controlId === 'view:module-syn' ||
+                m.controlId === 'view:module-fx' ||
+                m.controlId === 'view:module-org-pno-prg' ||
+                m.controlId === 'view:module-syn-fx'
+              ) {
+                if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
+                  const targetMap: Record<string, BayFocusMode> = {
+                    'view:module-org': 'org',
+                    'view:module-pno': 'pno_prg',
+                    'view:module-syn': 'syn',
+                    'view:module-fx': 'fx',
+                    'view:module-org-pno-prg': 'org_pno_prg',
+                    'view:module-syn-fx': 'syn_fx',
+                  };
+                  const targetLabelMap: Record<string, string> = {
+                    'view:module-org': 'ORGAN',
+                    'view:module-pno': 'PIANO+PROGRAM',
+                    'view:module-syn': 'SYNTH',
+                    'view:module-fx': 'LAYER EFFECTS',
+                    'view:module-org-pno-prg': 'ORGAN + PIANO + PROGRAM',
+                    'view:module-syn-fx': 'SYNTH + LAYER EFFECT',
+                  };
+                  const targetBay = targetMap[m.controlId];
+                  setViewPreset((vp) => (vp === 'stacked_keys' ? 'complete' : vp));
+                  setZoomScale(1.0);
+                  setBayFocus(targetBay);
+                  setParamHint(`MÓDULO: ${targetLabelMap[m.controlId]}`);
+                }
+              } else {
+                midiExecutorRef.current?.(
+                  m.controlId,
+                  scaled,
+                  isTrigger,
+                  deltaSteps,
+                  m.behavior
+                );
+              }
+            });
+
+            const firstName = MIDI_CONTROL_BY_ID[matchedMappings[0].controlId]?.label ?? matchedMappings[0].controlId;
+            const summary =
+              status === 0xb0
+                ? `CC ${d1} = ${d2}`
+                : status === 0xe0
+                  ? `PitchBend ${((d2 << 7) | d1) - 8192}`
+                  : status === 0xc0
+                    ? `PC #${d1}`
+                    : `Note ${d1} (${d2})`;
+            pushLog(devName, ch, summary, firstName);
+
+            // If mapped to NoteOn, do not double-trigger keybed note
+            if (status === 0x90) return;
+          }
+
+          // 3. STANDARD NOTE / SUSTAIN / PROGRAM CHANGE PERFORMANCE HANDLING
+          const chAccepted =
+            st.midiRouting === 'MultitimbralPerLayer' ||
+            st.audioSettings.globalMidiChannel === 0 ||
+            st.audioSettings.globalMidiChannel === ch;
+
+          if (!chAccepted) return;
+
+          if (status === 0x90 && d2 > 0) {
+            handleNoteOn(d1, d2, ch);
+            pushLog(devName, ch, `NoteOn ${d1} v=${d2}`);
+          } else if (status === 0x80 || (status === 0x90 && d2 === 0)) {
+            handleNoteOff(d1, ch);
+          } else if (status === 0xb0 && d1 === 64 && matchedMappings.length === 0) {
+            const rawDown = d2 >= 64;
+            const effectiveDown =
+              st.audioSettings.sustainPolarity === 'Inverted' ? !rawDown : rawDown;
+            handleToggleSustain(effectiveDown);
+            pushLog(devName, ch, `Sustain ${effectiveDown ? 'ON' : 'OFF'}`, 'Sustain Pedal');
+          } else if (
+            status === 0xc0 &&
+            st.audioSettings.acceptProgramChange &&
+            matchedMappings.length === 0 &&
+            st.programs.length > 0
+          ) {
+            const target = st.programs[d1 % st.programs.length];
+            if (target) {
+              handlePanic();
+              setSelectedProgramId(target.id);
+              setProgram(cloneProgram(target));
+              setParamHint(`MIDI PC #${d1}: ${target.id} · ${target.name}`);
+              pushLog(devName, ch, `PC #${d1}`, target.name);
+            }
+          } else if (status === 0xb0 && matchedMappings.length === 0) {
+            pushLog(devName, ch, `CC ${d1} = ${d2}`);
+          }
+        };
+      });
+      setMidiInputs(inNames);
+      setMidiOutputs(outNames);
+    };
+
+    nav
+      .requestMIDIAccess()
+      .then((access) => {
+        midiAccess = access;
+        bindPorts();
+        access.onstatechange = bindPorts;
+      })
+      .catch(() => {
+        setMidiSupported(false);
+      });
+
+    return () => {
+      if (midiAccess) {
+        midiAccess.inputs.forEach((input) => {
+          input.onmidimessage = null;
+        });
+      }
+    };
+  }, [
+    midiRefreshToken,
+    handleNoteOn,
+    handleNoteOff,
+    handleToggleSustain,
+    handlePanic,
+    handleUpsertMidiMapping,
+    stepModuleFocus,
+    toggleFullPanelView,
+  ]);
+
+  const persistPrograms = useCallback((nextPrograms: StageProgram[]) => {
+    try {
+      localStorage.setItem(PROGRAMS_STORAGE_KEY, JSON.stringify(nextPrograms));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, []);
+
+  const handleSelectProgram = (id: string) => {
+    const found = programs.find((p) => p.id === id);
+    if (!found) return;
+    handlePanic();
+    setSelectedProgramId(id);
+    setProgram(cloneProgram(found));
+    setParamHint(`${found.id} · ${found.name}`);
+  };
+
+  const handleToggleFavorite = (id: string) => {
+    let updatedFavState = true;
+    setPrograms((prev) => {
+      const next = prev.map((p) => {
+        if (p.id !== id) return p;
+        updatedFavState = !(p.favorite === true);
+        return { ...p, favorite: updatedFavState };
+      });
+      persistPrograms(next);
+      return next;
+    });
+    if (program.id === id) {
+      setProgram((prev) => ({ ...prev, favorite: updatedFavState }));
+    }
+    const target = programs.find((p) => p.id === id);
+    if (target) {
+      setParamHint(
+        updatedFavState
+          ? `★ ${target.name} adicionado aos Favoritos`
+          : `☆ ${target.name} removido dos Favoritos`
+      );
+    }
+  };
+
+  const handleClearAllFavorites = () => {
+    setPrograms((prev) => {
+      const next = prev.map((p) => ({ ...p, favorite: false }));
+      persistPrograms(next);
+      return next;
+    });
+    setProgram((prev) => ({ ...prev, favorite: false }));
+    setParamHint('Todos os favoritos foram removidos');
+  };
+
+  const handleSaveCurrentToActiveSlot = () => {
+    const existsInBank = programs.some((p) => p.id === selectedProgramId);
+    if (!existsInBank) {
+      setIsSaveModalOpen(true);
+      return;
+    }
+    const saved = cloneProgram(program);
+    setPrograms((prev) => {
+      const next = prev.map((p) => (p.id === selectedProgramId ? saved : p));
+      persistPrograms(next);
+      return next;
+    });
+    setParamHint(`SALVO NO SLOT · ${program.id} ${program.name}`);
+  };
+
+  const handleRenameProgram = useCallback(
+    (newName: string, category?: string) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      setProgram((prev) => {
+        const updated: StageProgram = {
+          ...prev,
+          name: trimmed,
+          category: category ? category.trim() : prev.category,
+        };
+        setPrograms((all) => {
+          const next = all.map((p) => (p.id === updated.id ? cloneProgram(updated) : p));
+          persistPrograms(next);
+          return next;
+        });
+        return updated;
+      });
+      setParamHint(`PRESET RENOMEADO · ${trimmed}`);
+    },
+    [persistPrograms]
+  );
+
+  const handleSavePresetModalSubmit = useCallback(
+    (opts: { name: string; category: string; favorite: boolean; saveAsNew: boolean }) => {
+      const trimmedName = opts.name.trim() || 'Preset Sem Nome';
+      const trimmedCategory = opts.category.trim() || 'Performance';
+      const existsInBank = programs.some((p) => p.id === selectedProgramId);
+
+      if (opts.saveAsNew || !existsInBank) {
+        const nextSlot = programs.length + 1;
+        const newId = `PRG ${nextSlot}`;
+        const newProg: StageProgram = {
+          ...cloneProgram(program),
+          id: newId,
+          slotIndex: nextSlot,
+          name: trimmedName,
+          category: trimmedCategory,
+          favorite: opts.favorite,
+        };
+        setPrograms((prev) => {
+          const next = [...prev, newProg];
+          persistPrograms(next);
+          return next;
+        });
+        setSelectedProgramId(newId);
+        setProgram(newProg);
+        setParamHint(`NOVO PRESET SALVO · ${newId} ${trimmedName}`);
+      } else {
+        const updated: StageProgram = {
+          ...cloneProgram(program),
+          name: trimmedName,
+          category: trimmedCategory,
+          favorite: opts.favorite,
+        };
+        setProgram(updated);
+        setPrograms((prev) => {
+          const next = prev.map((p) =>
+            p.id === selectedProgramId ? cloneProgram(updated) : p
+          );
+          persistPrograms(next);
+          return next;
+        });
+        setParamHint(`PRESET SALVO NO SLOT · ${program.id} ${trimmedName}`);
+      }
+      setIsSaveModalOpen(false);
+    },
+    [program, programs, selectedProgramId, persistPrograms]
+  );
+
+  const handleUpdateLayer = (id: LayerId, patch: Partial<LayerConfig>) => {
+    setProgram((prev) => ({
+      ...prev,
+      layers: {
+        ...prev.layers,
+        [id]: {
+          ...prev.layers[id],
+          ...patch,
+        },
+      },
+    }));
+  };
+
+  const handleUpdateOrgan = (id: 'organA' | 'organB', patch: Partial<OrganParams>) => {
+    setProgram((prev) => ({
+      ...prev,
+      layers: {
+        ...prev.layers,
+        [id]: {
+          ...prev.layers[id],
+          organ: {
+            ...prev.layers[id].organ!,
+            ...patch,
+          },
+        },
+      },
+    }));
+  };
+
+  const handleUpdatePiano = (id: 'pianoA' | 'pianoB', patch: Partial<PianoParams>) => {
+    setProgram((prev) => ({
+      ...prev,
+      layers: {
+        ...prev.layers,
+        [id]: {
+          ...prev.layers[id],
+          piano: {
+            ...prev.layers[id].piano!,
+            ...patch,
+          },
+        },
+      },
+    }));
+  };
+
+  const handleUpdateSynth = (id: 'synthA' | 'synthB' | 'synthC', patch: Partial<SynthParams>) => {
+    setProgram((prev) => ({
+      ...prev,
+      layers: {
+        ...prev.layers,
+        [id]: {
+          ...prev.layers[id],
+          synth: {
+            ...prev.layers[id].synth!,
+            ...patch,
+          },
+        },
+      },
+    }));
+  };
+
+  const handleUpdateFx = <K extends keyof FxRackParams>(
+    layerId: LayerId,
+    section: K,
+    patch: Partial<FxRackParams[K]>
+  ) => {
+    setProgram((prev) => {
+      const nextLayerFx: Record<LayerId, FxRackParams> = {} as Record<LayerId, FxRackParams>;
+      ALL_LAYER_IDS.forEach((lid) => {
+        nextLayerFx[lid] = cloneFxRack(getLayerFx(prev, lid));
+      });
+      const targetRack = nextLayerFx[layerId];
+      const currentSection = targetRack[section] as Record<string, unknown> | undefined;
+      const updatedSection = {
+        ...(currentSection ?? {}),
+        ...(patch as Record<string, unknown>),
+      } as FxRackParams[K];
+      nextLayerFx[layerId] = {
+        ...targetRack,
+        [section]: updatedSection,
+      };
+      return {
+        ...prev,
+        layerFx: nextLayerFx,
+        fx: layerId === fxFocusLayer ? cloneFxRack(nextLayerFx[layerId]) : prev.fx,
+      };
+    });
+  };
+
+
+
+  const handleExportPatch = () => {
+    const blob = new Blob([JSON.stringify(program, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${program.id.replace(/[:\s]+/g, '-')}_${program.name.toLowerCase().replace(/\s+/g, '_')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportPatch = (patch: StageProgram) => {
+    handlePanic();
+    const cloned = cloneProgram(patch);
+    setPrograms((prev) => {
+      const exists = prev.some((p) => p.id === cloned.id);
+      const next = exists ? prev.map((p) => (p.id === cloned.id ? cloned : p)) : [...prev, cloned];
+      persistPrograms(next);
+      return next;
+    });
+    setSelectedProgramId(cloned.id);
+    setProgram(cloned);
+    setActiveModal('none');
+  };
+
+  const handleImportBank = (patches: StageProgram[]) => {
+    if (patches.length === 0) return;
+    handlePanic();
+    const clonedList = patches.map((p) => cloneProgram(p));
+    setPrograms((prev) => {
+      const byId = new Map<string, StageProgram>();
+      prev.forEach((p) => byId.set(p.id, p));
+      clonedList.forEach((p) => byId.set(p.id, p));
+      const next = Array.from(byId.values());
+      persistPrograms(next);
+      return next;
+    });
+    const first = clonedList[0];
+    setSelectedProgramId(first.id);
+    setProgram(first);
+  };
+
+  const mappedControlIds = new Set(midiMappings.map((m) => m.controlId));
+  const armedControlLabel = armedMidiControlId
+    ? MIDI_CONTROL_BY_ID[armedMidiControlId]?.label ?? armedMidiControlId
+    : null;
+  const savedSlotProgram = programs.find((p) => p.id === selectedProgramId);
+  const isDirty = savedSlotProgram
+    ? JSON.stringify(program) !== JSON.stringify(savedSlotProgram)
+    : false;
+  const activePianoCfg = program.layers[activePianoLayer];
+  const resonanceActive = Boolean(activePianoCfg.piano?.softRelease);
+  const activeOrganCfg = program.layers[activeOrganLayer];
+  const activeSynthCfg = program.layers[activeSynthLayer];
+
+  const handleToggleResonance = () => {
+    const nextRes = !resonanceActive;
+    handleUpdatePiano(activePianoLayer, {
+      softRelease: nextRes,
+      stringResonance: nextRes ? 0.82 : 0.25,
+    });
+    setParamHint(
+      nextRes
+        ? `${activePianoCfg.label} RESONANCIA: String Res + Soft Rel ON`
+        : `${activePianoCfg.label} RESONANCIA: OFF`
+    );
+  };
+
+  const handleApplyNordHint = (layerId: LayerId, preset: ParsedInstrumentPreset) => {
+    const hint = preset.nordFallbackHint;
+    if (hint && (layerId === 'organA' || layerId === 'organB') && hint.organModel) {
+      handleUpdateOrgan(layerId, { model: hint.organModel });
+    }
+    setParamHint(`${layerId.toUpperCase()}: ${preset.name} (${preset.format.toUpperCase()})`);
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0D0F13] text-[#EEF2F6] overflow-hidden">
+      <TopBar
+        program={program}
+        isDirty={isDirty}
+        activeOrganLayer={activeOrganLayer}
+        activePianoLayer={activePianoLayer}
+        activeSynthLayer={activeSynthLayer}
+        fxFocusLayer={fxFocusLayer}
+        transposeSemitones={transposeSemitones}
+        bayFocus={bayFocus}
+        showKeybed={showKeybed}
+        showFavorites={showPresetGrid}
+        activeModal={activeModal}
+        audioActive={audioActive}
+        midiLearnActive={midiLearnActive}
+        armedMidiControlLabel={armedControlLabel}
+        mappedCount={midiMappings.length}
+        midiInputsCount={midiInputs.length}
+        paramHint={paramHint}
+        resonanceActive={resonanceActive}
+        onSelectOrganLayer={setActiveOrganLayer}
+        onSelectPianoLayer={setActivePianoLayer}
+        onSelectSynthLayer={setActiveSynthLayer}
+        onSelectFxFocusLayer={setFxFocusLayer}
+        onToggleScene={() =>
+          setProgram((p) => ({ ...p, scene: p.scene === 1 ? 2 : 1 }))
+        }
+        onChangeTranspose={setTransposeSemitones}
+        onToggleResonance={handleToggleResonance}
+        onToggleFavorites={() => setShowPresetGrid((v) => !v)}
+        onToggleFullWidth={() => {
+          if (bayFocus !== 'fit' || viewPreset !== 'complete') {
+            setBayFocus('fit');
+            setViewPreset('complete');
+            setZoomScale(1.0);
+            setShowKeybed(false);
+          } else {
+            setShowKeybed((v) => !v);
+          }
+        }}
+        onToggleModal={(modal) => {
+          if (modal === 'debug') {
+            refreshDiagnostics();
+            void refreshAudioDevices(false);
+          }
+          setActiveModal(modal);
+        }}
+        onToggleAudio={() => {
+          void ensureAudio();
+        }}
+        onToggleMidiLearn={() => {
+          setMidiLearnActive((prev) => {
+            if (prev) setArmedMidiControlId(null);
+            return !prev;
+          });
+        }}
+        onPanic={handlePanic}
+      />
+
+      <main className="flex-1 min-h-0 flex flex-col overflow-y-auto bg-[#0D0F13]">
+        <NdMatrixPanel
+          program={program}
+          programs={programs}
+          selectedProgramId={selectedProgramId}
+          audioEngine={engineRef.current}
+          audioActive={audioActive}
+          viewPreset={viewPreset}
+          showKeybed={showKeybed}
+          buttonStyle={buttonStyle}
+          zoomScale={zoomScale}
+          textScale={textScale}
+          panelTheme={panelTheme}
+          bayFocus={bayFocus}
+          activeOrganLayer={activeOrganLayer}
+          activePianoLayer={activePianoLayer}
+          activeSynthLayer={activeSynthLayer}
+          fxFocusLayer={fxFocusLayer}
+          transposeSemitones={transposeSemitones}
+          activeNotes={activeNotes}
+          sustainDown={sustainDown}
+          onSelectOrganLayer={setActiveOrganLayer}
+          onSelectPianoLayer={setActivePianoLayer}
+          onSelectSynthLayer={setActiveSynthLayer}
+          onSelectFxFocusLayer={setFxFocusLayer}
+          onChangeTranspose={setTransposeSemitones}
+          onSelectViewPreset={setViewPreset}
+          onToggleKeybed={() => setShowKeybed((v) => !v)}
+          onSelectProgram={handleSelectProgram}
+          onSelectBayFocus={(focus) => {
+            setBayFocus(focus);
+            setZoomScale(1.0);
+          }}
+          onStepModule={stepModuleFocus}
+          onChangeZoomFactor={(factor) => {
+            setZoomScale((z) => Math.max(0.6, Math.min(2.4, Number((z * factor).toFixed(2)))));
+          }}
+          onParamHint={setParamHint}
+          onPanic={handlePanic}
+          onChangeScene={(scene) => setProgram((p) => ({ ...p, scene }))}
+          onChangeBpm={(bpm) => setProgram((p) => ({ ...p, bpm }))}
+          onChangeMasterLevel={(masterLevel) => setProgram((p) => ({ ...p, masterLevel }))}
+          onChangeCrossfade={(splitCrossfade: SplitCrossfade) =>
+            setProgram((p) => ({ ...p, splitCrossfade }))
+          }
+          onUpdateLayer={handleUpdateLayer}
+          onUpdateOrgan={handleUpdateOrgan}
+          onUpdatePiano={handleUpdatePiano}
+          onUpdateSynth={handleUpdateSynth}
+          onUpdateFx={handleUpdateFx}
+          onUpdateMasterComp={(patch) => setProgram((p) => ({ ...p, ...patch }))}
+          onNoteOn={(midi, vel) => handleNoteOn(midi, vel, 1)}
+          onNoteOff={(midi) => handleNoteOff(midi, 1)}
+          onToggleSustain={handleToggleSustain}
+          onExportPatch={handleExportPatch}
+          onSaveToSlot={() => setIsSaveModalOpen(true)}
+          onUndoProgram={() => {
+            if (programs.some((p) => p.id === selectedProgramId)) {
+              handleSelectProgram(selectedProgramId);
+            } else {
+              handlePanic();
+              setProgram(createEmptyProgram());
+              setParamHint('INIT · Programa restaurado');
+            }
+          }}
+          midiLearnActive={midiLearnActive}
+          armedMidiControlId={armedMidiControlId}
+          mappedControlIds={mappedControlIds}
+          onArmMidiControl={handleArmMidiControl}
+          onRegisterMidiExecutor={(exec) => {
+            midiExecutorRef.current = exec;
+          }}
+        />
+
+        <ProgramBankGrid
+          programs={programs}
+          selectedProgramId={selectedProgramId}
+          expanded={showPresetGrid}
+          showKeybed={showKeybed}
+          onToggleExpanded={() => setShowPresetGrid((v) => !v)}
+          onToggleKeybed={() => setShowKeybed((v) => !v)}
+          onSelectProgram={handleSelectProgram}
+          onToggleFavorite={handleToggleFavorite}
+          onClearFavorites={handleClearAllFavorites}
+          onSaveCurrentToActiveSlot={handleSaveCurrentToActiveSlot}
+          onOpenBankModal={() => setActiveModal('ns4b')}
+        />
+      </main>
+
+      <BottomBar
+        viewPreset={viewPreset}
+        bayFocus={bayFocus}
+        buttonStyle={buttonStyle}
+        panelTheme={panelTheme}
+        zoomScale={zoomScale}
+        midiLearnActive={midiLearnActive}
+        armedMidiControlId={armedMidiControlId}
+        mappedControlIds={mappedControlIds}
+        onArmMidiControl={handleArmMidiControl}
+        onSelectViewPreset={setViewPreset}
+        onSelectBayFocus={(focus) => {
+          setBayFocus(focus);
+          setZoomScale(1.0);
+        }}
+        onStepModule={stepModuleFocus}
+        onChangeButtonStyle={setButtonStyle}
+        onChangePanelTheme={setPanelTheme}
+        onChangeZoom={setZoomScale}
+      />
+
+      {/* Modal Overlay for OPEN .NS4B / AUDIO & MIDI / ? HELP */}
+      {activeModal !== 'none' && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setActiveModal('none')}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#16181F] border border-[#9E1922]/50 rounded-lg shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 border-b border-[#272A35] flex items-center justify-between bg-[#101116]">
+              <h2 className="text-sm font-mono font-bold text-[#FF6B74]">
+                {activeModal === 'ns4b'
+                  ? 'DETALLE DO PROGRAMA & TOOLKIT .NS4B'
+                  : activeModal === 'sonido'
+                    ? `LOAD · PASTAS & TIMBRES POR CANAL · ${program.name}`
+                    : activeModal === 'editar'
+                      ? `EDITAR MOTORES · ${program.name}`
+                      : activeModal === 'rendimiento'
+                        ? 'RENDIMIENTO, SPLITS & ROUTING MIDI'
+                        : activeModal === 'debug'
+                          ? 'CONFIGURAÇÃO DE PLACA DE ÁUDIO, MIDI & MAPEAMENTO'
+                          : 'PANEL CONTROLS & SHORTCUTS'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setActiveModal('none')}
+                className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              {(activeModal === 'editar' || activeModal === 'sonido') && (
+                <div className="space-y-4 text-xs">
+                  {/* Modal Sub-Tabs: Per-Channel Sample/SoundFont Folders vs Engine Parameters */}
+                  <div className="flex flex-wrap items-center gap-2 border-b border-[#252A36] pb-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal('sonido')}
+                      className={`px-3 py-1.5 rounded font-mono text-[11px] font-bold border cursor-pointer ${
+                        activeModal === 'sonido'
+                          ? 'bg-[#8F1922] border-[#C82934] text-white'
+                          : 'bg-[#111319] border-[#2C313E] text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      LOAD · PASTAS &amp; TIMBRES POR CANAL (.SF2 / .SF3 / .SFZ / .NPNO / .NSMP3 / .NSMP4)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal('editar')}
+                      className={`px-3 py-1.5 rounded font-mono text-[11px] font-bold border cursor-pointer ${
+                        activeModal === 'editar'
+                          ? 'bg-[#8F1922] border-[#C82934] text-white'
+                          : 'bg-[#111319] border-[#2C313E] text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      MOTORES &amp; PARÂMETROS (ORGAN / PIANO / SYNTH)
+                    </button>
+                  </div>
+
+                  {activeModal === 'sonido' ? (
+                    <ChannelBanksPanel
+                      program={program}
+                      audioEngine={engineRef.current}
+                      onUpdateLayer={handleUpdateLayer}
+                      onApplyNordHint={handleApplyNordHint}
+                    />
+                  ) : (
+                    <>
+                  {/* Organ Section Inspector */}
+                  <div className="bg-[#101116] border border-[#272A35] rounded-md p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-[#FF6B74]">ORGAN SECTION</span>
+                        {(['organA', 'organB'] as const).map((oid) => (
+                          <button
+                            key={oid}
+                            type="button"
+                            onClick={() => setActiveOrganLayer(oid)}
+                            className={`px-2.5 py-1 rounded font-mono text-[11px] border cursor-pointer ${
+                              activeOrganLayer === oid
+                                ? 'bg-[#8F1922] border-[#C82934] text-white'
+                                : 'bg-[#171920] border-[#2C2F3A] text-zinc-300'
+                            }`}
+                          >
+                            {oid === 'organA' ? 'Layer A' : 'Layer B'}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateLayer(activeOrganLayer, {
+                              enabled: !activeOrganCfg.enabled,
+                            })
+                          }
+                          className={`px-2.5 py-1 rounded font-mono text-[11px] border cursor-pointer ${
+                            activeOrganCfg.enabled
+                              ? 'bg-emerald-700/80 border-emerald-500 text-white'
+                              : 'bg-[#171920] border-[#2C2F3A] text-zinc-400'
+                          }`}
+                        >
+                          {activeOrganCfg.enabled ? 'ATIVADO' : 'DESATIVADO'}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={activeOrganCfg.organ?.model ?? 'B3'}
+                          onChange={(e) =>
+                            handleUpdateOrgan(activeOrganLayer, {
+                              model: e.target.value as OrganParams['model'],
+                            })
+                          }
+                          className="h-7 px-2 bg-[#161820] border border-[#2E323D] rounded text-zinc-200 font-mono"
+                        >
+                          {(['B3', 'B3 Bass', 'Vox', 'Farfisa', 'Pipe 1', 'Pipe 2'] as const).map((m) => (
+                            <option key={m} value={m}>
+                              Modelo: {m}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={activeOrganCfg.organ?.rotarySpeed ?? 'Slow'}
+                          onChange={(e) =>
+                            handleUpdateOrgan(activeOrganLayer, {
+                              rotarySpeed: e.target.value as OrganParams['rotarySpeed'],
+                              rotaryEnabled: e.target.value !== 'Stop',
+                            })
+                          }
+                          className="h-7 px-2 bg-[#161820] border border-[#2E323D] rounded text-zinc-200 font-mono"
+                        >
+                          <option value="Slow">Rotary: Slow</option>
+                          <option value="Fast">Rotary: Fast</option>
+                          <option value="Stop">Rotary: Stop</option>
+                        </select>
+                        <select
+                          value={activeOrganCfg.organ?.percussion ?? '3rd'}
+                          onChange={(e) =>
+                            handleUpdateOrgan(activeOrganLayer, {
+                              percussion: e.target.value as OrganParams['percussion'],
+                            })
+                          }
+                          className="h-7 px-2 bg-[#161820] border border-[#2E323D] rounded text-zinc-200 font-mono"
+                        >
+                          <option value="Off">Perc: Off</option>
+                          <option value="2nd">Perc: 2nd</option>
+                          <option value="3rd">Perc: 3rd</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateOrgan(activeOrganLayer, {
+                              vibratoOn: !activeOrganCfg.organ?.vibratoOn,
+                            })
+                          }
+                          className={`px-2.5 h-7 rounded font-mono border cursor-pointer ${
+                            activeOrganCfg.organ?.vibratoOn
+                              ? 'bg-[#8F1922] border-[#C82934] text-white'
+                              : 'bg-[#161820] border-[#2E323D] text-zinc-400'
+                          }`}
+                        >
+                          Vib {activeOrganCfg.organ?.vibratoMode ?? 'C3'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-9 gap-2 pt-1">
+                      {["16'", "5 1/3'", "8'", "4'", "2 2/3'", "2'", "1 3/5'", "1 1/3'", "1'"].map(
+                        (label, dIdx) => {
+                          const drawbars = activeOrganCfg.organ?.drawbars ?? [0, 8, 8, 6, 5, 6, 7, 7, 4];
+                          const val = drawbars[dIdx] ?? 0;
+                          return (
+                            <div
+                              key={label}
+                              className="bg-[#161820] border border-[#262934] rounded p-2 flex flex-col items-center gap-1"
+                            >
+                              <span className="font-mono text-[10px] text-zinc-400">{label}</span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={8}
+                                step={1}
+                                value={val}
+                                onChange={(e) => {
+                                  const next = [...drawbars] as OrganParams['drawbars'];
+                                  next[dIdx] = Number(e.target.value);
+                                  handleUpdateOrgan(activeOrganLayer, { drawbars: next });
+                                }}
+                                className="w-full accent-[#D92632] cursor-pointer"
+                              />
+                              <span className="font-mono text-[11px] font-bold text-white">{val}</span>
+                            </div>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Piano + Synth Loaded Timbre Status */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="bg-[#101116] border border-[#272A35] rounded-md p-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-bold text-[#FF6B74]">PIANO ({activePianoCfg.label})</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateLayer(activePianoLayer, { enabled: !activePianoCfg.enabled })
+                          }
+                          className={`px-2 py-0.5 rounded font-mono text-[11px] border cursor-pointer ${
+                            activePianoCfg.enabled
+                              ? 'bg-emerald-700/80 border-emerald-500 text-white'
+                              : 'bg-[#171920] border-[#2C2F3A] text-zinc-400'
+                          }`}
+                        >
+                          {activePianoCfg.enabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <div className="bg-[#0B0D12] border border-[#232834] rounded px-3 py-2 text-[11px] font-mono text-zinc-300 flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {activePianoCfg.customInstrument
+                            ? `[${activePianoCfg.customInstrument.format.toUpperCase()}] ${activePianoCfg.customInstrument.name}`
+                            : 'Sem timbre carregado (motor nativo removido)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveModal('sonido')}
+                          className="px-2 py-0.5 rounded bg-[#8F1922] hover:bg-[#B2222D] text-white text-[10px] shrink-0 cursor-pointer"
+                        >
+                          LOAD
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bg-[#101116] border border-[#272A35] rounded-md p-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-bold text-[#FF6B74]">SYNTH ({activeSynthCfg.label})</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateLayer(activeSynthLayer, { enabled: !activeSynthCfg.enabled })
+                          }
+                          className={`px-2 py-0.5 rounded font-mono text-[11px] border cursor-pointer ${
+                            activeSynthCfg.enabled
+                              ? 'bg-emerald-700/80 border-emerald-500 text-white'
+                              : 'bg-[#171920] border-[#2C2F3A] text-zinc-400'
+                          }`}
+                        >
+                          {activeSynthCfg.enabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <div className="bg-[#0B0D12] border border-[#232834] rounded px-3 py-2 text-[11px] font-mono text-zinc-300 flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {activeSynthCfg.customInstrument
+                            ? `[${activeSynthCfg.customInstrument.format.toUpperCase()}] ${activeSynthCfg.customInstrument.name}`
+                            : 'Sem timbre carregado (motor nativo removido)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveModal('sonido')}
+                          className="px-2 py-0.5 rounded bg-[#8F1922] hover:bg-[#B2222D] text-white text-[10px] shrink-0 cursor-pointer"
+                        >
+                          LOAD
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeModal === 'rendimiento' && (
+                <div className="space-y-4">
+                  <SplitRouterPanel
+                    program={program}
+                    midiInputs={midiInputs}
+                    selectedMidiInput={selectedMidiInput}
+                    midiSupported={midiSupported}
+                    onSelectMidiInput={setSelectedMidiInput}
+                    onChangeMidiRouting={(midiRouting: MidiRoutingMode) =>
+                      setProgram((p) => ({ ...p, midiRouting }))
+                    }
+                    onChangeSplitPoint={(idx, midiNote) =>
+                      setProgram((p) => {
+                        const next: [number, number, number] = [...p.splitPoints] as [
+                          number,
+                          number,
+                          number,
+                        ];
+                        next[idx] = midiNote;
+                        return { ...p, splitPoints: next };
+                      })
+                    }
+                    onChangeCrossfade={(splitCrossfade: SplitCrossfade) =>
+                      setProgram((p) => ({ ...p, splitCrossfade }))
+                    }
+                  />
+                  <div className="bg-[#101116] border border-[#272A35] rounded-md p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setShowKeybed((v) => !v)}
+                        className={`px-3 py-1.5 rounded font-mono border cursor-pointer ${
+                          showKeybed
+                            ? 'bg-[#8F1922] border-[#C82934] text-white'
+                            : 'bg-[#171920] border-[#2C2F3A] text-zinc-300'
+                        }`}
+                      >
+                        Teclado 88: {showKeybed ? 'VISÍVEL' : 'OCULTO'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProgram((p) => ({ ...p, scene: p.scene === 1 ? 2 : 1 }))}
+                        className="px-3 py-1.5 rounded font-mono border bg-[#171920] border-[#2C2F3A] text-zinc-200 cursor-pointer"
+                      >
+                        Layer Scene: {program.scene === 2 ? 'II' : 'I'}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono text-zinc-300">
+                      <span>Master Level:</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={program.masterLevel}
+                        onChange={(e) =>
+                          setProgram((p) => ({ ...p, masterLevel: Number(e.target.value) }))
+                        }
+                        className="accent-[#D92632]"
+                      />
+                      <span>{Math.round(program.masterLevel * 100)}%</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeModal === 'ns4b' && (
+                <>
+                  {programs.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {programs.slice(0, 16).map((p, idx) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            handleSelectProgram(p.id);
+                            setActiveModal('none');
+                          }}
+                          className={`px-2.5 py-2 rounded border text-left text-xs font-mono transition-colors cursor-pointer ${
+                            p.id === selectedProgramId
+                              ? 'bg-[#6E171E] border-[#D6393F] text-white'
+                              : 'bg-[#111318] border-[#292C36] text-zinc-300 hover:bg-[#1B1E26]'
+                          }`}
+                        >
+                          <div className="text-[10px] text-zinc-400">{idx + 1} · {p.id}</div>
+                          <div className="truncate font-semibold">{p.name}</div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="bg-[#111318] border border-[#292C36] rounded-md px-4 py-3 text-xs font-mono text-zinc-400">
+                      Nenhum timbre nativo no banco. Importe um arquivo <span className="text-zinc-200">.ns4b / .ns4p</span> abaixo ou salve seus próprios timbres.
+                    </div>
+                  )}
+                  <Ns4ToolkitPanel
+                    program={program}
+                    onImportPatch={handleImportPatch}
+                    onImportBank={handleImportBank}
+                  />
+                </>
+              )}
+
+              {activeModal === 'debug' && (
+                <AudioMidiModal
+                  program={program}
+                  audioActive={audioActive}
+                  audioSettings={audioSettings}
+                  audioDiagnostics={audioDiagnostics}
+                  audioOutputs={audioOutputs}
+                  midiSupported={midiSupported}
+                  midiInputs={midiInputs}
+                  midiOutputs={midiOutputs}
+                  selectedMidiInput={selectedMidiInput}
+                  midiMappings={midiMappings}
+                  midiLearnActive={midiLearnActive}
+                  armedControlId={armedMidiControlId}
+                  midiLogs={midiLogs}
+                  onStartAudio={() => {
+                    void ensureAudio();
+                  }}
+                  onUpdateAudioSettings={handleUpdateAudioSettings}
+                  onRefreshAudioDevices={(req) => {
+                    void refreshAudioDevices(req);
+                  }}
+                  onPlayTestTone={(ch) => {
+                    void engineRef.current?.playTestTone(ch);
+                  }}
+                  onRefreshMidiDevices={() => setMidiRefreshToken((n) => n + 1)}
+                  onSelectMidiInput={setSelectedMidiInput}
+                  onChangeMidiRouting={(midiRouting: MidiRoutingMode) =>
+                    setProgram((p) => ({ ...p, midiRouting }))
+                  }
+                  onChangeSplitPoint={(idx, midiNote) =>
+                    setProgram((p) => {
+                      const next: [number, number, number] = [...p.splitPoints] as [
+                        number,
+                        number,
+                        number,
+                      ];
+                      next[idx] = midiNote;
+                      return { ...p, splitPoints: next };
+                    })
+                  }
+                  onChangeCrossfade={(splitCrossfade: SplitCrossfade) =>
+                    setProgram((p) => ({ ...p, splitCrossfade }))
+                  }
+                  onToggleMidiLearn={() => {
+                    setMidiLearnActive((prev) => {
+                      if (prev) setArmedMidiControlId(null);
+                      return !prev;
+                    });
+                  }}
+                  onArmControl={handleArmMidiControl}
+                  onUpsertMapping={handleUpsertMidiMapping}
+                  onRemoveMapping={handleRemoveMidiMapping}
+                  onResetDefaultMappings={() => {
+                    setMidiMappings(DEFAULT_MIDI_MAPPINGS);
+                    persistMidiMappings(DEFAULT_MIDI_MAPPINGS);
+                    setParamHint('Mapeamento MIDI restaurado para padrão Nord Stage 4');
+                  }}
+                  onClearAllMappings={() => {
+                    setMidiMappings([]);
+                    persistMidiMappings([]);
+                    setParamHint('Todos os mapeamentos MIDI foram limpos');
+                  }}
+                  onImportMappings={(imported) => {
+                    setMidiMappings(imported);
+                    persistMidiMappings(imported);
+                    setParamHint(`${imported.length} mapeamentos MIDI importados`);
+                  }}
+                  onClearLogs={() => setMidiLogs([])}
+                />
+              )}
+
+              {activeModal === 'help' && (
+                <div className="space-y-4 text-xs text-zinc-300 leading-relaxed font-sans">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="bg-[#101116] border border-[#272A35] rounded p-3.5 space-y-2">
+                      <h3 className="font-mono font-bold text-[#FF6B74]">Controles & Atalhos</h3>
+                      <p>
+                        <strong className="text-white">Teclado do PC:</strong> <span className="font-mono">Z–M</span> (oitava grave), <span className="font-mono">Q–P</span> (oitava aguda), <span className="font-mono">Espaço</span> (pedal Sustain).
+                      </p>
+                      <p>
+                        <strong className="text-white">Zoom por Módulo:</strong> Dê duplo clique em <span className="font-mono">ORGAN</span>, <span className="font-mono">PIANO</span>, <span className="font-mono">PROGRAM</span>, <span className="font-mono">SYNTH</span> ou <span className="font-mono">EFFECTS</span> (ou use <span className="font-mono">AMPLIAR MÓDULO</span>).
+                      </p>
+                      <p>
+                        <strong className="text-white">Escala de Fonte OLED:</strong>
+                      </p>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setTextScale((t) => Math.max(0.85, Number((t - 0.05).toFixed(2))))}
+                          className="px-2.5 py-1 bg-[#1D1F27] border border-[#323542] rounded text-white cursor-pointer"
+                        >
+                          A-
+                        </button>
+                        <span className="font-mono text-zinc-200">{Math.round(textScale * 100)}%</span>
+                        <button
+                          type="button"
+                          onClick={() => setTextScale((t) => Math.min(1.25, Number((t + 0.05).toFixed(2))))}
+                          className="px-2.5 py-1 bg-[#1D1F27] border border-[#323542] rounded text-white cursor-pointer"
+                        >
+                          A+
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bg-[#101116] border border-[#272A35] rounded p-3.5 space-y-2">
+                      <h3 className="font-mono font-bold text-[#FF6B74]">Arquitetura 7 Racks Independentes</h3>
+                      <p>
+                        Cada uma das 7 camadas (<span className="font-mono text-zinc-100">Organ A/B</span>, <span className="font-mono text-zinc-100">Piano A/B</span>, <span className="font-mono text-zinc-100">Synth A/B/C</span>) possui seu próprio rack independente de efeitos (<span className="font-mono text-zinc-100">MOD1</span>, <span className="font-mono text-zinc-100">MOD2</span>, <span className="font-mono text-zinc-100">AMP/EQ</span>, <span className="font-mono text-zinc-100">DELAY</span>, <span className="font-mono text-zinc-100">REVERB</span>).
+                      </p>
+                      <p>
+                        Alterne o foco pelo seletor <span className="font-mono text-zinc-100">FX: ...</span> no topo ou pelos botões de foco no painel <span className="font-mono text-zinc-100">LAYER EFFECTS</span>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal para Renomear e Salvar Presets Completos */}
+      <SavePresetModal
+        isOpen={isSaveModalOpen}
+        program={program}
+        programsCount={programs.length}
+        onClose={() => setIsSaveModalOpen(false)}
+        onSave={handleSavePresetModalSubmit}
+      />
+    </div>
+  );
+}

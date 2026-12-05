@@ -1,0 +1,6 @@
+{
+  "name": "Nord Stage 4",
+  "description": "Browser-based 3-engine, 7-layer stage synthesizer workstation and preset toolkit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

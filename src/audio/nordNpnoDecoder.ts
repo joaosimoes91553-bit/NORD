@@ -1,0 +1,737 @@
+export const NORD_SAMPLE_RATE = 35002;
+export const NPNO_BLOCK_WORDS = 511;
+export const NPNO_OVERLAP = 64;
+export const MAX_ORDER = 4;
+export const NPNO_LADDER_UNITY = 0x00800000;
+export const NPNO_DECAY_PER_UNIT = 0.024;
+
+export const NPNO_ANCHOR_MIDI_NOTES = [36, 48, 60, 72, 84] as const;
+
+const REACH_MED = [
+  127, 105, 99, 91, 83, 75, 67, 61, 55, 51, 47, 43, 39, 37, 31, 29, 25, 21, 17, 15, 11,
+] as const;
+
+export interface NpnoStrokeMeta {
+  strokeIndex: number;
+  recordIndex: number;
+  rootMidi: number;
+  audioOffsetInBody: number;
+  bank: number;
+  layer: number;
+  frames: number;
+  blocks: number;
+  seeds: [Int16Array, Int16Array];
+  loopStartFrame: number;
+  loopLenFrames: number;
+  decayRaw: number;
+  decayDbPerSec: number;
+  trimRaw: number;
+  thresholdRaw: number;
+  effectiveThreshold: number;
+  gainLinear: number;
+  velMin: number;
+  velMax: number;
+}
+
+export interface NpnoIndex {
+  generation: number;
+  streamVersion: number;
+  libraryVersion: 4 | 5 | 6;
+  isV6: boolean;
+  bodyStart: number;
+  bodyEnd: number;
+  channels: 1 | 2;
+  strokeCount: number;
+  name: string;
+  variant: string;
+  longName: string;
+  description: string;
+  libGainTenths: number;
+  keyMap: Uint8Array;
+  fineTuneCents: Float32Array;
+  roots: Uint8Array;
+  strokes: NpnoStrokeMeta[];
+  strokesByRoot: Map<number, NpnoStrokeMeta[]>;
+  coveredRoots: number[];
+}
+
+export interface NpnoDecodedPcm {
+  channels: 1 | 2;
+  sampleRate: number;
+  frames: number;
+  pcmLeft: Float32Array;
+  pcmRight?: Float32Array;
+}
+
+export interface CachedRegion {
+  strokeIndex: number;
+  pcm: NpnoDecodedPcm;
+  buffer: AudioBuffer | null;
+}
+
+export interface NpnoRuntimeBank {
+  fileBytes: Uint8Array;
+  index: NpnoIndex;
+  decodedStrokes: Map<number, CachedRegion>;
+}
+
+function readAsciiRange(bytes: Uint8Array, start: number, end: number): string {
+  let out = '';
+  const limit = Math.min(bytes.length, end);
+  for (let i = start; i < limit; i++) {
+    const b = bytes[i];
+    if (b === 0) break;
+    if (b >= 32 && b <= 126) {
+      out += String.fromCharCode(b);
+    }
+  }
+  return out.trim();
+}
+
+function be16(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 8) | bytes[offset + 1]) >>> 0;
+}
+
+function beI16(bytes: Uint8Array, offset: number): number {
+  const u = be16(bytes, offset);
+  return u >= 0x8000 ? u - 0x10000 : u;
+}
+
+function be32(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) |
+      (bytes[offset + 1] << 16) |
+      (bytes[offset + 2] << 8) |
+      bytes[offset + 3]) >>>
+    0
+  );
+}
+
+function le32(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+function thresholdToTopVelocity(threshold: number): number {
+  const clamped = Math.max(0, Math.min(200, threshold));
+  const step = Math.floor(clamped / 10);
+  const low = REACH_MED[step] ?? 11;
+  const high = REACH_MED[step + 1] ?? low;
+  const rem = clamped % 10;
+  return low - Math.ceil(((low - high) * rem) / 10);
+}
+
+export function parseNpnoIndex(buffer: ArrayBuffer): NpnoIndex {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 0x800) {
+    throw new Error('Arquivo .npno muito pequeno ou truncado.');
+  }
+
+  // Container externo CBIN
+  const magic = readAsciiRange(bytes, 0, 4);
+  if (magic !== 'CBIN') {
+    throw new Error(`Assinatura CBIN inválida ("${magic || 'desconhecida'}").`);
+  }
+
+  const generation = le32(bytes, 0x04);
+  if (generation !== 0 && generation !== 1) {
+    throw new Error(`Geração CBIN não suportada: ${generation} (esperado 0 ou 1).`);
+  }
+
+  const tag = readAsciiRange(bytes, 8, 12);
+  if (tag !== 'npno') {
+    throw new Error(`Tag de container inválida ("${tag || 'desconhecida'}"), esperado "npno".`);
+  }
+
+  const bodyStart = generation === 0 ? 0x18 : 0x2c;
+  const bodyEnd = generation === 0 ? bytes.length - 2 : bytes.length;
+  if (bodyEnd <= bodyStart + 0x732) {
+    throw new Error('Corpo CNSP truncado no arquivo .npno.');
+  }
+
+  // Stream interno CNSP (offsets relativos ao início do body)
+  const cnspSig = readAsciiRange(bytes, bodyStart, bodyStart + 4);
+  if (cnspSig !== 'CNSP') {
+    throw new Error(`Assinatura interna CNSP inválida ("${cnspSig || 'desconhecida'}").`);
+  }
+
+  const streamVersion = be16(bytes, bodyStart + 0x04);
+  if (streamVersion < 0x300 || streamVersion > 0x4ff) {
+    throw new Error(
+      `Versão CNSP não suportada: 0x${streamVersion.toString(16)} (esperado v4, v5 0x450 ou v6 0x464).`
+    );
+  }
+  const libraryVersion: 4 | 5 | 6 =
+    streamVersion >= 0x464 ? 6 : streamVersion >= 0x450 ? 5 : 4;
+  const isV6 = libraryVersion === 6;
+
+  const rawChannels = be16(bytes, bodyStart + 0x61e);
+  if (rawChannels !== 1 && rawChannels !== 2) {
+    throw new Error(`Número de canais inválido (${rawChannels}); esperado 1 ou 2.`);
+  }
+  const channels: 1 | 2 = rawChannels;
+  const strokeCount = be16(bytes, bodyStart + 0x620);
+
+  // Metadados ASCII
+  const combinedName = readAsciiRange(bytes, bodyStart + 0x1c, bodyStart + 0x3c);
+  const hashIdx = combinedName.indexOf('#');
+  const name = (hashIdx >= 0 ? combinedName.slice(0, hashIdx) : combinedName).trim() || 'Nord Piano';
+  const variant = hashIdx >= 0 ? combinedName.slice(hashIdx + 1).trim() : '';
+  const longName = isV6 ? readAsciiRange(bytes, bodyStart + 0x3c, bodyStart + 0x5c) : '';
+  const description = isV6 ? readAsciiRange(bytes, bodyStart + 0x5c, bodyStart + 0x7c) : '';
+
+  // keyMap (128 bytes em 0x8c)
+  const keyMap = new Uint8Array(128);
+  keyMap.set(bytes.subarray(bodyStart + 0x8c, bodyStart + 0x8c + 128));
+
+  // fineTuneCents (128 bytes signed int8 * 0.7 em 0x18c)
+  const fineTuneCents = new Float32Array(128);
+  for (let i = 0; i < 128; i++) {
+    const raw = bytes[bodyStart + 0x18c + i];
+    const signed = raw >= 128 ? raw - 256 : raw;
+    fineTuneCents[i] = signed * 0.7;
+  }
+
+  // Ganho global da biblioteca (int8 em 0x40c, em décimos de dB)
+  const rawLibGain = bytes[bodyStart + 0x40c];
+  const libGainTenths = rawLibGain >= 128 ? rawLibGain - 256 : rawLibGain;
+
+  // Reconstruir lista roots de tamanho strokeCount lendo 128 contagens uint16 BE em 0x622
+  const roots = new Uint8Array(strokeCount);
+  let rootCursor = 0;
+  for (let note = 0; note < 128 && rootCursor < strokeCount; note++) {
+    const cnt = be16(bytes, bodyStart + 0x622 + note * 2);
+    for (let k = 0; k < cnt && rootCursor < strokeCount; k++) {
+      roots[rootCursor++] = note;
+    }
+  }
+
+  // Ler registros de 118 bytes a partir de 0x732 e filtrar bank === 0
+  const RECORD_SIZE = 118;
+  const dirStart = bodyStart + 0x732;
+  const maxRecords = Math.min(strokeCount, Math.floor((bodyEnd - dirStart) / RECORD_SIZE));
+
+  const strokes: NpnoStrokeMeta[] = [];
+  const strokesByRoot = new Map<number, NpnoStrokeMeta[]>();
+
+  for (let i = 0; i < maxRecords; i++) {
+    const recOff = dirStart + i * RECORD_SIZE;
+    const bank = bytes[recOff + 0x04];
+    if (bank !== 0) continue;
+
+    const rootMidi = i < rootCursor ? roots[i] : 60;
+    const audioOffsetInBody = be32(bytes, recOff + 0x00);
+    const layer = bytes[recOff + 0x05];
+    const frames = be32(bytes, recOff + 0x06);
+    const blocks = be16(bytes, recOff + 0x0a);
+
+    const seed0 = new Int16Array(4);
+    const seed1 = new Int16Array(4);
+    for (let j = 0; j < 4; j++) {
+      seed0[j] = beI16(bytes, recOff + 0x0c + j * 2);
+      seed1[j] = beI16(bytes, recOff + 0x14 + j * 2);
+    }
+
+    const loopStartFrame = be32(bytes, recOff + 0x1c);
+    const loopLenFrames = be32(bytes, recOff + 0x20);
+    const decayRaw = be32(bytes, recOff + 0x2e);
+    const trimRaw = beI16(bytes, recOff + 0x34);
+    const thresholdRaw = bytes[recOff + 0x74];
+
+    let gainDb = libGainTenths / 10;
+    if (isV6) {
+      gainDb = Math.min(10.8, gainDb + -trimRaw * 0.1);
+    } else {
+      if (trimRaw < 0) gainDb = -120;
+      else gainDb -= trimRaw;
+    }
+    const gainLinear = gainDb <= -90 ? 0.0001 : Math.pow(10, gainDb / 20);
+
+    const decayDbPerSec =
+      loopLenFrames > 0 && decayRaw > 0 && decayRaw < NPNO_LADDER_UNITY
+        ? (NPNO_LADDER_UNITY - decayRaw) * NPNO_DECAY_PER_UNIT
+        : 0;
+
+    const stroke: NpnoStrokeMeta = {
+      strokeIndex: strokes.length,
+      recordIndex: i,
+      rootMidi,
+      audioOffsetInBody,
+      bank,
+      layer,
+      frames,
+      blocks,
+      seeds: [seed0, seed1],
+      loopStartFrame,
+      loopLenFrames,
+      decayRaw,
+      decayDbPerSec,
+      trimRaw,
+      thresholdRaw,
+      effectiveThreshold: thresholdRaw,
+      gainLinear,
+      velMin: 0,
+      velMax: 127,
+    };
+
+    strokes.push(stroke);
+    const bucket = strokesByRoot.get(rootMidi);
+    if (bucket) bucket.push(stroke);
+    else strokesByRoot.set(rootMidi, [stroke]);
+  }
+
+  // Calcular janelas de velocity por rootMidi
+  const scale = isV6 ? 1 : 5;
+  for (const list of strokesByRoot.values()) {
+    list.sort((a, b) => a.layer - b.layer);
+
+    if (list.length === 1) {
+      list[0].effectiveThreshold = 0;
+      list[0].velMin = 0;
+      list[0].velMax = 127;
+      continue;
+    }
+
+    let prevLouderLayer: number | undefined;
+    for (const s of list) {
+      const effectiveThresh =
+        isV6 && s.thresholdRaw > 0
+          ? s.thresholdRaw
+          : Math.ceil(((prevLouderLayer ?? 0) * scale + s.layer * scale) / 2);
+      s.effectiveThreshold = effectiveThresh;
+      prevLouderLayer = s.layer;
+    }
+
+    list.sort((a, b) => a.effectiveThreshold - b.effectiveThreshold);
+    const topVels = list.map((s) => thresholdToTopVelocity(s.effectiveThreshold));
+
+    for (let idx = 0; idx < list.length; idx++) {
+      const topVel = topVels[idx];
+      const velMax = idx === 0 ? 127 : Math.max(1, topVel);
+      const nextTopVel = idx + 1 < list.length ? topVels[idx + 1] : 0;
+      const velMin = idx + 1 < list.length ? Math.min(velMax, nextTopVel + 1) : 0;
+      list[idx].velMax = velMax;
+      list[idx].velMin = velMin;
+    }
+  }
+
+  const coveredRoots = Array.from(strokesByRoot.keys()).sort((a, b) => a - b);
+
+  return {
+    generation,
+    streamVersion,
+    libraryVersion,
+    isV6,
+    bodyStart,
+    bodyEnd,
+    channels,
+    strokeCount,
+    name,
+    variant,
+    longName,
+    description,
+    libGainTenths,
+    keyMap,
+    fineTuneCents,
+    roots,
+    strokes,
+    strokesByRoot,
+    coveredRoots,
+  };
+}
+
+export function decodeNpnoStroke(
+  fileBytes: Uint8Array,
+  index: NpnoIndex,
+  strokeIndex: number
+): NpnoDecodedPcm {
+  const stroke = index.strokes[strokeIndex];
+  if (!stroke) {
+    throw new Error(`Stroke #${strokeIndex} não encontrado no índice .npno.`);
+  }
+
+  const channels = index.channels;
+  const totalFrames = stroke.frames;
+  const pcmLeft = new Float32Array(totalFrames);
+  const pcmRight = channels === 2 ? new Float32Array(totalFrames) : undefined;
+
+  if (totalFrames === 0 || stroke.blocks === 0) {
+    return {
+      channels,
+      sampleRate: NORD_SAMPLE_RATE,
+      frames: totalFrames,
+      pcmLeft,
+      pcmRight,
+    };
+  }
+
+  const blockBytes = NPNO_BLOCK_WORDS * 2 * channels;
+  const baseOffset = index.bodyStart + stroke.audioOffsetInBody;
+  const history = [new Int32Array(4), new Int32Array(4)];
+  for (let c = 0; c < channels; c++) {
+    for (let j = 0; j < 4; j++) {
+      history[c][j] = stroke.seeds[c][3 - j];
+    }
+  }
+
+  const maxBlockFrames = 8 * (blockBytes - 2) + 8;
+  const blockBuf = [new Int32Array(maxBlockFrames), new Int32Array(maxBlockFrames)];
+
+  let emitted = 0;
+
+  for (let b = 0; b < stroke.blocks && emitted < totalFrames; b++) {
+    const rawOffset = baseOffset + b * blockBytes;
+    if (rawOffset + 2 > fileBytes.length) break;
+
+    const headerWord = be16(fileBytes, rawOffset);
+    const width = Math.max(1, Math.min(16, headerWord & 0x1f));
+    const order = Math.min(MAX_ORDER, (headerWord >> 5) & 0x7);
+
+    const blockFrames = Math.floor((8 * (blockBytes - 2)) / (width * channels));
+    const owned = Math.max(0, blockFrames - NPNO_OVERLAP);
+    if (owned <= 0) break;
+
+    const blockLimit = Math.min(fileBytes.length, rawOffset + blockBytes);
+    let bytePos = rawOffset + 2;
+    let bitBuf = 0;
+    let bitsInBuf = 0;
+    const widthMask = (1 << width) - 1;
+    const signBit = 1 << (width - 1);
+    const signSub = 1 << width;
+
+    for (let f = 0; f < blockFrames; f++) {
+      for (let c = 0; c < channels; c++) {
+        while (bitsInBuf < width) {
+          const nextWord = bytePos + 1 < blockLimit ? be16(fileBytes, bytePos) : 0;
+          bytePos += 2;
+          bitBuf = (bitBuf | (nextWord << bitsInBuf)) >>> 0;
+          bitsInBuf += 16;
+        }
+        const u = (bitBuf & widthMask) >>> 0;
+        bitBuf >>>= width;
+        bitsInBuf -= width;
+
+        const residual = (u & signBit) !== 0 ? u - signSub : u;
+
+        const h = history[c];
+        let pred = 0;
+        if (order === 1) {
+          pred = h[0];
+        } else if (order === 2) {
+          pred = 2 * h[0] - h[1];
+        } else if (order === 3) {
+          pred = 3 * h[0] - 3 * h[1] + h[2];
+        } else if (order === 4) {
+          pred = 4 * h[0] - 6 * h[1] + 4 * h[2] - h[3];
+        }
+
+        const sample = pred + residual;
+        h[3] = h[2];
+        h[2] = h[1];
+        h[1] = h[0];
+        h[0] = sample;
+
+        blockBuf[c][f] = sample;
+      }
+    }
+
+    // Restaurar history antes dos 64 frames de overlap
+    for (let c = 0; c < channels; c++) {
+      for (let j = 0; j < 4; j++) {
+        const idx = owned - 1 - j;
+        history[c][j] = idx >= 0 ? blockBuf[c][idx] : 0;
+      }
+    }
+
+    const toEmit = Math.min(owned, totalFrames - emitted);
+    for (let f = 0; f < toEmit; f++) {
+      const sL = blockBuf[0][f];
+      const clampedL = sL < -32768 ? -32768 : sL > 32767 ? 32767 : sL;
+      pcmLeft[emitted + f] = clampedL / 32768;
+
+      if (pcmRight) {
+        const sR = blockBuf[1][f];
+        const clampedR = sR < -32768 ? -32768 : sR > 32767 ? 32767 : sR;
+        pcmRight[emitted + f] = clampedR / 32768;
+      }
+    }
+    emitted += toEmit;
+  }
+
+  return {
+    channels,
+    sampleRate: NORD_SAMPLE_RATE,
+    frames: totalFrames,
+    pcmLeft,
+    pcmRight,
+  };
+}
+
+export function createAudioBufferFromNpnoPcm(
+  ctx: BaseAudioContext,
+  pcm: NpnoDecodedPcm
+): AudioBuffer {
+  const frameLen = Math.max(1, pcm.frames);
+  const buffer = ctx.createBuffer(pcm.channels, frameLen, pcm.sampleRate);
+  buffer.getChannelData(0).set(pcm.pcmLeft);
+  if (pcm.channels === 2 && pcm.pcmRight) {
+    buffer.getChannelData(1).set(pcm.pcmRight);
+  }
+  return buffer;
+}
+
+export function resolveNpnoRootForMidi(index: NpnoIndex, midiNote: number): number | null {
+  const clampedMidi = Math.max(0, Math.min(127, Math.round(midiNote)));
+  const direct = index.keyMap[clampedMidi];
+  if (direct !== 0xff && index.strokesByRoot.has(direct)) {
+    return direct;
+  }
+  let bestRoot: number | null = null;
+  let bestDist = Infinity;
+  for (const r of index.coveredRoots) {
+    const dist = Math.abs(r - clampedMidi);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestRoot = r;
+    }
+  }
+  return bestRoot;
+}
+
+export function pickNpnoStrokeForNote(
+  index: NpnoIndex,
+  midiNote: number,
+  midiVelocity: number
+): { rootMidi: number; stroke: NpnoStrokeMeta; fineTuneCents: number } | null {
+  const clampedMidi = Math.max(0, Math.min(127, Math.round(midiNote)));
+  const vel = Math.max(1, Math.min(127, Math.round(midiVelocity)));
+  const rootMidi = resolveNpnoRootForMidi(index, clampedMidi);
+  if (rootMidi === null) return null;
+
+  const list = index.strokesByRoot.get(rootMidi);
+  if (!list || list.length === 0) return null;
+
+  let chosen = list.find((s) => vel >= s.velMin && vel <= s.velMax);
+  if (!chosen) {
+    let bestDiff = Infinity;
+    for (const s of list) {
+      const midVel = (s.velMin + s.velMax) * 0.5;
+      const diff = Math.abs(vel - midVel);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        chosen = s;
+      }
+    }
+  }
+  if (!chosen) chosen = list[0];
+
+  return {
+    rootMidi,
+    stroke: chosen,
+    fineTuneCents: index.fineTuneCents[clampedMidi] ?? 0,
+  };
+}
+
+export function createNpnoRuntimeBank(buffer: ArrayBuffer): NpnoRuntimeBank {
+  const fileBytes = new Uint8Array(buffer);
+  const index = parseNpnoIndex(buffer);
+  return {
+    fileBytes,
+    index,
+    decodedStrokes: new Map<number, CachedRegion>(),
+  };
+}
+
+export function getOrDecodeNpnoStroke(
+  bank: NpnoRuntimeBank,
+  strokeIndex: number,
+  ctx?: BaseAudioContext | null
+): CachedRegion {
+  let region = bank.decodedStrokes.get(strokeIndex);
+  if (!region) {
+    const pcm = decodeNpnoStroke(bank.fileBytes, bank.index, strokeIndex);
+    region = {
+      strokeIndex,
+      pcm,
+      buffer: ctx ? createAudioBufferFromNpnoPcm(ctx, pcm) : null,
+    };
+    bank.decodedStrokes.set(strokeIndex, region);
+  } else if (ctx && !region.buffer) {
+    region.buffer = createAudioBufferFromNpnoPcm(ctx, region.pcm);
+  }
+  return region;
+}
+
+export function prewarmNpnoAnchorStrokes(
+  bank: NpnoRuntimeBank,
+  ctx?: BaseAudioContext | null
+): number {
+  const seen = new Set<number>();
+  let count = 0;
+  for (const anchorMidi of NPNO_ANCHOR_MIDI_NOTES) {
+    const pick = pickNpnoStrokeForNote(bank.index, anchorMidi, 127);
+    if (!pick) continue;
+    if (seen.has(pick.stroke.strokeIndex)) continue;
+    seen.add(pick.stroke.strokeIndex);
+    getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+    count++;
+  }
+  return count;
+}
+
+// ============================================================
+// Persistência IndexedDB para arquivos .npno (Nord Piano Library v4/v5/v6)
+// ============================================================
+const NPNO_IDB_NAME = 'nd_stage4_npno_library_v1';
+const NPNO_IDB_STORE = 'npno_banks';
+
+export interface PersistedNpnoRecord {
+  id: string; // `${layerId}::${presetId}`
+  layerId: string;
+  presetId: string;
+  fileName: string;
+  folderName: string | null;
+  active: boolean;
+  buffer: ArrayBuffer;
+  savedAt: number;
+}
+
+function openNpnoIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(NPNO_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(NPNO_IDB_STORE)) {
+          const store = db.createObjectStore(NPNO_IDB_STORE, { keyPath: 'id' });
+          store.createIndex('layerId', 'layerId', { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveNpnoChannelRecordsToIdb(
+  layerId: string,
+  records: Array<Omit<PersistedNpnoRecord, 'id' | 'layerId' | 'savedAt'>>
+): Promise<void> {
+  const db = await openNpnoIdb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(NPNO_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(NPNO_IDB_STORE);
+      const idx = store.index('layerId');
+      const cursorReq = idx.openCursor(IDBKeyRange.only(layerId));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        } else {
+          const now = Date.now();
+          for (const rec of records) {
+            store.put({
+              id: `${layerId}::${rec.presetId}`,
+              layerId,
+              presetId: rec.presetId,
+              fileName: rec.fileName,
+              folderName: rec.folderName,
+              active: rec.active,
+              buffer: rec.buffer,
+              savedAt: now,
+            } satisfies PersistedNpnoRecord);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function updateActiveNpnoInIdb(
+  layerId: string,
+  activePresetId: string
+): Promise<void> {
+  const db = await openNpnoIdb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(NPNO_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(NPNO_IDB_STORE);
+      const idx = store.index('layerId');
+      const cursorReq = idx.openCursor(IDBKeyRange.only(layerId));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as PersistedNpnoRecord;
+          if (val.active !== (val.presetId === activePresetId)) {
+            val.active = val.presetId === activePresetId;
+            cursor.update(val);
+          }
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteNpnoLayerFromIdb(layerId: string): Promise<void> {
+  const db = await openNpnoIdb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(NPNO_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(NPNO_IDB_STORE);
+      const idx = store.index('layerId');
+      const cursorReq = idx.openCursor(IDBKeyRange.only(layerId));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadAllNpnoFromIdb(): Promise<PersistedNpnoRecord[]> {
+  const db = await openNpnoIdb();
+  if (!db) return [];
+  try {
+    return await new Promise<PersistedNpnoRecord[]>((resolve) => {
+      const tx = db.transaction(NPNO_IDB_STORE, 'readonly');
+      const store = tx.objectStore(NPNO_IDB_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as PersistedNpnoRecord[]) ?? []);
+      req.onerror = () => resolve([]);
+    });
+  } finally {
+    db.close();
+  }
+}
