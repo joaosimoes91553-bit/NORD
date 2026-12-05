@@ -21,6 +21,7 @@ import {
   getOrDecodeNpnoStroke,
   pickNpnoStrokeForNote,
 } from './nordNpnoDecoder';
+import { isAsioSinkId, isDesktopOrLocalRuntime } from './asioBridge';
 
 interface ActiveVoice {
   note: number;
@@ -102,31 +103,57 @@ export function computeZoneGain(
   return 0;
 }
 
+const DRIVE_CURVE_CACHE = new Map<number, Float32Array<ArrayBuffer>>();
+
 function makeDriveCurve(amount: number): Float32Array<ArrayBuffer> {
+  const key = Math.round(Math.max(0, Math.min(1, amount)) * 100);
+  const cached = DRIVE_CURVE_CACHE.get(key);
+  if (cached) return cached;
+
   const samples = 1024;
   const buffer = new ArrayBuffer(samples * 4);
   const curve = new Float32Array(buffer);
-  const k = amount * 28;
+  const k = (key / 100) * 28;
   if (k <= 0.01) {
     for (let i = 0; i < samples; i++) {
       curve[i] = (i * 2) / samples - 1;
     }
-    return curve;
+  } else {
+    for (let i = 0; i < samples; i++) {
+      const x = (i * 2) / samples - 1;
+      curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
+    }
   }
-  for (let i = 0; i < samples; i++) {
-    const x = (i * 2) / samples - 1;
-    curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
+  if (DRIVE_CURVE_CACHE.size > 128) {
+    const oldest = DRIVE_CURVE_CACHE.keys().next().value;
+    if (oldest !== undefined) DRIVE_CURVE_CACHE.delete(oldest);
   }
+  DRIVE_CURVE_CACHE.set(key, curve);
   return curve;
 }
 
-function createReverbImpulse(
+const REVERB_IMPULSE_CACHE = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
+
+function getOrCreateReverbImpulse(
   ctx: BaseAudioContext,
+  sig: string,
   type: FxRackParams['reverb']['type'],
   size: number,
   damp: number,
   tone: FxRackParams['reverb']['tone'] = 'Normal'
 ): AudioBuffer {
+  let ctxMap = REVERB_IMPULSE_CACHE.get(ctx);
+  if (!ctxMap) {
+    ctxMap = new Map<string, AudioBuffer>();
+    REVERB_IMPULSE_CACHE.set(ctx, ctxMap);
+  }
+  const existing = ctxMap.get(sig);
+  if (existing) {
+    ctxMap.delete(sig);
+    ctxMap.set(sig, existing);
+    return existing;
+  }
+
   const baseDuration =
     type === 'Spring'
       ? 1.15
@@ -158,12 +185,20 @@ function createReverbImpulse(
       data[i] = lp * env * 0.42;
     }
   }
+
+  if (ctxMap.size >= 8) {
+    const oldestKey = ctxMap.keys().next().value;
+    if (oldestKey !== undefined) ctxMap.delete(oldestKey);
+  }
+  ctxMap.set(sig, impulse);
   return impulse;
 }
 
+const ORGAN_WAVE_CACHE = new WeakMap<BaseAudioContext, Map<string, PeriodicWave>>();
+
 interface LayerFxNodes {
   inputNode: GainNode;
-  update: (fx: FxRackParams, bpm: number) => void;
+  update: (fx: FxRackParams, bpm: number, layerEnabled?: boolean) => void;
   dispose: () => void;
 }
 
@@ -171,7 +206,8 @@ function buildLayerFxChain(
   ctx: BaseAudioContext,
   destination: AudioNode,
   initialFx: FxRackParams,
-  initialBpm: number
+  initialBpm: number,
+  initialEnabled = true
 ): LayerFxNodes {
   const inputNode = ctx.createGain();
   inputNode.gain.value = 1.0;
@@ -215,7 +251,7 @@ function buildLayerFxChain(
 
   // 3. Amp Sim & 3-Band EQ (incl. LP24 / HP24 filter models)
   const shaper = ctx.createWaveShaper();
-  shaper.oversample = '2x';
+  shaper.oversample = 'none';
   const ampToneFilter = ctx.createBiquadFilter();
   ampToneFilter.type = 'lowpass';
   ampToneFilter.frequency.value = 18000;
@@ -291,16 +327,31 @@ function buildLayerFxChain(
   revWet.connect(destination);
 
   let lastRevSig = '';
+  let lastUpdateSig = '';
+  let wasLayerEnabled: boolean | null = null;
 
-  const update = (fx: FxRackParams, bpm: number) => {
-    const now = ctx.currentTime;
+  const update = (fx: FxRackParams, bpm: number, layerEnabled = true) => {
     const masterOn = fx.masterEnabled !== false;
+    const active = layerEnabled && masterOn;
+    if (!active && wasLayerEnabled === false) {
+      return;
+    }
+    const updateSig = active
+      ? `${bpm}|${fx.mod1.enabled ? 1 : 0}:${fx.mod1.type}:${fx.mod1.rate.toFixed(2)}:${fx.mod1.amount.toFixed(2)}:${fx.mod1.variation ? 1 : 0}|${fx.mod2.enabled ? 1 : 0}:${fx.mod2.type}:${fx.mod2.rate.toFixed(2)}:${fx.mod2.depth.toFixed(2)}:${fx.mod2.mix.toFixed(2)}:${fx.mod2.variation ? 1 : 0}|${fx.ampEq.enabled ? 1 : 0}:${fx.ampEq.model}:${fx.ampEq.drive.toFixed(2)}:${fx.ampEq.bass.toFixed(2)}:${fx.ampEq.mid.toFixed(2)}:${fx.ampEq.treble.toFixed(2)}:${fx.ampEq.midFreq ?? 950}:${fx.ampEq.variation ? 1 : 0}|${fx.delay.enabled ? 1 : 0}:${fx.delay.timeMs}:${fx.delay.sync ? 1 : 0}:${fx.delay.division}:${fx.delay.pingPong ? 1 : 0}:${fx.delay.feedback.toFixed(2)}:${fx.delay.mix.toFixed(2)}:${fx.delay.lpFilter}:${fx.delay.filterMode ?? 'LP'}|${fx.reverb.enabled ? 1 : 0}:${fx.reverb.type}:${fx.reverb.size.toFixed(2)}:${fx.reverb.damp.toFixed(2)}:${fx.reverb.mix.toFixed(2)}:${fx.reverb.tone ?? 'Normal'}:${fx.reverb.variation ? 1 : 0}`
+      : 'BYPASS';
+    if (updateSig === lastUpdateSig) {
+      return;
+    }
+    lastUpdateSig = updateSig;
+    wasLayerEnabled = active;
+
+    const now = ctx.currentTime;
 
     // Mod 1
     const mod1RateMul = fx.mod1.variation ? 1.5 : 1.0;
     const mod1Freq = fx.mod1.type === 'RingMod' ? 18 + fx.mod1.rate * 14 : fx.mod1.rate * mod1RateMul;
     mod1Lfo.frequency.setTargetAtTime(mod1Freq, now, 0.02);
-    if (!masterOn || !fx.mod1.enabled) {
+    if (!active || !fx.mod1.enabled) {
       mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
@@ -340,7 +391,7 @@ function buildLayerFxChain(
 
     // Mod 2
     mod2Lfo.frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, 0.02);
-    if (!masterOn || !fx.mod2.enabled) {
+    if (!active || !fx.mod2.enabled) {
       mod2Dry.gain.setTargetAtTime(1, now, 0.02);
       mod2Wet.gain.setTargetAtTime(0, now, 0.02);
     } else {
@@ -373,15 +424,17 @@ function buildLayerFxChain(
 
     // Amp & EQ
     eqMid.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, 0.02);
-    if (masterOn && fx.ampEq.enabled) {
+    if (active && fx.ampEq.enabled) {
       const m = fx.ampEq.model;
       const isFilterModel = m === 'LP24' || m === 'HP24';
       const varBoost = fx.ampEq.variation ? 0.16 : 0;
       const driveBoost = (m === 'Small' ? 0.14 : m === 'Twin' ? 0.06 : m === 'ToRotary' ? 0.1 : 0) + varBoost;
+      const totalDrive = Math.min(1, fx.ampEq.drive + driveBoost);
       const modelBass = m === 'Twin' ? 2.5 : m === 'Small' ? -1.5 : m === 'ToRotary' ? 1.5 : 0;
       const modelMid = m === 'Small' ? 3.5 : m === 'JC' ? -1.0 : m === 'ToRotary' ? 2.0 : 0;
       const modelTreb = m === 'JC' ? 3.0 : m === 'Twin' ? 2.0 : m === 'Small' ? -1.0 : m === 'ToRotary' ? -1.5 : 0;
-      shaper.curve = makeDriveCurve(Math.min(1, fx.ampEq.drive + driveBoost));
+      shaper.oversample = totalDrive > 0.01 ? '2x' : 'none';
+      shaper.curve = makeDriveCurve(totalDrive);
       if (isFilterModel) {
         ampToneFilter.type = m === 'HP24' ? 'highpass' : 'lowpass';
         ampToneFilter.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, 0.02);
@@ -400,6 +453,7 @@ function buildLayerFxChain(
       eqBass.gain.setTargetAtTime(fx.ampEq.bass + modelBass, now, 0.02);
       eqTreble.gain.setTargetAtTime(fx.ampEq.treble + modelTreb, now, 0.02);
     } else {
+      shaper.oversample = 'none';
       shaper.curve = makeDriveCurve(0);
       ampToneFilter.type = 'lowpass';
       ampToneFilter.frequency.setTargetAtTime(18000, now, 0.02);
@@ -431,7 +485,7 @@ function buildLayerFxChain(
     delayLpL.frequency.setTargetAtTime(fMode === 'Off' ? 16000 : fx.delay.lpFilter, now, 0.02);
     delayLpR.frequency.setTargetAtTime(fMode === 'Off' ? 16000 : fx.delay.lpFilter, now, 0.02);
 
-    if (masterOn && fx.delay.enabled) {
+    if (active && fx.delay.enabled && fx.delay.mix > 0.001) {
       delayFbL.gain.setTargetAtTime(fx.delay.feedback, now, 0.02);
       delayFbR.gain.setTargetAtTime(fx.delay.feedback, now, 0.02);
       delayDry.gain.setTargetAtTime(1, now, 0.02);
@@ -443,25 +497,35 @@ function buildLayerFxChain(
       delayWet.gain.setTargetAtTime(0, now, 0.02);
     }
 
-    // Reverb
-    const revTone = fx.reverb.tone ?? 'Normal';
-    const effSize = fx.reverb.variation ? Math.min(1, fx.reverb.size + 0.25) : fx.reverb.size;
-    const effDamp = fx.reverb.variation ? Math.max(0.08, fx.reverb.damp - 0.15) : fx.reverb.damp;
-    const revSig = `${fx.reverb.type}:${effSize.toFixed(2)}:${effDamp.toFixed(2)}:${revTone}`;
-    if (revSig !== lastRevSig) {
-      lastRevSig = revSig;
-      convolver.buffer = createReverbImpulse(ctx, fx.reverb.type, effSize, effDamp, revTone);
-    }
-    if (masterOn && fx.reverb.enabled) {
-      revDry.gain.setTargetAtTime(1 - fx.reverb.mix * 0.3, now, 0.02);
-      revWet.gain.setTargetAtTime(fx.reverb.mix, now, 0.02);
+    // Reverb (detach Convolver buffer when bypassed/inactive so FFT convolution uses 0 CPU)
+    if (active && fx.reverb.enabled && fx.reverb.mix > 0.001) {
+      const revTone = fx.reverb.tone ?? 'Normal';
+      const effSize = fx.reverb.variation ? Math.min(1, fx.reverb.size + 0.25) : fx.reverb.size;
+      const effDamp = fx.reverb.variation ? Math.max(0.08, fx.reverb.damp - 0.15) : fx.reverb.damp;
+      const revSig = `${fx.reverb.type}:${effSize.toFixed(2)}:${effDamp.toFixed(2)}:${revTone}`;
+      if (revSig !== lastRevSig) {
+        lastRevSig = revSig;
+        convolver.buffer = getOrCreateReverbImpulse(ctx, revSig, fx.reverb.type, effSize, effDamp, revTone);
+      }
+      revDry.gain.cancelScheduledValues(now);
+      revDry.gain.setTargetAtTime(1 - fx.reverb.mix * 0.3, now, 0.015);
+      revWet.gain.cancelScheduledValues(now);
+      revWet.gain.setTargetAtTime(fx.reverb.mix, now, 0.015);
     } else {
-      revDry.gain.setTargetAtTime(1, now, 0.02);
-      revWet.gain.setTargetAtTime(0, now, 0.02);
+      if (lastRevSig !== '') {
+        lastRevSig = '';
+        convolver.buffer = null;
+      }
+      revDry.gain.cancelScheduledValues(now);
+      revDry.gain.setValueAtTime(revDry.gain.value, now);
+      revDry.gain.linearRampToValueAtTime(1, now + 0.015);
+      revWet.gain.cancelScheduledValues(now);
+      revWet.gain.setValueAtTime(revWet.gain.value, now);
+      revWet.gain.linearRampToValueAtTime(0, now + 0.015);
     }
   };
 
-  update(initialFx, initialBpm);
+  update(initialFx, initialBpm, initialEnabled);
 
   return {
     inputNode,
@@ -483,6 +547,7 @@ interface EngineBusGraph {
   analyserLeft: AnalyserNode;
   analyserRight: AnalyserNode;
   masterBusInput: GainNode;
+  tapNode: AudioNode;
   updateFx: (program: StageProgram, audioSettings?: AudioSettings) => void;
   dispose: () => void;
 }
@@ -509,8 +574,8 @@ function buildFxGraph(
   const outSplitter = ctx.createChannelSplitter(2);
   const analyserLeft = ctx.createAnalyser();
   const analyserRight = ctx.createAnalyser();
-  analyserLeft.fftSize = 1024;
-  analyserRight.fftSize = 1024;
+  analyserLeft.fftSize = 256;
+  analyserRight.fftSize = 256;
 
   const masterBusInput = ctx.createGain();
   masterBusInput.gain.value = 1.0;
@@ -527,7 +592,13 @@ function buildFxGraph(
 
   const layerChains = {} as Record<LayerId, LayerFxNodes>;
   for (const id of ALL_LAYER_IDS) {
-    layerChains[id] = buildLayerFxChain(ctx, compressor, getLayerFx(program, id), program.bpm);
+    layerChains[id] = buildLayerFxChain(
+      ctx,
+      compressor,
+      getLayerFx(program, id),
+      program.bpm,
+      program.layers[id]?.enabled !== false
+    );
   }
 
   let currentSettings = initialAudioSettings;
@@ -536,7 +607,7 @@ function buildFxGraph(
     if (nextSettings) currentSettings = nextSettings;
     const now = ctx.currentTime;
     for (const id of ALL_LAYER_IDS) {
-      layerChains[id].update(getLayerFx(p, id), p.bpm);
+      layerChains[id].update(getLayerFx(p, id), p.bpm, p.layers[id]?.enabled !== false);
     }
     const focusCompFast = Boolean(getLayerFx(p, 'synthA').comp?.fast);
     compressor.attack.setTargetAtTime(focusCompFast ? 0.002 : 0.015, now, 0.02);
@@ -558,6 +629,7 @@ function buildFxGraph(
     analyserLeft,
     analyserRight,
     masterBusInput,
+    tapNode: safetyLimiter,
     updateFx,
     dispose: () => {
       for (const id of ALL_LAYER_IDS) {
@@ -684,6 +756,15 @@ function triggerLayerVoice(
             );
           }
 
+          src.onended = () => {
+            try {
+              src.disconnect();
+              voiceGain.disconnect();
+              panner.disconnect();
+            } catch {
+              // ignore
+            }
+          };
           src.connect(voiceGain);
           src.start(t0);
 
@@ -884,29 +965,43 @@ function triggerLayerVoice(
 
   if (layer.engine === 'organ' && layer.organ) {
     const org = layer.organ;
-    const real = new Float32Array(17);
-    const imag = new Float32Array(17);
-    let totalWeight = 0;
-    org.drawbars.forEach((level, idx) => {
-      const h = DRAWBAR_HARMONICS[idx];
-      const amp = level / 8;
-      const modelWeight =
-        org.model === 'Vox' && idx >= 4
-          ? 1.25
-          : org.model === 'Farfisa' && idx >= 3
-            ? 1.35
-            : (org.model === 'Pipe' || org.model === 'Pipe 1' || org.model === 'Pipe 2') && idx === 0
-              ? 1.3
-              : org.model === 'B3 Bass' && idx <= 2
-                ? 1.4
-                : 1;
-      imag[h] += amp * modelWeight;
-      totalWeight += amp;
-    });
-    if (totalWeight < 0.05) imag[2] = 0.2;
+    const waveKey = `${org.model}:${org.drawbars.join(',')}`;
+    let waveCtxMap = ORGAN_WAVE_CACHE.get(ctx);
+    if (!waveCtxMap) {
+      waveCtxMap = new Map<string, PeriodicWave>();
+      ORGAN_WAVE_CACHE.set(ctx, waveCtxMap);
+    }
+    let wave = waveCtxMap.get(waveKey);
+    if (!wave) {
+      const real = new Float32Array(17);
+      const imag = new Float32Array(17);
+      let totalWeight = 0;
+      org.drawbars.forEach((level, idx) => {
+        const h = DRAWBAR_HARMONICS[idx];
+        const amp = level / 8;
+        const modelWeight =
+          org.model === 'Vox' && idx >= 4
+            ? 1.25
+            : org.model === 'Farfisa' && idx >= 3
+              ? 1.35
+              : (org.model === 'Pipe' || org.model === 'Pipe 1' || org.model === 'Pipe 2') && idx === 0
+                ? 1.3
+                : org.model === 'B3 Bass' && idx <= 2
+                  ? 1.4
+                  : 1;
+        imag[h] += amp * modelWeight;
+        totalWeight += amp;
+      });
+      if (totalWeight < 0.05) imag[2] = 0.2;
+      wave = ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+      if (waveCtxMap.size >= 32) {
+        const oldestKey = waveCtxMap.keys().next().value;
+        if (oldestKey !== undefined) waveCtxMap.delete(oldestKey);
+      }
+      waveCtxMap.set(waveKey, wave);
+    }
 
     const baseOrganFreq = org.model === 'B3 Bass' ? freq * 0.25 : freq * 0.5;
-    const wave = ctx.createPeriodicWave(real, imag, { disableNormalization: false });
     const osc = ctx.createOscillator();
     osc.setPeriodicWave(wave);
     osc.frequency.setValueAtTime(baseOrganFreq, t0);
@@ -974,6 +1069,15 @@ function triggerLayerVoice(
     voiceGain.gain.linearRampToValueAtTime(peak * (1 + org.keyClick * 0.4), t0 + 0.004);
     voiceGain.gain.exponentialRampToValueAtTime(peak, t0 + 0.025);
 
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        voiceGain.disconnect();
+        panner.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     osc.connect(voiceGain);
     osc.start(t0);
     bendTargets.push({ param: osc.detune, baseDetune: 0 });
@@ -994,6 +1098,14 @@ function triggerLayerVoice(
       const percLevel = peak * (org.percSoft ? 0.22 : 0.48);
       percGain.gain.setValueAtTime(percLevel, t0);
       percGain.gain.exponentialRampToValueAtTime(0.0001, t0 + percDecay);
+      percOsc.onended = () => {
+        try {
+          percOsc.disconnect();
+          percGain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
       percOsc.connect(percGain);
       percGain.connect(panner);
       percOsc.start(t0);
@@ -1069,6 +1181,14 @@ type AudioContextWithSink = AudioContext & {
 export class StageAudioEngine {
   private ctx: AudioContextWithSink | null = null;
   private graph: EngineBusGraph | null = null;
+  private speakerOutGain: GainNode | null = null;
+  private startPromise: Promise<boolean> | null = null;
+  private wsPcm: WebSocket | null = null;
+  private pcmTapNode: ScriptProcessorNode | null = null;
+  private pcmTapSilenceGain: GainNode | null = null;
+  private nativeAsioStreamDesired = false;
+  private nativeAsioWsUrl: string | undefined;
+  private nativeAsioStreamingOpen = false;
   private program: StageProgram;
   private audioSettings: AudioSettings = DEFAULT_AUDIO_SETTINGS;
   private activeVoices: ActiveVoice[] = [];
@@ -1082,6 +1202,7 @@ export class StageAudioEngine {
   private splitEnabled = true;
   private lastLayerFreq: Partial<Record<LayerId, number>> = {};
   private diagnosticHandler: ((message: string) => void) | null = null;
+  private meterRightBuf = new Float32Array(256);
   public readonly sampleLibrary = new ChannelSampleLibrary();
 
   constructor(initialProgram: StageProgram, initialSettings: AudioSettings = DEFAULT_AUDIO_SETTINGS) {
@@ -1114,6 +1235,7 @@ export class StageAudioEngine {
     const sinkIdSupported = Boolean(
       AudioCtx && 'setSinkId' in AudioCtx.prototype
     );
+    const desktopRuntime = isDesktopOrLocalRuntime();
     if (!this.ctx) {
       return {
         sinkIdSupported,
@@ -1122,6 +1244,8 @@ export class StageAudioEngine {
         outputLatencyMs: 0,
         maxChannelCount: 2,
         state: 'uninitialized',
+        desktopRuntime,
+        asioStreamingActive: this.nativeAsioStreamingOpen,
       };
     }
     return {
@@ -1131,41 +1255,226 @@ export class StageAudioEngine {
       outputLatencyMs: Number(((this.ctx.outputLatency ?? 0) * 1000).toFixed(1)),
       maxChannelCount: this.ctx.destination.maxChannelCount || 2,
       state: this.ctx.state,
+      desktopRuntime,
+      asioStreamingActive: this.nativeAsioStreamingOpen,
     };
+  }
+
+  private setSpeakerOutputGain(value: number) {
+    if (!this.ctx || !this.speakerOutGain) return;
+    const now = this.ctx.currentTime;
+    try {
+      this.speakerOutGain.gain.cancelScheduledValues(now);
+      this.speakerOutGain.gain.setTargetAtTime(value, now, 0.01);
+    } catch {
+      this.speakerOutGain.gain.value = value;
+    }
+  }
+
+  private stopNativeAsioStream() {
+    this.nativeAsioStreamingOpen = false;
+    if (this.pcmTapNode) {
+      this.pcmTapNode.onaudioprocess = null;
+      try {
+        this.graph?.tapNode.disconnect(this.pcmTapNode);
+      } catch {
+        // Ignore
+      }
+      try {
+        this.pcmTapNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.pcmTapNode = null;
+    }
+    if (this.pcmTapSilenceGain) {
+      try {
+        this.pcmTapSilenceGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.pcmTapSilenceGain = null;
+    }
+    if (this.wsPcm) {
+      const ws = this.wsPcm;
+      this.wsPcm = null;
+      ws.onopen = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        // Ignore
+      }
+    }
+    this.setSpeakerOutputGain(1);
+  }
+
+  private connectNativeAsioWs() {
+    if (
+      !this.nativeAsioStreamDesired ||
+      !this.nativeAsioWsUrl ||
+      !this.ctx ||
+      !this.graph ||
+      typeof WebSocket === 'undefined'
+    ) {
+      this.stopNativeAsioStream();
+      return;
+    }
+    if (this.wsPcm && (this.wsPcm.readyState === WebSocket.OPEN || this.wsPcm.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    try {
+      const ws = new WebSocket(this.nativeAsioWsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.wsPcm = ws;
+
+      ws.onopen = () => {
+        if (this.wsPcm !== ws || !this.ctx || !this.graph) {
+          ws.close();
+          return;
+        }
+        try {
+          const tap = this.ctx.createScriptProcessor(512, 2, 2);
+          const silence = this.ctx.createGain();
+          silence.gain.value = 0;
+          let interleaveBuf = new Float32Array(512 * 2);
+
+          tap.onaudioprocess = (ev) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const inL = ev.inputBuffer.getChannelData(0);
+            const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+            const frames = inL.length;
+            if (interleaveBuf.length !== frames * 2) {
+              interleaveBuf = new Float32Array(frames * 2);
+            }
+            for (let i = 0; i < frames; i++) {
+              interleaveBuf[i * 2] = inL[i];
+              interleaveBuf[i * 2 + 1] = inR[i];
+            }
+            try {
+              ws.send(interleaveBuf.buffer.slice(0, frames * 2 * 4));
+            } catch {
+              // Ignore transient socket backpressure
+            }
+          };
+
+          this.graph.tapNode.connect(tap);
+          tap.connect(silence);
+          silence.connect(this.ctx.destination);
+          this.pcmTapNode = tap;
+          this.pcmTapSilenceGain = silence;
+          this.nativeAsioStreamingOpen = true;
+          this.setSpeakerOutputGain(0);
+        } catch {
+          this.stopNativeAsioStream();
+        }
+      };
+
+      const restoreSpeakers = () => {
+        if (this.wsPcm === ws) {
+          this.stopNativeAsioStream();
+        }
+      };
+      ws.onclose = restoreSpeakers;
+      ws.onerror = restoreSpeakers;
+    } catch {
+      this.stopNativeAsioStream();
+    }
+  }
+
+  public configureNativeAsioStream(active: boolean, wsUrl?: string) {
+    this.nativeAsioStreamDesired = active && Boolean(wsUrl);
+    this.nativeAsioWsUrl = wsUrl;
+    if (!this.nativeAsioStreamDesired) {
+      this.stopNativeAsioStream();
+      return;
+    }
+    this.stopNativeAsioStream();
+    this.nativeAsioStreamDesired = true;
+    this.nativeAsioWsUrl = wsUrl;
+    if (this.ctx && this.graph) {
+      this.connectNativeAsioWs();
+    }
   }
 
   private async applySinkId(deviceId: string) {
     if (!this.ctx || typeof this.ctx.setSinkId !== 'function') return;
+    if (isAsioSinkId(deviceId)) {
+      return;
+    }
+    const targetSink = !deviceId || deviceId === 'default' ? '' : deviceId;
     try {
-      await this.ctx.setSinkId(deviceId === 'default' ? '' : deviceId);
+      await this.ctx.setSinkId(targetSink);
     } catch {
-      // Ignore unsupported sinkId / browser fallback
+      if (targetSink !== '') {
+        try {
+          await this.ctx.setSinkId('');
+        } catch {
+          // Ignore fallback failure
+        }
+        this.emitDiagnostic('Falha ao direcionar para a saída selecionada; usando saída padrão do sistema.');
+      }
     }
   }
 
   public async ensureStarted(): Promise<boolean> {
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const opts: AudioContextOptions = {
-        latencyHint: this.audioSettings.latencyMode,
-      };
-      if (this.audioSettings.sampleRate > 0) {
-        opts.sampleRate = this.audioSettings.sampleRate;
+    if (this.ctx && this.ctx.state === 'running' && this.graph) {
+      return true;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
+    this.startPromise = (async () => {
+      if (!this.ctx) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const opts: AudioContextOptions = {
+          latencyHint: this.audioSettings.latencyMode,
+        };
+        if (this.audioSettings.sampleRate > 0) {
+          opts.sampleRate = this.audioSettings.sampleRate;
+        }
+        try {
+          this.ctx = new AudioCtx(opts) as AudioContextWithSink;
+        } catch {
+          this.ctx = new AudioCtx() as AudioContextWithSink;
+        }
+        this.speakerOutGain = this.ctx.createGain();
+        this.speakerOutGain.gain.value = 1.0;
+        this.speakerOutGain.connect(this.ctx.destination);
+        this.graph = buildFxGraph(this.ctx, this.speakerOutGain, this.program, this.audioSettings);
       }
-      this.ctx = new AudioCtx(opts) as AudioContextWithSink;
-      this.graph = buildFxGraph(this.ctx, this.ctx.destination, this.program, this.audioSettings);
-      if (this.audioSettings.outputDeviceId && this.audioSettings.outputDeviceId !== 'default') {
+
+      // Invoke resume() synchronously BEFORE any await so Chromium transient user activation is preserved
+      const resumePromise =
+        this.ctx.state === 'suspended' ? this.ctx.resume().catch(() => undefined) : Promise.resolve();
+      await resumePromise;
+
+      if (
+        this.audioSettings.outputDeviceId &&
+        this.audioSettings.outputDeviceId !== 'default' &&
+        !isAsioSinkId(this.audioSettings.outputDeviceId)
+      ) {
         await this.applySinkId(this.audioSettings.outputDeviceId);
       }
-    }
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
-    }
-    this.sampleLibrary.prewarmLoadedNpnoBanks(this.ctx);
-    void this.sampleLibrary.restorePersistedNpno(this.ctx);
-    return this.ctx.state === 'running';
+
+      if (this.nativeAsioStreamDesired && this.nativeAsioWsUrl) {
+        this.connectNativeAsioWs();
+      } else {
+        this.setSpeakerOutputGain(1);
+      }
+
+      this.sampleLibrary.prewarmLoadedNpnoBanks(this.ctx);
+      void this.sampleLibrary.restorePersistedNpno(this.ctx);
+      return this.ctx.state === 'running';
+    })().finally(() => {
+      this.startPromise = null;
+    });
+
+    return this.startPromise;
   }
 
   public async updateAudioSettings(next: AudioSettings): Promise<void> {
@@ -1178,20 +1487,28 @@ export class StageAudioEngine {
 
     if (needsRebuild) {
       this.panic();
+      this.stopNativeAsioStream();
       this.graph?.dispose();
+      this.graph = null;
+      this.speakerOutGain?.disconnect();
+      this.speakerOutGain = null;
+      this.startPromise = null;
       try {
         await this.ctx?.close();
       } catch {
         // Ignore close errors
       }
       this.ctx = null;
-      this.graph = null;
       await this.ensureStarted();
       return;
     }
 
     if (sinkChanged && this.ctx) {
-      await this.applySinkId(next.outputDeviceId);
+      if (isAsioSinkId(next.outputDeviceId)) {
+        await this.applySinkId('default');
+      } else {
+        await this.applySinkId(next.outputDeviceId);
+      }
     }
     if (this.graph) {
       this.graph.updateFx(this.program, this.audioSettings);
@@ -1200,7 +1517,10 @@ export class StageAudioEngine {
 
   public async playTestTone(channel: 'stereo' | 'left' | 'right' = 'stereo'): Promise<void> {
     const running = await this.ensureStarted();
-    if (!running || !this.ctx || !this.graph) return;
+    if (!running || !this.ctx || !this.graph) {
+      this.emitDiagnostic('Áudio bloqueado pelo navegador: clique no painel ou em Ativar Áudio.');
+      return;
+    }
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -1211,7 +1531,7 @@ export class StageAudioEngine {
     osc.frequency.setValueAtTime(659.25, now + 0.36);
     pan.pan.value = channel === 'left' ? -1 : channel === 'right' ? 1 : 0;
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.linearRampToValueAtTime(0.22, now + 0.02);
+    g.gain.linearRampToValueAtTime(0.24, now + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
     osc.connect(g);
     g.connect(pan);
@@ -1281,6 +1601,7 @@ export class StageAudioEngine {
   public noteOn(midiNote: number, velocity = 100, midiChannel = 1) {
     if (midiNote < 0 || midiNote > 127) return;
     const curvedVel = shapeVelocity(velocity, this.audioSettings.velocityCurve);
+    this.heldNotes.add(midiNote);
     if (this.ctx && this.ctx.state === 'running' && this.graph) {
       this.dispatchNoteOn(midiNote, curvedVel, midiChannel);
       return;
@@ -1290,7 +1611,15 @@ export class StageAudioEngine {
         this.emitDiagnostic('Áudio bloqueado pelo navegador: clique no painel ou em AUDIO / MIDI para ativar.');
         return;
       }
+      const stillHeld = this.heldNotes.has(midiNote);
       this.dispatchNoteOn(midiNote, curvedVel, midiChannel);
+      if (!stillHeld && !this.sustainPedal) {
+        window.setTimeout(() => {
+          if (!this.heldNotes.has(midiNote)) {
+            this.noteOff(midiNote, midiChannel);
+          }
+        }, 160);
+      }
     });
   }
 
@@ -1298,7 +1627,7 @@ export class StageAudioEngine {
     if (!this.ctx || !this.graph) return;
     this.heldNotes.add(midiNote);
 
-    if (this.activeVoices.length > 48) {
+    if (this.activeVoices.length > 36) {
       const oldest = this.activeVoices.shift();
       oldest?.stop(true);
     }
@@ -1472,6 +1801,11 @@ export class StageAudioEngine {
       }
     }
 
+    this.graph.layerChains[layerId].update(
+      getLayerFx(this.program, layerId),
+      this.program.bpm,
+      true
+    );
     const previewLayer: LayerConfig = { ...layer, enabled: true, level: Math.max(0.35, layer.level) };
     const voice = triggerLayerVoice(
       this.ctx,
@@ -1569,11 +1903,14 @@ export class StageAudioEngine {
       const a = Math.abs(waveformBuf[i]);
       if (a > peakL) peakL = a;
     }
-    const tmpR = new Float32Array(this.graph.analyserRight.fftSize);
-    this.graph.analyserRight.getFloatTimeDomainData(tmpR as Float32Array<ArrayBuffer>);
+    const needLen = this.graph.analyserRight.fftSize;
+    if (this.meterRightBuf.length !== needLen) {
+      this.meterRightBuf = new Float32Array(needLen);
+    }
+    this.graph.analyserRight.getFloatTimeDomainData(this.meterRightBuf as Float32Array<ArrayBuffer>);
     let peakR = 0;
-    for (let i = 0; i < tmpR.length; i++) {
-      const a = Math.abs(tmpR[i]);
+    for (let i = 0; i < this.meterRightBuf.length; i++) {
+      const a = Math.abs(this.meterRightBuf[i]);
       if (a > peakR) peakR = a;
     }
     return { peakL: Math.min(1, peakL), peakR: Math.min(1, peakR) };
@@ -1581,7 +1918,16 @@ export class StageAudioEngine {
 
   public dispose() {
     this.panic();
+    this.stopNativeAsioStream();
     this.graph?.dispose();
+    this.graph = null;
+    try {
+      this.speakerOutGain?.disconnect();
+    } catch {
+      // Ignore
+    }
+    this.speakerOutGain = null;
+    this.startPromise = null;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

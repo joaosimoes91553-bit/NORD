@@ -65,9 +65,11 @@ export interface NpnoDecodedPcm {
 
 export interface CachedRegion {
   strokeIndex: number;
-  pcm: NpnoDecodedPcm;
+  pcm: NpnoDecodedPcm | null;
   buffer: AudioBuffer | null;
 }
+
+const MAX_DECODED_NPNO_STROKES = 40;
 
 export interface NpnoRuntimeBank {
   fileBytes: Uint8Array;
@@ -555,14 +557,28 @@ export function getOrDecodeNpnoStroke(
   let region = bank.decodedStrokes.get(strokeIndex);
   if (!region) {
     const pcm = decodeNpnoStroke(bank.fileBytes, bank.index, strokeIndex);
+    const buffer = ctx ? createAudioBufferFromNpnoPcm(ctx, pcm) : null;
     region = {
       strokeIndex,
-      pcm,
-      buffer: ctx ? createAudioBufferFromNpnoPcm(ctx, pcm) : null,
+      pcm: buffer ? null : pcm,
+      buffer,
     };
     bank.decodedStrokes.set(strokeIndex, region);
-  } else if (ctx && !region.buffer) {
-    region.buffer = createAudioBufferFromNpnoPcm(ctx, region.pcm);
+    if (bank.decodedStrokes.size > MAX_DECODED_NPNO_STROKES) {
+      const oldestKey = bank.decodedStrokes.keys().next().value;
+      if (oldestKey !== undefined) {
+        bank.decodedStrokes.delete(oldestKey);
+      }
+    }
+  } else {
+    // Refresh LRU recency
+    bank.decodedStrokes.delete(strokeIndex);
+    bank.decodedStrokes.set(strokeIndex, region);
+    if (ctx && !region.buffer) {
+      const pcm = region.pcm ?? decodeNpnoStroke(bank.fileBytes, bank.index, strokeIndex);
+      region.buffer = createAudioBufferFromNpnoPcm(ctx, pcm);
+      region.pcm = null;
+    }
   }
   return region;
 }

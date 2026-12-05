@@ -31,6 +31,10 @@ import { SplitRouterPanel } from './SplitRouterPanel';
 export interface MediaAudioDevice {
   deviceId: string;
   label: string;
+  driverType?: 'WASAPI' | 'ASIO';
+  isAsio4All?: boolean;
+  dllPath?: string;
+  verified?: boolean;
 }
 
 interface AudioMidiModalProps {
@@ -50,6 +54,8 @@ interface AudioMidiModalProps {
   onStartAudio: () => void;
   onUpdateAudioSettings: (patch: Partial<AudioSettings>) => void;
   onRefreshAudioDevices: (requestPermission?: boolean) => void;
+  onPickOutputDevice?: () => void;
+  onOpenAsioControlPanel?: () => void;
   onPlayTestTone: (channel?: 'stereo' | 'left' | 'right') => void;
   onRefreshMidiDevices: () => void;
   onSelectMidiInput: (name: string) => void;
@@ -95,6 +101,8 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
   onStartAudio,
   onUpdateAudioSettings,
   onRefreshAudioDevices,
+  onPickOutputDevice,
+  onOpenAsioControlPanel,
   onPlayTestTone,
   onRefreshMidiDevices,
   onSelectMidiInput,
@@ -240,6 +248,26 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                     Ativar Áudio
                   </button>
                 )}
+                {onOpenAsioControlPanel && audioSettings.outputDeviceId.startsWith('asio:') && (
+                  <button
+                    type="button"
+                    onClick={onOpenAsioControlPanel}
+                    className="px-2.5 py-1 rounded bg-[#231910] border border-[#C98B2E]/60 text-[#FFD06B] hover:bg-[#312214] font-mono text-[11px] cursor-pointer"
+                    title="Abrir painel de configuração do driver ASIO"
+                  >
+                    Painel ASIO
+                  </button>
+                )}
+                {onPickOutputDevice && (
+                  <button
+                    type="button"
+                    onClick={onPickOutputDevice}
+                    className="px-2.5 py-1 rounded bg-[#181B23] border border-[#2E323F] text-zinc-200 hover:bg-[#222631] font-mono text-[11px] cursor-pointer"
+                    title="Abrir seletor de saída de áudio do navegador"
+                  >
+                    Escolher Saída
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onRefreshAudioDevices(true)}
@@ -253,20 +281,69 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
 
             <div className="space-y-3">
               <label className="flex flex-col gap-1">
-                <span className="text-zinc-400">Saída de Áudio ({audioDiagnostics.sinkIdSupported ? 'setSinkId ativo' : 'Padrão do sistema'})</span>
+                <span className="text-zinc-400">
+                  Saída de Áudio (
+                  {audioDiagnostics.asioDriverName
+                    ? audioDiagnostics.asioStreamingActive
+                      ? `ASIO direto ativo: ${audioDiagnostics.asioDriverName}`
+                      : `ASIO detectado: ${audioDiagnostics.asioDriverName} · Alto-falantes WASAPI`
+                    : audioDiagnostics.sinkIdSupported
+                      ? 'setSinkId ativo'
+                      : 'Padrão do sistema'}
+                  )
+                </span>
                 <select
-                  value={audioSettings.outputDeviceId}
+                  value={
+                    audioOutputs.some((d) => d.deviceId === audioSettings.outputDeviceId)
+                      ? audioSettings.outputDeviceId
+                      : 'default'
+                  }
                   onChange={(e) => onUpdateAudioSettings({ outputDeviceId: e.target.value })}
                   className="h-8 px-2.5 bg-[#161820] border border-[#2F3340] rounded text-zinc-100 font-mono"
                 >
-                  <option value="default">Saída Padrão do Sistema</option>
+                  <option value="default">Saída Padrão do Sistema (WASAPI / Alto-falantes)</option>
                   {audioOutputs.map((dev) => (
                     <option key={dev.deviceId} value={dev.deviceId}>
-                      {dev.label}
+                      {dev.driverType === 'ASIO' ? `[ASIO] ${dev.label}` : dev.label}
                     </option>
                   ))}
                 </select>
               </label>
+
+              <div className="bg-[#151820] border border-[#252834] rounded px-3 py-2 text-[11px] text-zinc-300 leading-relaxed space-y-1">
+                {audioDiagnostics.state === 'suspended' && (
+                  <p className="text-rose-300">
+                    AudioContext suspenso pelo sistema/navegador — clique em <strong className="text-white">Ativar Áudio</strong> acima para liberar o som nos alto-falantes.
+                  </p>
+                )}
+                {audioDiagnostics.asioDriverName ? (
+                  audioDiagnostics.asioStreamingActive ? (
+                    <p className="text-emerald-300">
+                      Streaming PCM ASIO direto ativo para{' '}
+                      <strong className="text-white">{audioDiagnostics.asioDriverName}</strong>.
+                    </p>
+                  ) : (
+                    <p className="text-emerald-300">
+                      Driver <strong className="text-white">{audioDiagnostics.asioDriverName}</strong> reconhecido. Sem o módulo nativo <span className="font-mono text-white">naudiodon</span> instalado, o áudio permanece roteado pelos <strong className="text-white">alto-falantes padrão (WASAPI)</strong> para não silenciar a saída.
+                    </p>
+                  )
+                ) : audioDiagnostics.desktopRuntime ? (
+                  <p className="text-amber-300">
+                    Modo desktop/local ativo: execute <span className="font-mono text-white">npm run asio:bridge</span> no Windows (ou conecte o host Electron/Tauri) para detectar o <strong className="text-white">ASIO4ALL</strong> automaticamente no registro.
+                  </p>
+                ) : (
+                  <>
+                    {audioOutputs.length === 0 && (
+                      <p className="text-amber-300">
+                        Nenhuma placa adicional listada ainda — clique em <strong className="text-white">Detectar Placas</strong> para liberar os nomes dos dispositivos no navegador.
+                      </p>
+                    )}
+                    <p className="text-zinc-400">
+                      <strong className="text-zinc-200">Sobre ASIO / ASIO4ALL:</strong> no navegador web, apenas saídas <span className="font-mono text-zinc-200">WASAPI / WDM</span> ficam acessíveis. Ao executar fora da web (Electron/Tauri/desktop ou com <span className="font-mono text-zinc-200">npm run asio:bridge</span> no Windows), o app detecta e seleciona o <span className="font-mono text-zinc-200">ASIO4ALL</span> automaticamente.
+                    </p>
+                  </>
+                )}
+              </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1">

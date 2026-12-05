@@ -111,6 +111,13 @@ const LAYOUT = panelLayoutJson as unknown as BakedPanelLayout;
 const SPRITES = panelSpritesJson as unknown as PanelSpritesManifest;
 const SPRITES_NORD = panelSpritesNordJson as unknown as PanelSpritesManifest;
 
+const SORTED_FADER_LADDERS = LAYOUT.fader_ladders.map((rawSegs) =>
+  [...rawSegs].sort((a, b) => b.y + b.h * 0.5 - (a.y + a.h * 0.5))
+);
+const SORTED_DRAWBAR_LADDERS = LAYOUT.drawbar_ladders.map((rawSegs) =>
+  [...rawSegs].sort((a, b) => a.y + a.h * 0.5 - (a.y + a.h * 0.5))
+);
+
 const CHASSIS_W = LAYOUT.chassis_px.width; // 2632
 const CHASSIS_H = LAYOUT.chassis_px.height; // 650
 
@@ -131,7 +138,7 @@ const KEY_SRC_H = CHASSIS_H - DECK_BOTTOM_PX; // 245
 const KEY_H = 152;
 const STACK_H = KEY_TOP + KEY_H; // 955
 
-const RUNTIME_ASSET_BUST = Date.now();
+const RUNTIME_ASSET_BUST = 'v2';
 const PLATE_RED_URL = `/assets/baked/nord_red_panel.png?v=${RUNTIME_ASSET_BUST}`;
 const FLANK_RED_TEXTURE_URL = '/assets/aistudio/Nord_Stage_6_-_Name-Nord_Stage_6_de770c86.PNG';
 const PLATE_SLATE_URL = `/assets/baked/panel_plate_slate.png?v=${RUNTIME_ASSET_BUST}`;
@@ -449,7 +456,7 @@ function filterCurvePath(cutoff: number, resonance: number): string {
   return `M 10 26 L ${Math.max(12, cx - 12)} 26 Q ${cx} ${peakY} ${Math.min(114, cx + 10)} 36 L 118 42`;
 }
 
-export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
+const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   program,
   programs,
   selectedProgramId,
@@ -509,9 +516,8 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
   const [stageSize, setStageSize] = useState({ width: 1360, height: 680 });
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
   const [pointerHeldNote, setPointerHeldNote] = useState<number | null>(null);
+  const pointerHeldNotesRef = useRef<Map<number, { rawMidi: number; triggeredMidi: number }>>(new Map());
   const [pressedBtn, setPressedBtn] = useState<number | null>(null);
-  const [hoveredKnob, setHoveredKnob] = useState<number | null>(null);
-  const [hoveredBtn, setHoveredBtn] = useState<number | null>(null);
   const [hoveredBay, setHoveredBay] = useState<Exclude<BayFocusMode, 'fit'> | null>(null);
   const [pitchBend, setPitchBend] = useState(0);
   const [modWheel, setModWheel] = useState(0.32);
@@ -591,58 +597,17 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
   const designW = isStacked ? STACK_W : CHASSIS_W;
   const designH = isStacked ? STACK_H : showKeysNow ? CHASSIS_H : DECK_BOTTOM_PX;
 
-  const [assetBust, setAssetBust] = useState<number>(RUNTIME_ASSET_BUST);
   const [nordAtlasPx, setNordAtlasPx] = useState<[number, number]>(SPRITES_NORD.atlas_px);
-  const assetSigRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const checkAssetUpdated = async () => {
-      try {
-        const res = await fetch(`/assets/baked/panel_sprites_nord.png?_chk=${Date.now()}`, {
-          method: 'HEAD',
-          cache: 'no-store',
-        });
-        if (!res.ok || cancelled) return;
-        const sig = `${res.headers.get('etag') ?? ''}|${res.headers.get('last-modified') ?? ''}|${res.headers.get('content-length') ?? ''}`;
-        if (assetSigRef.current === null) {
-          assetSigRef.current = sig;
-        } else if (assetSigRef.current !== sig) {
-          assetSigRef.current = sig;
-          setAssetBust(Date.now());
-        }
-      } catch {
-        // Ignore transient network errors
-      }
-    };
-    void checkAssetUpdated();
-    const onFocus = () => {
-      void checkAssetUpdated();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void checkAssetUpdated();
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      cancelled = true;
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, []);
 
   const isNordStyle = buttonStyle === 'nord';
   const accentHex = isNordStyle ? '#FF2D38' : '#35E0E8';
   const greenHex = isNordStyle ? '#2CE67A' : '#3DE8A8';
   const isNordRed = panelTheme === 'nord-red';
-  const activePlateUrl = isNordRed
-    ? `/assets/baked/nord_red_panel.png?v=${assetBust}`
-    : `/assets/baked/panel_plate_slate.png?v=${assetBust}`;
-  const activeSpritesUrl = isNordStyle
-    ? `/assets/baked/panel_sprites_nord.png?v=${assetBust}`
-    : `/assets/baked/panel_sprites_2x.png?v=${assetBust}`;
+  const activePlateUrl = isNordRed ? PLATE_RED_URL : PLATE_SLATE_URL;
+  const activeSpritesUrl = isNordStyle ? SPRITES_NORD_URL : SPRITES_SLATE_URL;
 
   useEffect(() => {
+    if (!isNordStyle) return;
     let cancelled = false;
     const img = new Image();
     img.onload = () => {
@@ -653,11 +618,11 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
           : [img.naturalWidth, img.naturalHeight]
       );
     };
-    img.src = `/assets/baked/panel_sprites_nord.png?v=${assetBust}`;
+    img.src = SPRITES_NORD_URL;
     return () => {
       cancelled = true;
     };
-  }, [assetBust]);
+  }, [isNordStyle]);
 
   const activeSpritesManifest = useMemo<PanelSpritesManifest>(
     () =>
@@ -670,7 +635,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
   const [flankTileUrls, setFlankTileUrls] = useState<Partial<Record<PanelColorTheme, string>>>({});
 
   useEffect(() => {
-    if (flankTileUrls[panelTheme]) return;
+    if (!isIsolatedModule || flankTileUrls[panelTheme]) return;
     let cancelled = false;
     const img = new Image();
     img.onload = () => {
@@ -791,7 +756,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [panelTheme, flankTileUrls]);
+  }, [isIsolatedModule, panelTheme, flankTileUrls]);
 
   const activeFlankTileUrl = flankTileUrls[panelTheme] ?? null;
 
@@ -1058,45 +1023,69 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
   }, [program, fxRack, activeOrganLayer, activePianoLayer, activeSynthLayer, arpRange]);
 
   useEffect(() => {
+    const flatPts = '90,10 122,10';
+    if (!audioActive) {
+      meterLineRef.current?.setAttribute('points', flatPts);
+      return;
+    }
+
     let raf = 0;
+    let lastDrawMs = 0;
+    let wasFlat = false;
     const buf = new Float32Array(256);
-    const draw = () => {
-      const poly = meterLineRef.current;
-      if (poly) {
-        audioEngine.getMeterData(buf);
-        const pts: string[] = [];
-        for (let i = 0; i < 24; i++) {
-          const sample = buf[i * 10] || 0;
-          const x = 90 + (i / 23) * 32;
-          const y = 10 - clamp(sample * 8.5, -7, 7);
-          pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-        }
-        poly.setAttribute('points', pts.join(' '));
-      }
+
+    const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (now - lastDrawMs < 38) return; // ~26 fps cap for low-end CPUs
+      lastDrawMs = now;
+
+      const poly = meterLineRef.current;
+      if (!poly) return;
+
+      const { peakL, peakR } = audioEngine.getMeterData(buf);
+      if (peakL < 0.002 && peakR < 0.002) {
+        if (!wasFlat) {
+          poly.setAttribute('points', flatPts);
+          wasFlat = true;
+        }
+        return;
+      }
+
+      wasFlat = false;
+      let pts = '';
+      for (let i = 0; i < 24; i++) {
+        const sample = buf[i * 10] || 0;
+        const x = 90 + (i / 23) * 32;
+        const y = 10 - clamp(sample * 8.5, -7, 7);
+        pts += (i === 0 ? '' : ' ') + `${x.toFixed(1)},${y.toFixed(1)}`;
+      }
+      poly.setAttribute('points', pts);
     };
+
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [audioEngine]);
+  }, [audioEngine, audioActive]);
 
   const triggerNoteWithPerformance = useCallback(
-    (rawMidi: number, velocity = 96) => {
+    (rawMidi: number, velocity = 96): boolean => {
       const midi = clamp(rawMidi + transposeSemitones, 0, 127);
       if (kbHold) {
         if (heldLatchNotesRef.current.has(midi)) {
           heldLatchNotesRef.current.delete(midi);
           arpInputNotesRef.current.delete(midi);
           onNoteOff(midi);
-          return;
+          return false;
         }
         heldLatchNotesRef.current.add(midi);
       }
       if (arpOn) {
         arpInputNotesRef.current.add(midi);
         void audioEngine.ensureStarted();
-        return;
+        return false;
       }
       onNoteOn(midi, velocity);
+      return true;
     },
     [transposeSemitones, kbHold, arpOn, onNoteOn, onNoteOff, audioEngine]
   );
@@ -1231,6 +1220,8 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     (id: LayerId) => program.layers[id].enabled,
     [program.layers]
   );
+
+  const hasActiveNotes = activeNotes.size > 0;
 
   const computedLeds = useMemo(() => {
     const m: Record<number, boolean> = { ...ledMap };
@@ -1392,7 +1383,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     setById('fxf-syn-c', fxFocusLayer === 'synthC');
 
     setById('scene2-led', program.scene === 2);
-    setById('midi-led', activeNotes.size > 0);
+    setById('midi-led', hasActiveNotes);
 
     const progIdx = programs.findIndex((p) => p.id === selectedProgramId);
     PROG_SLOT_LEDS.forEach((li, i) => {
@@ -1442,7 +1433,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     activeOrganLayer,
     activePianoLayer,
     activeSynthLayer,
-    activeNotes.size,
+    hasActiveNotes,
     programs,
     selectedProgramId,
     splitOn,
@@ -2345,6 +2336,9 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
           case 'org-on':
             onUpdateLayer('organA', { enabled: nextOn });
             onUpdateLayer('organB', { enabled: nextOn });
+            if (nextOn && !program.layers[fxFocusLayer]?.enabled) {
+              onSelectFxFocusLayer('organA');
+            }
             showPopup('ORGAN', nextOn ? 'ON' : 'OFF');
             return;
           case 'org-a': {
@@ -2360,6 +2354,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectOrganLayer('organA');
             if (!wasEnabled) {
               onUpdateLayer('organA', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('organA');
               showPopup('ORGAN A', 'ON');
             } else if (!isFocused) {
               showPopup('ORGAN A', 'FOCUSED');
@@ -2382,6 +2377,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectOrganLayer('organB');
             if (!wasEnabled) {
               onUpdateLayer('organB', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('organB');
               showPopup('ORGAN B', 'ON');
             } else if (!isFocused) {
               showPopup('ORGAN B', 'FOCUSED');
@@ -2394,6 +2390,9 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
           case 'pno-on':
             onUpdateLayer('pianoA', { enabled: nextOn });
             onUpdateLayer('pianoB', { enabled: nextOn });
+            if (nextOn && !program.layers[fxFocusLayer]?.enabled) {
+              onSelectFxFocusLayer('pianoA');
+            }
             showPopup('PIANO', nextOn ? 'ON' : 'OFF');
             return;
           case 'pno-a': {
@@ -2409,6 +2408,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectPianoLayer('pianoA');
             if (!wasEnabled) {
               onUpdateLayer('pianoA', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('pianoA');
               showPopup('PIANO A', 'ON');
             } else if (!isFocused) {
               showPopup('PIANO A', 'FOCUSED');
@@ -2431,6 +2431,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectPianoLayer('pianoB');
             if (!wasEnabled) {
               onUpdateLayer('pianoB', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('pianoB');
               showPopup('PIANO B', 'ON');
             } else if (!isFocused) {
               showPopup('PIANO B', 'FOCUSED');
@@ -2444,6 +2445,9 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onUpdateLayer('synthA', { enabled: nextOn });
             onUpdateLayer('synthB', { enabled: nextOn });
             onUpdateLayer('synthC', { enabled: nextOn });
+            if (nextOn && !program.layers[fxFocusLayer]?.enabled) {
+              onSelectFxFocusLayer('synthA');
+            }
             showPopup('SYNTH', nextOn ? 'ON' : 'OFF');
             return;
           case 'syn-a': {
@@ -2459,6 +2463,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectSynthLayer('synthA');
             if (!wasEnabled) {
               onUpdateLayer('synthA', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('synthA');
               showPopup('SYNTH A', 'ON');
             } else if (!isFocused) {
               showPopup('SYNTH A', 'FOCUSED');
@@ -2481,6 +2486,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectSynthLayer('synthB');
             if (!wasEnabled) {
               onUpdateLayer('synthB', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('synthB');
               showPopup('SYNTH B', 'ON');
             } else if (!isFocused) {
               showPopup('SYNTH B', 'FOCUSED');
@@ -2496,6 +2502,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             onSelectSynthLayer('synthC');
             if (!wasEnabled) {
               onUpdateLayer('synthC', { enabled: true });
+              if (!program.layers[fxFocusLayer]?.enabled) onSelectFxFocusLayer('synthC');
               showPopup('SYNTH C', 'ON');
             } else if (!isFocused) {
               showPopup('SYNTH C', 'FOCUSED');
@@ -3168,35 +3175,87 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     return null;
   }, []);
 
+  const releasePointerKey = useCallback(
+    (pointerId?: number) => {
+      const map = pointerHeldNotesRef.current;
+      if (map.size === 0) return;
+      const releaseEntry = (entry: { rawMidi: number; triggeredMidi: number }) => {
+        if (kbHold && heldLatchNotesRef.current.has(entry.triggeredMidi)) {
+          return;
+        }
+        if (arpOn) {
+          arpInputNotesRef.current.delete(entry.triggeredMidi);
+          return;
+        }
+        onNoteOff(entry.triggeredMidi);
+      };
+
+      if (pointerId !== undefined) {
+        const entry = map.get(pointerId);
+        if (!entry) return;
+        map.delete(pointerId);
+        releaseEntry(entry);
+      } else {
+        const entries = Array.from(map.values());
+        map.clear();
+        entries.forEach(releaseEntry);
+      }
+
+      const lastEntry = Array.from(map.values()).pop() ?? null;
+      setPointerHeldNote(lastEntry ? lastEntry.triggeredMidi : null);
+    },
+    [kbHold, arpOn, onNoteOff]
+  );
+
+  useEffect(() => {
+    const onWindowBlur = () => releasePointerKey();
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [releasePointerKey]);
+
   const handleKeybedPointer = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, isDown: boolean) => {
-      if (!isDown && e.buttons === 0) return;
+      if (e.pointerType === 'mouse') {
+        if (isDown && e.button !== 0) return;
+        if (!isDown && (e.buttons & 1) === 0) {
+          releasePointerKey(e.pointerId);
+          return;
+        }
+      }
       const rect = e.currentTarget.getBoundingClientRect();
       const nx = keysNormBounds.minX + ((e.clientX - rect.left) / Math.max(1, rect.width)) * keysNormBounds.normW;
       const ny = keysNormBounds.minY + ((e.clientY - rect.top) / Math.max(1, rect.height)) * keysNormBounds.normH;
       const hit = hitTestKey(nx, ny);
+      const prev = pointerHeldNotesRef.current.get(e.pointerId);
 
-      if (hit && hit.midi !== pointerHeldNote) {
-        if (pointerHeldNote !== null) releaseNoteWithPerformance(pointerHeldNote);
+      if (hit && (!prev || prev.rawMidi !== hit.midi)) {
+        if (prev) {
+          releasePointerKey(e.pointerId);
+        }
         const t = clamp((ny - hit.y) / Math.max(0.001, hit.h), 0, 1);
         const vel = Math.round(20 + t * 107);
-        setPointerHeldNote(hit.midi);
-        triggerNoteWithPerformance(hit.midi, vel);
-      } else if (!hit && pointerHeldNote !== null) {
-        releaseNoteWithPerformance(pointerHeldNote);
-        setPointerHeldNote(null);
+        const triggeredMidi = clamp(hit.midi + transposeSemitones, 0, 127);
+        pointerHeldNotesRef.current.set(e.pointerId, { rawMidi: hit.midi, triggeredMidi });
+        const lit = triggerNoteWithPerformance(hit.midi, vel);
+        setPointerHeldNote(lit ? triggeredMidi : null);
+      } else if (!hit && prev) {
+        releasePointerKey(e.pointerId);
       }
     },
-    [keysNormBounds, hitTestKey, pointerHeldNote, triggerNoteWithPerformance, releaseNoteWithPerformance]
+    [keysNormBounds, hitTestKey, transposeSemitones, triggerNoteWithPerformance, releasePointerKey]
   );
 
   const findBayAtClientPoint = useCallback(
     (clientX: number, clientY: number): Exclude<BayFocusMode, 'fit'> | null => {
+      if (isIsolatedModule) return null;
       const frame = frameRef.current;
       if (!frame) return null;
       const rect = frame.getBoundingClientRect();
       const px = clientX - rect.left - camera.offsetX;
       const py = clientY - rect.top - camera.offsetY;
+      if (!isStacked && py > DECK_BOTTOM_PX * scale) return null;
       const found = BAY_META.find((m) => {
         const b = LAYOUT.bays[m.key];
         if (!b) return false;
@@ -3205,12 +3264,13 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
       });
       return found ? found.focus : null;
     },
-    [mapRect, scale, camera.offsetX, camera.offsetY]
+    [isIsolatedModule, isStacked, mapRect, scale, camera.offsetX, camera.offsetY]
   );
 
   const handleFrameMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      setHoveredBay(findBayAtClientPoint(e.clientX, e.clientY));
+      const next = findBayAtClientPoint(e.clientX, e.clientY);
+      setHoveredBay((prev) => (prev === next ? prev : next));
     },
     [findBayAtClientPoint]
   );
@@ -3285,6 +3345,475 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
   const keyPlateW = !isStacked ? fullPlateW : STACK_W * scale;
   const keyPlateH = !isStacked ? fullPlateH : (CHASSIS_H / KEY_SRC_H) * KEY_H * scale;
 
+  const knobsLayer = useMemo(
+    () =>
+      LAYOUT.knobs.map((k) => {
+        if (!isControlVisible(k.x, k.w, k.y)) return null;
+        const val = knobVals[k.index] ?? k.default_value;
+        const angleDeg = k.encoder ? val * 360 : -135 + val * 270;
+        const spriteName = k.encoder ? 'knob_encoder_cap' : 'knob_pot_cap';
+        const spriteW = (k.encoder ? 54 : 56) * scale;
+        const hitSize = (k.encoder ? 28 : 32) * scale;
+        const box = mapRect(k.x, k.y, k.w, k.h, scale);
+        const cx = box.left + box.width * 0.5;
+        const cy = box.top + box.height * 0.5;
+        const shadowR = (k.encoder ? 13 : 14) * scale;
+        const dotRad = ((angleDeg - 90) * Math.PI) / 180;
+        const label = KNOB_LABELS[k.index] ?? `Knob ${k.index}`;
+        const ctrlId = `knob:${k.index}`;
+        const isArmed = armedMidiControlId === ctrlId;
+        const isMapped = Boolean(mappedControlIds?.has(ctrlId));
+
+        return (
+          <div
+            key={k.index}
+            className="nd-knob-hit"
+            title={`${label} (${Math.round(val * 100)}%)`}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onArmMidiControl?.(ctrlId);
+            }}
+            onPointerEnter={() => {
+              onParamHint(
+                midiLearnActive
+                  ? `MIDI LEARN: Clique em ${label}`
+                  : `${label}: ${Math.round(val * 100)}%`
+              );
+            }}
+            onPointerLeave={() => {
+              onParamHint(null);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              if (midiLearnActive && onArmMidiControl) {
+                onArmMidiControl(ctrlId);
+                return;
+              }
+              let lastY = e.clientY;
+              let acc = 0;
+              let cur = knobVals[k.index] ?? k.default_value;
+              const onMove = (me: PointerEvent) => {
+                const dy = (lastY - me.clientY) / scale;
+                lastY = me.clientY;
+                const delta = dy * 0.0065;
+                cur = k.encoder ? cur + delta : clamp(cur + delta, 0, 1);
+                setKnobVals((prev) => {
+                  const next = [...prev];
+                  next[k.index] = cur;
+                  return next;
+                });
+                acc += delta * 6.5;
+                const whole = Math.trunc(acc);
+                acc -= whole;
+                applyKnob(k.index, cur, whole);
+              };
+              const onUp = () => {
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onUp);
+              };
+              window.addEventListener('pointermove', onMove);
+              window.addEventListener('pointerup', onUp);
+            }}
+            onWheel={(e) => {
+              if (e.ctrlKey || e.metaKey) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const delta = -Math.sign(e.deltaY) * 0.05;
+              const nextVal = k.encoder ? val + delta : clamp(val + delta, 0, 1);
+              setKnobVals((prev) => {
+                const next = [...prev];
+                next[k.index] = nextVal;
+                return next;
+              });
+              applyKnob(k.index, nextVal, -Math.sign(e.deltaY));
+            }}
+            style={{
+              position: 'absolute',
+              left: cx - hitSize * 0.5,
+              top: cy - hitSize * 0.5,
+              width: hitSize,
+              height: hitSize,
+              cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
+              borderRadius: '50%',
+              outline: isArmed
+                ? '2.5px solid #FFB020'
+                : midiLearnActive && isMapped
+                  ? '1.5px solid #35E0E8'
+                  : undefined,
+            }}
+          >
+            <div
+              style={{
+                position: 'absolute',
+                left: hitSize * 0.5 - shadowR * 1.05,
+                top: hitSize * 0.5 - shadowR + 2.6 * scale,
+                width: shadowR * 2.1,
+                height: shadowR * 2.05,
+                borderRadius: '50%',
+                background: 'rgba(0,0,0,0.44)',
+                pointerEvents: 'none',
+              }}
+            />
+            <div
+              className="nd-knob-sprite"
+              style={{
+                position: 'absolute',
+                left: hitSize * 0.5 - spriteW * 0.5,
+                top: hitSize * 0.5 - spriteW * 0.5,
+                width: spriteW,
+                height: spriteW,
+                transform: `rotate(${angleDeg}deg)`,
+                pointerEvents: 'none',
+                ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, spriteW, spriteW),
+              }}
+            />
+            {k.encoder && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: hitSize * 0.5 + Math.cos(dotRad) * 8 * scale - 1.6 * scale,
+                  top: hitSize * 0.5 + Math.sin(dotRad) * 8 * scale - 1.6 * scale,
+                  width: 3.2 * scale,
+                  height: 3.2 * scale,
+                  borderRadius: '50%',
+                  background: isNordStyle ? '#F5F7FA' : 'rgba(53,224,232,0.9)',
+                  boxShadow: `0 0 4px ${isNordStyle ? 'rgba(255,255,255,0.65)' : 'rgba(53,224,232,0.6)'}`,
+                  pointerEvents: 'none',
+                }}
+              />
+            )}
+          </div>
+        );
+      }),
+    [
+      isControlVisible,
+      knobVals,
+      scale,
+      mapRect,
+      armedMidiControlId,
+      mappedControlIds,
+      midiLearnActive,
+      onArmMidiControl,
+      onParamHint,
+      applyKnob,
+      activeSpritesUrl,
+      activeSpritesManifest,
+      isNordStyle,
+    ]
+  );
+
+  const buttonsLayer = useMemo(
+    () =>
+      LAYOUT.buttons.map((b) => {
+        if (!isControlVisible(b.x, b.w, b.y)) return null;
+        const box = mapRect(b.x, b.y, b.w, b.h, scale);
+        const isDown = pressedBtn === b.index || ((b.index === 53 || b.index === 82) && shiftLatch);
+        const ctrlId = `btn:${b.index}`;
+        const isArmed = armedMidiControlId === ctrlId;
+        const isMapped = Boolean(mappedControlIds?.has(ctrlId));
+        const ctrlLabel = MIDI_CONTROL_BY_ID[ctrlId]?.label ?? `Panel button ${b.index}`;
+        const spriteName =
+          b.variant === 'grey'
+            ? isDown ? 'btn_grey_down' : 'btn_grey_up'
+            : b.variant === 'red' || b.variant === 'accent'
+              ? isNordStyle
+                ? isDown ? 'btn_red_down' : 'btn_red_up'
+                : isDown ? 'btn_accent_down' : 'btn_accent_up'
+              : isDown ? 'btn_black_down' : 'btn_black_up';
+
+        return (
+          <button
+            key={b.index}
+            type="button"
+            className="nd-btn-hit"
+            aria-label={ctrlLabel}
+            title={midiLearnActive ? `MIDI Learn: ${ctrlLabel}` : ctrlLabel}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onArmMidiControl?.(ctrlId);
+            }}
+            onPointerEnter={() => {
+              if (midiLearnActive) onParamHint(`MIDI LEARN: ${ctrlLabel}`);
+            }}
+            onPointerLeave={() => {
+              if (midiLearnActive) onParamHint(null);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              setPressedBtn(b.index);
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (midiLearnActive && onArmMidiControl) {
+                onArmMidiControl(ctrlId);
+                return;
+              }
+              handleButtonClick(b, e.shiftKey);
+            }}
+            style={{
+              position: 'absolute',
+              left: box.left,
+              top: box.top,
+              width: box.width,
+              height: box.height,
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              cursor: midiLearnActive ? 'crosshair' : 'pointer',
+              outline: isArmed
+                ? '2px solid #FFB020'
+                : midiLearnActive && isMapped
+                  ? '1.5px solid #35E0E8'
+                  : undefined,
+              borderRadius: 2 * scale,
+            }}
+          >
+            {b.vertical ? (
+              <div
+                className={isDown ? 'nd-btn-sprite is-down' : 'nd-btn-sprite'}
+                style={{
+                  position: 'absolute',
+                  left: box.width * 0.5 - (box.height * 1.45) * 0.5,
+                  top: box.height * 0.5 - (box.width * 1.75) * 0.5,
+                  width: box.height * 1.45,
+                  height: box.width * 1.75,
+                  transform: 'rotate(90deg)',
+                  pointerEvents: 'none',
+                  ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, box.height * 1.45, box.width * 1.75),
+                }}
+              />
+            ) : (
+              <div
+                className={isDown ? 'nd-btn-sprite is-down' : 'nd-btn-sprite'}
+                style={{
+                  position: 'absolute',
+                  left: -4 * scale,
+                  top: -4 * scale,
+                  width: box.width + 8 * scale,
+                  height: box.height + 8 * scale,
+                  pointerEvents: 'none',
+                  ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, box.width + 8 * scale, box.height + 8 * scale),
+                }}
+              />
+            )}
+          </button>
+        );
+      }),
+    [
+      isControlVisible,
+      mapRect,
+      scale,
+      pressedBtn,
+      shiftLatch,
+      armedMidiControlId,
+      mappedControlIds,
+      isNordStyle,
+      midiLearnActive,
+      onArmMidiControl,
+      onParamHint,
+      handleButtonClick,
+      activeSpritesUrl,
+      activeSpritesManifest,
+    ]
+  );
+
+  const ledsLayer = useMemo(
+    () =>
+      LAYOUT.leds.map((led) => {
+        if (!isControlVisible(led.x, led.w, led.y)) return null;
+        const box = mapRect(led.x, led.y, led.w, led.h, scale);
+        const on = Boolean(computedLeds[led.index]);
+        const radius = Math.max(1.8, Math.min(box.width, box.height) * 0.46);
+        const isOrgBFxLed = led.id === 'fxf-org-a' && fxFocusLayer === 'organB';
+        const col = isOrgBFxLed
+          ? greenHex
+          : isNordStyle && led.id === 'rotary-slow'
+            ? accentHex
+            : led.color === 'green'
+              ? greenHex
+              : led.color === 'amber'
+                ? '#FFB020'
+                : accentHex;
+        const cx = box.left + box.width * 0.5;
+        const cy = box.top + box.height * 0.5;
+
+        return (
+          <div
+            key={led.index}
+            style={{
+              position: 'absolute',
+              left: cx - radius,
+              top: cy - radius,
+              width: radius * 2,
+              height: radius * 2,
+              borderRadius: '50%',
+              background: on
+                ? `radial-gradient(circle at 35% 35%, #ffffff 0%, ${col} 42%, ${col} 100%)`
+                : '#2B2226',
+              boxShadow: on
+                ? `0 0 ${radius * 2.5}px ${col}, 0 0 ${radius * 0.9}px ${col}`
+                : undefined,
+              pointerEvents: 'none',
+            }}
+          />
+        );
+      }),
+    [isControlVisible, mapRect, scale, computedLeds, fxFocusLayer, greenHex, isNordStyle, accentHex]
+  );
+
+  const trisLayer = useMemo(
+    () =>
+      LAYOUT.tris.map((t) => {
+        if (!isControlVisible(t.x, t.w, t.y)) return null;
+        const box = mapRect(t.x, t.y, t.w, t.h, scale);
+        const on = Boolean(triMap[t.index]);
+        const tw = Math.max(3, box.width);
+        const th = Math.max(3, box.height);
+        const pts =
+          t.dir === 'left' ? `0,${th * 0.5} ${tw},0 ${tw},${th}`
+          : t.dir === 'right' ? `${tw},${th * 0.5} 0,0 0,${th}`
+          : t.dir === 'up' ? `${tw * 0.5},0 0,${th} ${tw},${th}`
+          : `${tw * 0.5},${th} 0,0 ${tw},0`;
+
+        return (
+          <svg
+            key={t.index}
+            viewBox={`0 0 ${tw} ${th}`}
+            style={{
+              position: 'absolute',
+              left: box.left,
+              top: box.top,
+              width: tw,
+              height: th,
+              pointerEvents: 'none',
+              overflow: 'visible',
+            }}
+          >
+            <polygon
+              points={pts}
+              fill={on ? accentHex : '#2D2428'}
+              style={on ? { filter: `drop-shadow(0 0 ${2.5 * scale}px ${accentHex})` } : undefined}
+            />
+          </svg>
+        );
+      }),
+    [isControlVisible, mapRect, scale, triMap, accentHex]
+  );
+
+  const keybedOverlaysLayer = useMemo(() => {
+    if (!showKeysNow) return null;
+    return (
+      <>
+        {pressedWhiteKeys.map((k) => {
+          const box = mapRect(k.x, k.y, k.w, k.h, scale);
+          const shiftY = Math.max(1.5, 2 * scale);
+          return (
+            <React.Fragment key={`pw-${k.midi}`}>
+              <div
+                style={{
+                  position: 'absolute',
+                  left: box.left,
+                  top: box.top,
+                  width: box.width,
+                  height: shiftY + 1,
+                  background: '#587A7C',
+                  pointerEvents: 'none',
+                }}
+              />
+              <div
+                style={{
+                  position: 'absolute',
+                  left: box.left,
+                  top: box.top + shiftY,
+                  width: box.width,
+                  height: box.height,
+                  background:
+                    'linear-gradient(180deg, #a9d6d6 0%, #c5e8e5 20%, #d3efe9 88%, #acd3d1 100%)',
+                  borderRight: '1px solid #9d957f',
+                  borderBottom: '1px solid #8fb4b2',
+                  boxShadow: 'inset 0 3px 3px rgba(0,0,0,0.16), inset 1.5px 0 2px rgba(0,0,0,0.12)',
+                  pointerEvents: 'none',
+                }}
+              />
+            </React.Fragment>
+          );
+        })}
+
+        {overlappingBlackKeys.map((k) => {
+          const box = mapRect(k.x, k.y, k.w, k.h, scale);
+          const isPressed = pressedKeys.has(k.midi);
+          const shiftY = Math.max(1.5, 2 * scale);
+          const bgOffsetX = -k.x * keyPlateW;
+          const bgOffsetY = -k.y * keyPlateH;
+
+          return (
+            <React.Fragment key={`bk-${k.midi}`}>
+              {isPressed ? (
+                <>
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: box.left,
+                      top: box.top,
+                      width: box.width,
+                      height: shiftY + 1,
+                      background: '#070A10',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: box.left,
+                      top: box.top + shiftY,
+                      width: box.width,
+                      height: box.height,
+                      backgroundImage: `url(${activePlateUrl})`,
+                      backgroundRepeat: 'no-repeat',
+                      backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
+                      backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
+                      boxShadow: `inset 0 3.5px 4px rgba(0,0,0,0.6), 0 0 0 1px ${accentHex}88`,
+                      pointerEvents: 'none',
+                    }}
+                  />
+                </>
+              ) : (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: box.left,
+                    top: box.top,
+                    width: box.width,
+                    height: box.height,
+                    backgroundImage: `url(${activePlateUrl})`,
+                    backgroundRepeat: 'no-repeat',
+                    backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
+                    backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
+                    boxShadow: '2px 2px 3px rgba(0,0,0,0.45)',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+            </React.Fragment>
+          );
+        })}
+      </>
+    );
+  }, [
+    showKeysNow,
+    pressedWhiteKeys,
+    overlappingBlackKeys,
+    pressedKeys,
+    mapRect,
+    scale,
+    keyPlateW,
+    keyPlateH,
+    activePlateUrl,
+    accentHex,
+  ]);
+
   return (
     <div
       ref={stageRef}
@@ -3297,18 +3826,14 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
       onPointerUp={() => {
         setPressedBtn(null);
         panStateRef.current.active = false;
-        if (pointerHeldNote !== null) {
-          releaseNoteWithPerformance(pointerHeldNote);
-          setPointerHeldNote(null);
-        }
+        releasePointerKey();
       }}
-      onPointerLeave={() => {
+      onPointerLeave={(e) => {
         setPressedBtn(null);
         setHoveredBay(null);
         panStateRef.current.active = false;
-        if (pointerHeldNote !== null) {
-          releaseNoteWithPerformance(pointerHeldNote);
-          setPointerHeldNote(null);
+        if ((e.buttons & 1) === 0) {
+          releasePointerKey();
         }
       }}
       className="shrink-0 min-w-0 w-full flex items-center justify-center py-2 px-2 select-none overflow-hidden"
@@ -3814,247 +4339,10 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
           })()}
 
           {/* 3. All 31 Hardware Knobs & Encoders */}
-          {LAYOUT.knobs.map((k) => {
-            if (!isControlVisible(k.x, k.w, k.y)) return null;
-            const val = knobVals[k.index] ?? k.default_value;
-            const angleDeg = k.encoder ? val * 360 : -135 + val * 270;
-            const spriteName = k.encoder ? 'knob_encoder_cap' : 'knob_pot_cap';
-            const spriteW = (k.encoder ? 54 : 56) * scale;
-            const hitSize = (k.encoder ? 28 : 32) * scale;
-            const box = mapRect(k.x, k.y, k.w, k.h, scale);
-            const cx = box.left + box.width * 0.5;
-            const cy = box.top + box.height * 0.5;
-            const shadowR = (k.encoder ? 13 : 14) * scale;
-            const dotRad = ((angleDeg - 90) * Math.PI) / 180;
-            const isHovered = hoveredKnob === k.index;
-            const label = KNOB_LABELS[k.index] ?? `Knob ${k.index}`;
-            const ctrlId = `knob:${k.index}`;
-            const isArmed = armedMidiControlId === ctrlId;
-            const isMapped = Boolean(mappedControlIds?.has(ctrlId));
-
-            return (
-              <div
-                key={k.index}
-                title={`${label} (${Math.round(val * 100)}%)`}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onArmMidiControl?.(ctrlId);
-                }}
-                onPointerEnter={() => {
-                  setHoveredKnob(k.index);
-                  onParamHint(
-                    midiLearnActive
-                      ? `MIDI LEARN: Clique em ${label}`
-                      : `${label}: ${Math.round(val * 100)}%`
-                  );
-                }}
-                onPointerLeave={() => {
-                  setHoveredKnob(null);
-                  onParamHint(null);
-                }}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  if (midiLearnActive && onArmMidiControl) {
-                    onArmMidiControl(ctrlId);
-                    return;
-                  }
-                  let lastY = e.clientY;
-                  let acc = 0;
-                  let cur = knobVals[k.index] ?? k.default_value;
-                  const onMove = (me: PointerEvent) => {
-                    const dy = (lastY - me.clientY) / scale;
-                    lastY = me.clientY;
-                    const delta = dy * 0.0065;
-                    cur = k.encoder ? cur + delta : clamp(cur + delta, 0, 1);
-                    setKnobVals((prev) => {
-                      const next = [...prev];
-                      next[k.index] = cur;
-                      return next;
-                    });
-                    acc += delta * 6.5;
-                    const whole = Math.trunc(acc);
-                    acc -= whole;
-                    applyKnob(k.index, cur, whole);
-                  };
-                  const onUp = () => {
-                    window.removeEventListener('pointermove', onMove);
-                    window.removeEventListener('pointerup', onUp);
-                  };
-                  window.addEventListener('pointermove', onMove);
-                  window.addEventListener('pointerup', onUp);
-                }}
-                onWheel={(e) => {
-                  if (e.ctrlKey || e.metaKey) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const delta = -Math.sign(e.deltaY) * 0.05;
-                  const nextVal = k.encoder ? val + delta : clamp(val + delta, 0, 1);
-                  setKnobVals((prev) => {
-                    const next = [...prev];
-                    next[k.index] = nextVal;
-                    return next;
-                  });
-                  applyKnob(k.index, nextVal, -Math.sign(e.deltaY));
-                }}
-                style={{
-                  position: 'absolute',
-                  left: cx - hitSize * 0.5,
-                  top: cy - hitSize * 0.5,
-                  width: hitSize,
-                  height: hitSize,
-                  cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
-                  borderRadius: '50%',
-                  outline: isArmed
-                    ? '2.5px solid #FFB020'
-                    : midiLearnActive && isMapped
-                      ? '1.5px solid #35E0E8'
-                      : undefined,
-                }}
-              >
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: hitSize * 0.5 - shadowR * 1.05,
-                    top: hitSize * 0.5 - shadowR + 2.6 * scale,
-                    width: shadowR * 2.1,
-                    height: shadowR * 2.05,
-                    borderRadius: '50%',
-                    background: 'rgba(0,0,0,0.44)',
-                    pointerEvents: 'none',
-                  }}
-                />
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: hitSize * 0.5 - spriteW * 0.5,
-                    top: hitSize * 0.5 - spriteW * 0.5,
-                    width: spriteW,
-                    height: spriteW,
-                    transform: `rotate(${angleDeg}deg)`,
-                    filter: isHovered ? 'brightness(1.09)' : 'brightness(0.97)',
-                    pointerEvents: 'none',
-                    ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, spriteW, spriteW),
-                  }}
-                />
-                {k.encoder && (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: hitSize * 0.5 + Math.cos(dotRad) * 8 * scale - 1.6 * scale,
-                      top: hitSize * 0.5 + Math.sin(dotRad) * 8 * scale - 1.6 * scale,
-                      width: 3.2 * scale,
-                      height: 3.2 * scale,
-                      borderRadius: '50%',
-                      background: isNordStyle ? '#F5F7FA' : 'rgba(53,224,232,0.9)',
-                      boxShadow: `0 0 4px ${isNordStyle ? 'rgba(255,255,255,0.65)' : 'rgba(53,224,232,0.6)'}`,
-                      pointerEvents: 'none',
-                    }}
-                  />
-                )}
-              </div>
-            );
-          })}
+          {knobsLayer}
 
           {/* 4. All 97 Hardware Buttons */}
-          {LAYOUT.buttons.map((b) => {
-            if (!isControlVisible(b.x, b.w, b.y)) return null;
-            const box = mapRect(b.x, b.y, b.w, b.h, scale);
-            const isDown = pressedBtn === b.index || ((b.index === 53 || b.index === 82) && shiftLatch);
-            const isHover = hoveredBtn === b.index;
-            const ctrlId = `btn:${b.index}`;
-            const isArmed = armedMidiControlId === ctrlId;
-            const isMapped = Boolean(mappedControlIds?.has(ctrlId));
-            const ctrlLabel = MIDI_CONTROL_BY_ID[ctrlId]?.label ?? `Panel button ${b.index}`;
-            const spriteName =
-              b.variant === 'grey'
-                ? isDown ? 'btn_grey_down' : 'btn_grey_up'
-                : b.variant === 'red' || b.variant === 'accent'
-                  ? isNordStyle
-                    ? isDown ? 'btn_red_down' : 'btn_red_up'
-                    : isDown ? 'btn_accent_down' : 'btn_accent_up'
-                  : isDown ? 'btn_black_down' : 'btn_black_up';
-
-            return (
-              <button
-                key={b.index}
-                type="button"
-                aria-label={ctrlLabel}
-                title={midiLearnActive ? `MIDI Learn: ${ctrlLabel}` : ctrlLabel}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onArmMidiControl?.(ctrlId);
-                }}
-                onPointerEnter={() => {
-                  setHoveredBtn(b.index);
-                  if (midiLearnActive) onParamHint(`MIDI LEARN: ${ctrlLabel}`);
-                }}
-                onPointerLeave={() => {
-                  setHoveredBtn(null);
-                  if (midiLearnActive) onParamHint(null);
-                }}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  setPressedBtn(b.index);
-                }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (midiLearnActive && onArmMidiControl) {
-                    onArmMidiControl(ctrlId);
-                    return;
-                  }
-                  handleButtonClick(b, e.shiftKey);
-                }}
-                style={{
-                  position: 'absolute',
-                  left: box.left,
-                  top: box.top,
-                  width: box.width,
-                  height: box.height,
-                  background: 'transparent',
-                  border: 'none',
-                  padding: 0,
-                  cursor: midiLearnActive ? 'crosshair' : 'pointer',
-                  outline: isArmed
-                    ? '2px solid #FFB020'
-                    : midiLearnActive && isMapped
-                      ? '1.5px solid #35E0E8'
-                      : undefined,
-                  borderRadius: 2 * scale,
-                }}
-              >
-                {b.vertical ? (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: box.width * 0.5 - (box.height * 1.45) * 0.5,
-                      top: box.height * 0.5 - (box.width * 1.75) * 0.5,
-                      width: box.height * 1.45,
-                      height: box.width * 1.75,
-                      transform: 'rotate(90deg)',
-                      filter: isHover && !isDown ? 'brightness(1.08)' : 'brightness(0.96)',
-                      pointerEvents: 'none',
-                      ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, box.height * 1.45, box.width * 1.75),
-                    }}
-                  />
-                ) : (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: -4 * scale,
-                      top: -4 * scale,
-                      width: box.width + 8 * scale,
-                      height: box.height + 8 * scale,
-                      filter: isHover && !isDown ? 'brightness(1.08)' : 'brightness(0.96)',
-                      pointerEvents: 'none',
-                      ...spriteBgStyle(activeSpritesUrl, activeSpritesManifest, spriteName, box.width + 8 * scale, box.height + 8 * scale),
-                    }}
-                  />
-                )}
-              </button>
-            );
-          })}
+          {buttonsLayer}
 
           {/* 5. 7 Layer Faders + 11-Segment Green LED Ladders */}
           {LAYOUT.faders.map((f, idx) => {
@@ -4063,8 +4351,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             const val = faderLevels[idx] ?? 0.5;
             const cy = box.top + (0.1 + (1 - val) * 0.8) * box.height;
             const litSegs = Math.round(val * 11);
-            const rawSegs = LAYOUT.fader_ladders[idx] ?? [];
-            const sortedSegs = [...rawSegs].sort((a, b) => b.y + b.h * 0.5 - (a.y + a.h * 0.5));
+            const sortedSegs = SORTED_FADER_LADDERS[idx] ?? [];
             const ctrlId = `fader:${idx}`;
             const isArmed = armedMidiControlId === ctrlId;
             const isMapped = Boolean(mappedControlIds?.has(ctrlId));
@@ -4165,8 +4452,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             const step = drawbarValues[idx] ?? 0;
             const cy = box.top + (0.2 + (step / 8) * 0.56) * box.height;
             const spriteName = DRAWBAR_WHITE[idx] ? 'drawbar_white' : 'drawbar_black';
-            const rawSegs = LAYOUT.drawbar_ladders[idx] ?? [];
-            const sortedSegs = [...rawSegs].sort((a, b) => a.y + a.h * 0.5 - (a.y + a.h * 0.5));
+            const sortedSegs = SORTED_DRAWBAR_LADDERS[idx] ?? [];
             const ctrlId = `drawbar:${idx}`;
             const isArmed = armedMidiControlId === ctrlId;
             const isMapped = Boolean(mappedControlIds?.has(ctrlId));
@@ -4269,81 +4555,10 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
           })}
 
           {/* 7. All 197 Panel LEDs */}
-          {LAYOUT.leds.map((led) => {
-            if (!isControlVisible(led.x, led.w, led.y)) return null;
-            const box = mapRect(led.x, led.y, led.w, led.h, scale);
-            const on = Boolean(computedLeds[led.index]);
-            const radius = Math.max(1.8, Math.min(box.width, box.height) * 0.46);
-            const isOrgBFxLed = led.id === 'fxf-org-a' && fxFocusLayer === 'organB';
-            const col = isOrgBFxLed
-              ? greenHex
-              : isNordStyle && led.id === 'rotary-slow'
-                ? accentHex
-                : led.color === 'green'
-                  ? greenHex
-                  : led.color === 'amber'
-                    ? '#FFB020'
-                    : accentHex;
-            const cx = box.left + box.width * 0.5;
-            const cy = box.top + box.height * 0.5;
-
-            return (
-              <div
-                key={led.index}
-                style={{
-                  position: 'absolute',
-                  left: cx - radius,
-                  top: cy - radius,
-                  width: radius * 2,
-                  height: radius * 2,
-                  borderRadius: '50%',
-                  background: on
-                    ? `radial-gradient(circle at 35% 35%, #ffffff 0%, ${col} 42%, ${col} 100%)`
-                    : '#2B2226',
-                  boxShadow: on
-                    ? `0 0 ${radius * 2.5}px ${col}, 0 0 ${radius * 0.9}px ${col}`
-                    : undefined,
-                  pointerEvents: 'none',
-                }}
-              />
-            );
-          })}
+          {ledsLayer}
 
           {/* 8. All 42 Triangular Matrix LEDs */}
-          {LAYOUT.tris.map((t) => {
-            if (!isControlVisible(t.x, t.w, t.y)) return null;
-            const box = mapRect(t.x, t.y, t.w, t.h, scale);
-            const on = Boolean(triMap[t.index]);
-            const tw = Math.max(3, box.width);
-            const th = Math.max(3, box.height);
-            const pts =
-              t.dir === 'left' ? `0,${th * 0.5} ${tw},0 ${tw},${th}`
-              : t.dir === 'right' ? `${tw},${th * 0.5} 0,0 0,${th}`
-              : t.dir === 'up' ? `${tw * 0.5},0 0,${th} ${tw},${th}`
-              : `${tw * 0.5},${th} 0,0 ${tw},0`;
-
-            return (
-              <svg
-                key={t.index}
-                viewBox={`0 0 ${tw} ${th}`}
-                style={{
-                  position: 'absolute',
-                  left: box.left,
-                  top: box.top,
-                  width: tw,
-                  height: th,
-                  pointerEvents: 'none',
-                  overflow: 'visible',
-                }}
-              >
-                <polygon
-                  points={pts}
-                  fill={on ? accentHex : '#2D2428'}
-                  style={on ? { filter: `drop-shadow(0 0 ${2.5 * scale}px ${accentHex})` } : undefined}
-                />
-              </svg>
-            );
-          })}
+          {trisLayer}
 
           {/* 9. Main Program OLED (128x64 Vector SVG) */}
           {mainOled && isControlVisible(mainOled.x, mainOled.w, mainOled.y) && (() => {
@@ -4752,103 +4967,8 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
             );
           })()}
 
-          {/* 11. Pressed White Key Overlays (Only rendered when Keybed is active) */}
-          {showKeysNow &&
-            pressedWhiteKeys.map((k) => {
-              const box = mapRect(k.x, k.y, k.w, k.h, scale);
-              const shiftY = Math.max(1.5, 2 * scale);
-              return (
-                <React.Fragment key={`pw-${k.midi}`}>
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: box.left,
-                      top: box.top,
-                      width: box.width,
-                      height: shiftY + 1,
-                      background: '#587A7C',
-                      pointerEvents: 'none',
-                    }}
-                  />
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: box.left,
-                      top: box.top + shiftY,
-                      width: box.width,
-                      height: box.height,
-                      background:
-                        'linear-gradient(180deg, #a9d6d6 0%, #c5e8e5 20%, #d3efe9 88%, #acd3d1 100%)',
-                      borderRight: '1px solid #9d957f',
-                      borderBottom: '1px solid #8fb4b2',
-                      boxShadow: 'inset 0 3px 3px rgba(0,0,0,0.16), inset 1.5px 0 2px rgba(0,0,0,0.12)',
-                      pointerEvents: 'none',
-                    }}
-                  />
-                </React.Fragment>
-              );
-            })}
-
-          {/* 12. Overlapping Unpressed & Pressed Black Keys */}
-          {showKeysNow &&
-            overlappingBlackKeys.map((k) => {
-              const box = mapRect(k.x, k.y, k.w, k.h, scale);
-              const isPressed = pressedKeys.has(k.midi);
-              const shiftY = Math.max(1.5, 2 * scale);
-              const bgOffsetX = -k.x * keyPlateW;
-              const bgOffsetY = -k.y * keyPlateH;
-
-              return (
-                <React.Fragment key={`bk-${k.midi}`}>
-                  {isPressed ? (
-                    <>
-                      <div
-                        style={{
-                          position: 'absolute',
-                          left: box.left,
-                          top: box.top,
-                          width: box.width,
-                          height: shiftY + 1,
-                          background: '#070A10',
-                          pointerEvents: 'none',
-                        }}
-                      />
-                      <div
-                        style={{
-                          position: 'absolute',
-                          left: box.left,
-                          top: box.top + shiftY,
-                          width: box.width,
-                          height: box.height,
-                          backgroundImage: `url(${activePlateUrl})`,
-                          backgroundRepeat: 'no-repeat',
-                          backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
-                          backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
-                          boxShadow: `inset 0 3.5px 4px rgba(0,0,0,0.6), 0 0 0 1px ${accentHex}88`,
-                          pointerEvents: 'none',
-                        }}
-                      />
-                    </>
-                  ) : (
-                    <div
-                      style={{
-                        position: 'absolute',
-                        left: box.left,
-                        top: box.top,
-                        width: box.width,
-                        height: box.height,
-                        backgroundImage: `url(${activePlateUrl})`,
-                        backgroundRepeat: 'no-repeat',
-                        backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
-                        backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
-                        boxShadow: '2px 2px 3px rgba(0,0,0,0.45)',
-                        pointerEvents: 'none',
-                      }}
-                    />
-                  )}
-                </React.Fragment>
-              );
-            })}
+          {/* 11 & 12. Pressed White Key Overlays + Overlapping Black Keys */}
+          {keybedOverlaysLayer}
 
           {/* 13. Interactive 88-Key Keybed Hit Surface */}
           {showKeysNow && (
@@ -4856,10 +4976,39 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
               aria-label="88-Key Interactive Keybed"
               onPointerDown={(e) => {
                 e.stopPropagation();
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore if pointer capture is unavailable
+                }
                 handleKeybedPointer(e, true);
               }}
               onPointerMove={(e) => {
-                if (e.buttons > 0) handleKeybedPointer(e, false);
+                if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+                  if (pointerHeldNotesRef.current.has(e.pointerId)) {
+                    releasePointerKey(e.pointerId);
+                  }
+                  return;
+                }
+                handleKeybedPointer(e, false);
+              }}
+              onPointerUp={(e) => {
+                e.stopPropagation();
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore
+                }
+                releasePointerKey(e.pointerId);
+              }}
+              onPointerCancel={(e) => {
+                releasePointerKey(e.pointerId);
+              }}
+              onLostPointerCapture={(e) => {
+                releasePointerKey(e.pointerId);
               }}
               style={{
                 position: 'absolute',
@@ -4868,6 +5017,7 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
                 width: keysBbox.width,
                 height: keysBbox.height,
                 cursor: 'pointer',
+                touchAction: 'none',
               }}
             />
           )}
@@ -4964,3 +5114,6 @@ export const NdMatrixPanel: React.FC<NdMatrixPanelProps> = ({
     </div>
   );
 };
+
+export const NdMatrixPanel = React.memo(NdMatrixPanelInner);
+

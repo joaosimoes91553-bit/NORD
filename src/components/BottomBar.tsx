@@ -47,7 +47,7 @@ const DIRECT_MODULE_MIDI_BUTTONS: Array<{
   { focus: 'syn_fx', ctrlId: 'view:module-syn-fx', short: 'SYN+FX', label: 'Ir para SYNTH + LAYER EFFECT' },
 ];
 
-export const BottomBar: React.FC<BottomBarProps> = ({
+const BottomBarInner: React.FC<BottomBarProps> = ({
   viewPreset,
   bayFocus,
   buttonStyle,
@@ -298,3 +298,5 @@ export const BottomBar: React.FC<BottomBarProps> = ({
     </footer>
   );
 };
+
+export const BottomBar = React.memo(BottomBarInner);

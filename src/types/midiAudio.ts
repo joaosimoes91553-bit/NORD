@@ -41,6 +41,10 @@ export interface AudioDiagnostics {
   outputLatencyMs: number;
   maxChannelCount: number;
   state: AudioContextState | 'uninitialized';
+  desktopRuntime?: boolean;
+  asioDriverName?: string | null;
+  asioBridgeSource?: string | null;
+  asioStreamingActive?: boolean;
 }
 
 export type MidiMessageType = 'cc' | 'note' | 'pb' | 'pc';

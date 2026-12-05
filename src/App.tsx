@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import {
   FACTORY_PROGRAMS,
@@ -7,6 +7,15 @@ import {
   createEmptyProgram,
 } from './data/factoryPrograms';
 import { StageAudioEngine } from './audio/StageAudioEngine';
+import {
+  discoverNativeAsioDevices,
+  isAsioSinkId,
+  makeAsioSinkId,
+  openNativeAsioControlPanel,
+  pickPreferredAsioDevice,
+  selectNativeAsioDevice,
+  subscribeNativeAsioDeviceChanges,
+} from './audio/asioBridge';
 import {
   ALL_LAYER_IDS,
   FxRackParams,
@@ -115,7 +124,7 @@ export default function App() {
   const [activeOrganLayer, setActiveOrganLayer] = useState<'organA' | 'organB'>('organA');
   const [activePianoLayer, setActivePianoLayer] = useState<'pianoA' | 'pianoB'>('pianoA');
   const [activeSynthLayer, setActiveSynthLayer] = useState<'synthA' | 'synthB' | 'synthC'>('synthA');
-  const [fxFocusLayer, setFxFocusLayer] = useState<LayerId>('synthA');
+  const [fxFocusLayer, setFxFocusLayer] = useState<LayerId>('organA');
   const [transposeSemitones, setTransposeSemitones] = useState(0);
 
   const [viewPreset, setViewPreset] = useState<PanelViewPreset>('complete');
@@ -195,41 +204,181 @@ export default function App() {
   if (!engineRef.current) {
     engineRef.current = new StageAudioEngine(program, audioSettings);
   }
+  const programRef = useRef(program);
+  programRef.current = program;
+  const programsRef = useRef(programs);
+  programsRef.current = programs;
+  const selectedProgramIdRef = useRef(selectedProgramId);
+  selectedProgramIdRef.current = selectedProgramId;
+  const activePianoLayerRef = useRef(activePianoLayer);
+  activePianoLayerRef.current = activePianoLayer;
+  const fxFocusLayerRef = useRef(fxFocusLayer);
+  fxFocusLayerRef.current = fxFocusLayer;
+  const bayFocusRef = useRef(bayFocus);
+  bayFocusRef.current = bayFocus;
+  const viewPresetRef = useRef(viewPreset);
+  viewPresetRef.current = viewPreset;
+
+  const asioMetaRef = useRef<{
+    driverName: string | null;
+    bridgeSource: string | null;
+    streamingActive: boolean;
+  }>({
+    driverName: null,
+    bridgeSource: null,
+    streamingActive: false,
+  });
+  const audioSettingsRef = useRef(audioSettings);
+  audioSettingsRef.current = audioSettings;
 
   const refreshDiagnostics = useCallback(() => {
     if (engineRef.current) {
-      setAudioDiagnostics(engineRef.current.getDiagnostics());
+      const diag = engineRef.current.getDiagnostics();
+      setAudioDiagnostics({
+        ...diag,
+        asioDriverName: asioMetaRef.current.driverName,
+        asioBridgeSource: asioMetaRef.current.bridgeSource,
+        asioStreamingActive: Boolean(diag.asioStreamingActive || asioMetaRef.current.streamingActive),
+      });
       setAudioActive(engineRef.current.isRunning());
     }
   }, []);
 
   const refreshAudioDevices = useCallback(async (requestPermission = false) => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      if (requestPermission && navigator.mediaDevices.getUserMedia) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          stream.getTracks().forEach((t) => t.stop());
-        } catch {
-          // Permission declined or unavailable; still attempt enumerateDevices
+    const md = navigator.mediaDevices as (MediaDevices & {
+      selectAudioOutput?: (options?: { deviceId?: string }) => Promise<MediaDeviceInfo>;
+    }) | undefined;
+
+    const asioPromise = discoverNativeAsioDevices();
+    let webOuts: MediaAudioDevice[] = [];
+
+    if (md?.enumerateDevices) {
+      try {
+        if (requestPermission && md.getUserMedia) {
+          try {
+            const stream = await md.getUserMedia({ audio: true });
+            stream.getTracks().forEach((t) => t.stop());
+          } catch {
+            // Permission declined or unavailable; still attempt enumerateDevices
+          }
         }
+        const devs = await md.enumerateDevices();
+        const seen = new Set<string>();
+        let unnamedIdx = 1;
+        for (const d of devs) {
+          if (d.kind !== 'audiooutput') continue;
+          if (!d.deviceId || d.deviceId === 'default' || seen.has(d.deviceId)) continue;
+          seen.add(d.deviceId);
+          const fallbackLabel =
+            d.deviceId === 'communications'
+              ? 'Comunicações Padrão do Sistema'
+              : `Saída de Áudio #${unnamedIdx++}`;
+          webOuts.push({
+            deviceId: d.deviceId,
+            label: d.label || fallbackLabel,
+            driverType: 'WASAPI',
+          });
+        }
+      } catch {
+        // Ignore browser enumeration errors
       }
-      const devs = await navigator.mediaDevices.enumerateDevices();
-      const outs = devs
-        .filter((d) => d.kind === 'audiooutput')
-        .map((d, idx) => ({
-          deviceId: d.deviceId,
-          label: d.label || `Saída de Áudio #${idx + 1}`,
-        }));
-      setAudioOutputs(outs);
-    } catch {
-      // Ignore enumeration errors
     }
-  }, []);
+
+    const asioRes = await asioPromise;
+    const asioOuts: MediaAudioDevice[] = asioRes.devices.map((d) => ({
+      deviceId: makeAsioSinkId(d.id),
+      label: d.name,
+      driverType: 'ASIO',
+      isAsio4All: d.isAsio4All,
+      dllPath: d.dllPath,
+      verified: d.verified,
+    }));
+
+    const combined = [...asioOuts, ...webOuts];
+    setAudioOutputs(combined);
+
+    const curOutputId = audioSettingsRef.current.outputDeviceId;
+
+    // Reset stale WebAudio device IDs (disconnected headphones/interfaces) back to system speakers
+    if (
+      curOutputId !== 'default' &&
+      !isAsioSinkId(curOutputId) &&
+      webOuts.length > 0 &&
+      !webOuts.some((d) => d.deviceId === curOutputId)
+    ) {
+      const next = { ...audioSettingsRef.current, outputDeviceId: 'default' };
+      try {
+        localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      setAudioSettings(next);
+      void engineRef.current?.updateAudioSettings(next);
+    }
+
+    const preferredAsio = pickPreferredAsioDevice(asioRes.devices);
+    let activeAsio = asioRes.devices.find((d) => makeAsioSinkId(d.id) === curOutputId) ?? null;
+    let streamingActive = false;
+
+    // Auto-recognize and select ASIO4ALL / ASIO automatically outside web sandbox
+    if (!activeAsio && preferredAsio && (curOutputId === 'default' || isAsioSinkId(curOutputId))) {
+      const autoSinkId = makeAsioSinkId(preferredAsio.id);
+      activeAsio = preferredAsio;
+      const selRes = await selectNativeAsioDevice(autoSinkId, {
+        sampleRate: audioSettingsRef.current.sampleRate,
+        latencyMode: audioSettingsRef.current.latencyMode,
+      });
+      streamingActive = Boolean(selRes.streamingActive);
+      engineRef.current?.configureNativeAsioStream(streamingActive, selRes.wsUrl);
+      if (selRes.ok || asioRes.bridgeAvailable) {
+        setAudioSettings((prev) => {
+          if (prev.outputDeviceId === autoSinkId) return prev;
+          const next = { ...prev, outputDeviceId: autoSinkId };
+          try {
+            localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore
+          }
+          void engineRef.current?.updateAudioSettings(next);
+          return next;
+        });
+      }
+    } else if (activeAsio && isAsioSinkId(curOutputId)) {
+      const selRes = await selectNativeAsioDevice(curOutputId, {
+        sampleRate: audioSettingsRef.current.sampleRate,
+        latencyMode: audioSettingsRef.current.latencyMode,
+      });
+      streamingActive = Boolean(selRes.streamingActive);
+      engineRef.current?.configureNativeAsioStream(streamingActive, selRes.wsUrl);
+    } else {
+      engineRef.current?.configureNativeAsioStream(false);
+    }
+
+    asioMetaRef.current = {
+      driverName: activeAsio?.name ?? (asioOuts[0]?.label ?? null),
+      bridgeSource: asioRes.bridgeSource,
+      streamingActive,
+    };
+    refreshDiagnostics();
+  }, [refreshDiagnostics]);
 
   useEffect(() => {
     void refreshAudioDevices(false);
     refreshDiagnostics();
+    const md = navigator.mediaDevices;
+    const onDeviceChange = () => {
+      void refreshAudioDevices(false);
+    };
+    if (md?.addEventListener) {
+      md.addEventListener('devicechange', onDeviceChange);
+    }
+    const unsubNative = subscribeNativeAsioDeviceChanges(onDeviceChange);
+    return () => {
+      if (md?.removeEventListener) {
+        md.removeEventListener('devicechange', onDeviceChange);
+      }
+      unsubNative();
+    };
   }, [refreshAudioDevices, refreshDiagnostics]);
 
   useEffect(() => {
@@ -298,6 +447,21 @@ export default function App() {
       setAudioSettings((prev) => {
         const next = { ...prev, ...patch };
         persistAudioSettings(next);
+        if (isAsioSinkId(next.outputDeviceId)) {
+          void selectNativeAsioDevice(next.outputDeviceId, {
+            sampleRate: next.sampleRate,
+            latencyMode: next.latencyMode,
+          }).then((res) => {
+            asioMetaRef.current.driverName = res.deviceName ?? asioMetaRef.current.driverName;
+            asioMetaRef.current.streamingActive = Boolean(res.streamingActive);
+            engineRef.current?.configureNativeAsioStream(Boolean(res.streamingActive), res.wsUrl);
+            refreshDiagnostics();
+          });
+        } else if (patch.outputDeviceId !== undefined) {
+          asioMetaRef.current.driverName = null;
+          asioMetaRef.current.streamingActive = false;
+          engineRef.current?.configureNativeAsioStream(false);
+        }
         void engineRef.current?.updateAudioSettings(next).then(() => {
           refreshDiagnostics();
         });
@@ -313,6 +477,24 @@ export default function App() {
     setAudioActive(running);
     refreshDiagnostics();
   }, [refreshDiagnostics]);
+
+  // Unlock AudioContext on the very first user click or key press anywhere in the app
+  useEffect(() => {
+    if (audioActive) return;
+    let lastAttempt = 0;
+    const unlock = () => {
+      const now = Date.now();
+      if (now - lastAttempt < 250) return;
+      lastAttempt = now;
+      void ensureAudio();
+    };
+    window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+    window.addEventListener('keydown', unlock, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock, { capture: true });
+      window.removeEventListener('keydown', unlock, { capture: true });
+    };
+  }, [audioActive, ensureAudio]);
 
   const handleNoteOn = useCallback(
     (midi: number, velocity = 100, channel = 1) => {
@@ -749,40 +931,46 @@ export default function App() {
     }
   }, []);
 
-  const handleSelectProgram = (id: string) => {
-    const found = programs.find((p) => p.id === id);
-    if (!found) return;
-    handlePanic();
-    setSelectedProgramId(id);
-    setProgram(cloneProgram(found));
-    setParamHint(`${found.id} · ${found.name}`);
-  };
+  const handleSelectProgram = useCallback(
+    (id: string) => {
+      const found = programsRef.current.find((p) => p.id === id);
+      if (!found) return;
+      handlePanic();
+      setSelectedProgramId(id);
+      setProgram(cloneProgram(found));
+      setParamHint(`${found.id} · ${found.name}`);
+    },
+    [handlePanic]
+  );
 
-  const handleToggleFavorite = (id: string) => {
-    let updatedFavState = true;
-    setPrograms((prev) => {
-      const next = prev.map((p) => {
-        if (p.id !== id) return p;
-        updatedFavState = !(p.favorite === true);
-        return { ...p, favorite: updatedFavState };
+  const handleToggleFavorite = useCallback(
+    (id: string) => {
+      let updatedFavState = true;
+      setPrograms((prev) => {
+        const next = prev.map((p) => {
+          if (p.id !== id) return p;
+          updatedFavState = !(p.favorite === true);
+          return { ...p, favorite: updatedFavState };
+        });
+        persistPrograms(next);
+        return next;
       });
-      persistPrograms(next);
-      return next;
-    });
-    if (program.id === id) {
-      setProgram((prev) => ({ ...prev, favorite: updatedFavState }));
-    }
-    const target = programs.find((p) => p.id === id);
-    if (target) {
-      setParamHint(
-        updatedFavState
-          ? `★ ${target.name} adicionado aos Favoritos`
-          : `☆ ${target.name} removido dos Favoritos`
-      );
-    }
-  };
+      if (programRef.current.id === id) {
+        setProgram((prev) => ({ ...prev, favorite: updatedFavState }));
+      }
+      const target = programsRef.current.find((p) => p.id === id);
+      if (target) {
+        setParamHint(
+          updatedFavState
+            ? `★ ${target.name} adicionado aos Favoritos`
+            : `☆ ${target.name} removido dos Favoritos`
+        );
+      }
+    },
+    [persistPrograms]
+  );
 
-  const handleClearAllFavorites = () => {
+  const handleClearAllFavorites = useCallback(() => {
     setPrograms((prev) => {
       const next = prev.map((p) => ({ ...p, favorite: false }));
       persistPrograms(next);
@@ -790,22 +978,24 @@ export default function App() {
     });
     setProgram((prev) => ({ ...prev, favorite: false }));
     setParamHint('Todos os favoritos foram removidos');
-  };
+  }, [persistPrograms]);
 
-  const handleSaveCurrentToActiveSlot = () => {
-    const existsInBank = programs.some((p) => p.id === selectedProgramId);
+  const handleSaveCurrentToActiveSlot = useCallback(() => {
+    const slotId = selectedProgramIdRef.current;
+    const curProg = programRef.current;
+    const existsInBank = programsRef.current.some((p) => p.id === slotId);
     if (!existsInBank) {
       setIsSaveModalOpen(true);
       return;
     }
-    const saved = cloneProgram(program);
+    const saved = cloneProgram(curProg);
     setPrograms((prev) => {
-      const next = prev.map((p) => (p.id === selectedProgramId ? saved : p));
+      const next = prev.map((p) => (p.id === slotId ? saved : p));
       persistPrograms(next);
       return next;
     });
-    setParamHint(`SALVO NO SLOT · ${program.id} ${program.name}`);
-  };
+    setParamHint(`SALVO NO SLOT · ${curProg.id} ${curProg.name}`);
+  }, [persistPrograms]);
 
   const handleRenameProgram = useCallback(
     (newName: string, category?: string) => {
@@ -876,7 +1066,7 @@ export default function App() {
     [program, programs, selectedProgramId, persistPrograms]
   );
 
-  const handleUpdateLayer = (id: LayerId, patch: Partial<LayerConfig>) => {
+  const handleUpdateLayer = useCallback((id: LayerId, patch: Partial<LayerConfig>) => {
     setProgram((prev) => ({
       ...prev,
       layers: {
@@ -887,9 +1077,9 @@ export default function App() {
         },
       },
     }));
-  };
+  }, []);
 
-  const handleUpdateOrgan = (id: 'organA' | 'organB', patch: Partial<OrganParams>) => {
+  const handleUpdateOrgan = useCallback((id: 'organA' | 'organB', patch: Partial<OrganParams>) => {
     setProgram((prev) => ({
       ...prev,
       layers: {
@@ -903,9 +1093,9 @@ export default function App() {
         },
       },
     }));
-  };
+  }, []);
 
-  const handleUpdatePiano = (id: 'pianoA' | 'pianoB', patch: Partial<PianoParams>) => {
+  const handleUpdatePiano = useCallback((id: 'pianoA' | 'pianoB', patch: Partial<PianoParams>) => {
     setProgram((prev) => ({
       ...prev,
       layers: {
@@ -919,9 +1109,9 @@ export default function App() {
         },
       },
     }));
-  };
+  }, []);
 
-  const handleUpdateSynth = (id: 'synthA' | 'synthB' | 'synthC', patch: Partial<SynthParams>) => {
+  const handleUpdateSynth = useCallback((id: 'synthA' | 'synthB' | 'synthC', patch: Partial<SynthParams>) => {
     setProgram((prev) => ({
       ...prev,
       layers: {
@@ -935,47 +1125,74 @@ export default function App() {
         },
       },
     }));
-  };
+  }, []);
 
-  const handleUpdateFx = <K extends keyof FxRackParams>(
-    layerId: LayerId,
-    section: K,
-    patch: Partial<FxRackParams[K]>
-  ) => {
-    setProgram((prev) => {
-      const nextLayerFx: Record<LayerId, FxRackParams> = {} as Record<LayerId, FxRackParams>;
-      ALL_LAYER_IDS.forEach((lid) => {
-        nextLayerFx[lid] = cloneFxRack(getLayerFx(prev, lid));
+  const handleUpdateFx = useCallback(
+    <K extends keyof FxRackParams>(
+      layerId: LayerId,
+      section: K,
+      patch: Partial<FxRackParams[K]>
+    ) => {
+      setProgram((prev) => {
+        const nextLayerFx: Record<LayerId, FxRackParams> = {} as Record<LayerId, FxRackParams>;
+        ALL_LAYER_IDS.forEach((lid) => {
+          nextLayerFx[lid] = cloneFxRack(getLayerFx(prev, lid));
+        });
+
+        if (section === 'reverb') {
+          const currentReverb = nextLayerFx[layerId].reverb;
+          const updatedReverb = {
+            ...currentReverb,
+            ...(patch as Partial<FxRackParams['reverb']>),
+          };
+          ALL_LAYER_IDS.forEach((lid) => {
+            nextLayerFx[lid] = {
+              ...nextLayerFx[lid],
+              reverb: { ...updatedReverb },
+            };
+          });
+          return {
+            ...prev,
+            layerFx: nextLayerFx,
+            fx: {
+              ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
+              reverb: { ...updatedReverb },
+            },
+          };
+        }
+
+        const targetRack = nextLayerFx[layerId];
+        const currentSection = targetRack[section] as Record<string, unknown> | undefined;
+        const updatedSection = {
+          ...(currentSection ?? {}),
+          ...(patch as Record<string, unknown>),
+        } as FxRackParams[K];
+        nextLayerFx[layerId] = {
+          ...targetRack,
+          [section]: updatedSection,
+        };
+        return {
+          ...prev,
+          layerFx: nextLayerFx,
+          fx: layerId === fxFocusLayerRef.current ? cloneFxRack(nextLayerFx[layerId]) : prev.fx,
+        };
       });
-      const targetRack = nextLayerFx[layerId];
-      const currentSection = targetRack[section] as Record<string, unknown> | undefined;
-      const updatedSection = {
-        ...(currentSection ?? {}),
-        ...(patch as Record<string, unknown>),
-      } as FxRackParams[K];
-      nextLayerFx[layerId] = {
-        ...targetRack,
-        [section]: updatedSection,
-      };
-      return {
-        ...prev,
-        layerFx: nextLayerFx,
-        fx: layerId === fxFocusLayer ? cloneFxRack(nextLayerFx[layerId]) : prev.fx,
-      };
-    });
-  };
+    },
+    []
+  );
 
 
 
-  const handleExportPatch = () => {
-    const blob = new Blob([JSON.stringify(program, null, 2)], { type: 'application/json' });
+  const handleExportPatch = useCallback(() => {
+    const curProg = programRef.current;
+    const blob = new Blob([JSON.stringify(curProg, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${program.id.replace(/[:\s]+/g, '-')}_${program.name.toLowerCase().replace(/\s+/g, '_')}.json`;
+    a.download = `${curProg.id.replace(/[:\s]+/g, '-')}_${curProg.name.toLowerCase().replace(/\s+/g, '_')}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  };
+  }, []);
 
   const handleImportPatch = (patch: StageProgram) => {
     handlePanic();
@@ -1008,31 +1225,162 @@ export default function App() {
     setProgram(first);
   };
 
-  const mappedControlIds = new Set(midiMappings.map((m) => m.controlId));
+  const mappedControlIds = useMemo(
+    () => new Set(midiMappings.map((m) => m.controlId)),
+    [midiMappings]
+  );
   const armedControlLabel = armedMidiControlId
     ? MIDI_CONTROL_BY_ID[armedMidiControlId]?.label ?? armedMidiControlId
     : null;
-  const savedSlotProgram = programs.find((p) => p.id === selectedProgramId);
-  const isDirty = savedSlotProgram
-    ? JSON.stringify(program) !== JSON.stringify(savedSlotProgram)
-    : false;
+  const savedSlotProgram = useMemo(
+    () => programs.find((p) => p.id === selectedProgramId),
+    [programs, selectedProgramId]
+  );
+  const isDirty = useMemo(
+    () =>
+      savedSlotProgram ? JSON.stringify(program) !== JSON.stringify(savedSlotProgram) : false,
+    [program, savedSlotProgram]
+  );
   const activePianoCfg = program.layers[activePianoLayer];
   const resonanceActive = Boolean(activePianoCfg.piano?.softRelease);
   const activeOrganCfg = program.layers[activeOrganLayer];
   const activeSynthCfg = program.layers[activeSynthLayer];
 
-  const handleToggleResonance = () => {
-    const nextRes = !resonanceActive;
-    handleUpdatePiano(activePianoLayer, {
+  const handleToggleResonance = useCallback(() => {
+    const layer = activePianoLayerRef.current;
+    const cfg = programRef.current.layers[layer];
+    const nextRes = !Boolean(cfg.piano?.softRelease);
+    handleUpdatePiano(layer, {
       softRelease: nextRes,
       stringResonance: nextRes ? 0.82 : 0.25,
     });
     setParamHint(
       nextRes
-        ? `${activePianoCfg.label} RESONANCIA: String Res + Soft Rel ON`
-        : `${activePianoCfg.label} RESONANCIA: OFF`
+        ? `${cfg.label} RESONANCIA: String Res + Soft Rel ON`
+        : `${cfg.label} RESONANCIA: OFF`
     );
-  };
+  }, [handleUpdatePiano]);
+
+  const handleToggleScene = useCallback(() => {
+    setProgram((p) => ({ ...p, scene: p.scene === 1 ? 2 : 1 }));
+  }, []);
+
+  const handleChangeScene = useCallback((scene: 1 | 2) => {
+    setProgram((p) => ({ ...p, scene }));
+  }, []);
+
+  const handleChangeBpm = useCallback((bpm: number) => {
+    setProgram((p) => ({ ...p, bpm }));
+  }, []);
+
+  const handleChangeMasterLevel = useCallback((masterLevel: number) => {
+    setProgram((p) => ({ ...p, masterLevel }));
+  }, []);
+
+  const handleChangeCrossfade = useCallback((splitCrossfade: SplitCrossfade) => {
+    setProgram((p) => ({ ...p, splitCrossfade }));
+  }, []);
+
+  const handleUpdateMasterComp = useCallback(
+    (patch: { masterCompThreshold?: number; masterCompRatio?: number }) => {
+      setProgram((p) => ({ ...p, ...patch }));
+    },
+    []
+  );
+
+  const handleTogglePresetGrid = useCallback(() => {
+    setShowPresetGrid((v) => !v);
+  }, []);
+
+  const handleToggleKeybed = useCallback(() => {
+    setShowKeybed((v) => !v);
+  }, []);
+
+  const handleToggleFullWidth = useCallback(() => {
+    if (bayFocusRef.current !== 'fit' || viewPresetRef.current !== 'complete') {
+      setBayFocus('fit');
+      setViewPreset('complete');
+      setZoomScale(1.0);
+      setShowKeybed(false);
+    } else {
+      setShowKeybed((v) => !v);
+    }
+  }, []);
+
+  const handleToggleModal = useCallback(
+    (modal: ActiveModal) => {
+      if (modal === 'debug') {
+        refreshDiagnostics();
+        void refreshAudioDevices(false);
+      }
+      setActiveModal(modal);
+    },
+    [refreshDiagnostics, refreshAudioDevices]
+  );
+
+  const handleToggleAudio = useCallback(() => {
+    void ensureAudio();
+  }, [ensureAudio]);
+
+  const handleToggleMidiLearn = useCallback(() => {
+    setMidiLearnActive((prev) => {
+      if (prev) setArmedMidiControlId(null);
+      return !prev;
+    });
+  }, []);
+
+  const handleSelectBayFocus = useCallback((focus: BayFocusMode) => {
+    setBayFocus(focus);
+    setZoomScale(1.0);
+  }, []);
+
+  const handleChangeZoomFactor = useCallback((factor: number) => {
+    setZoomScale((z) => Math.max(0.6, Math.min(2.4, Number((z * factor).toFixed(2)))));
+  }, []);
+
+  const handlePanelNoteOn = useCallback(
+    (midi: number, vel?: number) => handleNoteOn(midi, vel, 1),
+    [handleNoteOn]
+  );
+
+  const handlePanelNoteOff = useCallback(
+    (midi: number) => handleNoteOff(midi, 1),
+    [handleNoteOff]
+  );
+
+  const handleOpenSaveModal = useCallback(() => {
+    setIsSaveModalOpen(true);
+  }, []);
+
+  const handleUndoProgram = useCallback(() => {
+    const slotId = selectedProgramIdRef.current;
+    if (programsRef.current.some((p) => p.id === slotId)) {
+      handleSelectProgram(slotId);
+    } else {
+      handlePanic();
+      setProgram(createEmptyProgram());
+      setParamHint('INIT · Programa restaurado');
+    }
+  }, [handleSelectProgram, handlePanic]);
+
+  const handleRegisterMidiExecutor = useCallback(
+    (
+      exec: (
+        controlId: string,
+        normalizedValue: number,
+        isTrigger: boolean,
+        deltaSteps?: number,
+        behavior?: MidiControlBehavior
+      ) => void
+    ) => {
+      midiExecutorRef.current = exec;
+    },
+    []
+  );
+
+  const handleOpenBankModal = useCallback(() => {
+    setActiveModal('ns4b');
+  }, []);
 
   const handleApplyNordHint = (layerId: LayerId, preset: ParsedInstrumentPreset) => {
     const hint = preset.nordFallbackHint;
@@ -1067,38 +1415,14 @@ export default function App() {
         onSelectPianoLayer={setActivePianoLayer}
         onSelectSynthLayer={setActiveSynthLayer}
         onSelectFxFocusLayer={setFxFocusLayer}
-        onToggleScene={() =>
-          setProgram((p) => ({ ...p, scene: p.scene === 1 ? 2 : 1 }))
-        }
+        onToggleScene={handleToggleScene}
         onChangeTranspose={setTransposeSemitones}
         onToggleResonance={handleToggleResonance}
-        onToggleFavorites={() => setShowPresetGrid((v) => !v)}
-        onToggleFullWidth={() => {
-          if (bayFocus !== 'fit' || viewPreset !== 'complete') {
-            setBayFocus('fit');
-            setViewPreset('complete');
-            setZoomScale(1.0);
-            setShowKeybed(false);
-          } else {
-            setShowKeybed((v) => !v);
-          }
-        }}
-        onToggleModal={(modal) => {
-          if (modal === 'debug') {
-            refreshDiagnostics();
-            void refreshAudioDevices(false);
-          }
-          setActiveModal(modal);
-        }}
-        onToggleAudio={() => {
-          void ensureAudio();
-        }}
-        onToggleMidiLearn={() => {
-          setMidiLearnActive((prev) => {
-            if (prev) setArmedMidiControlId(null);
-            return !prev;
-          });
-        }}
+        onToggleFavorites={handleTogglePresetGrid}
+        onToggleFullWidth={handleToggleFullWidth}
+        onToggleModal={handleToggleModal}
+        onToggleAudio={handleToggleAudio}
+        onToggleMidiLearn={handleToggleMidiLearn}
         onPanic={handlePanic}
       />
 
@@ -1129,51 +1453,34 @@ export default function App() {
           onSelectFxFocusLayer={setFxFocusLayer}
           onChangeTranspose={setTransposeSemitones}
           onSelectViewPreset={setViewPreset}
-          onToggleKeybed={() => setShowKeybed((v) => !v)}
+          onToggleKeybed={handleToggleKeybed}
           onSelectProgram={handleSelectProgram}
-          onSelectBayFocus={(focus) => {
-            setBayFocus(focus);
-            setZoomScale(1.0);
-          }}
+          onSelectBayFocus={handleSelectBayFocus}
           onStepModule={stepModuleFocus}
-          onChangeZoomFactor={(factor) => {
-            setZoomScale((z) => Math.max(0.6, Math.min(2.4, Number((z * factor).toFixed(2)))));
-          }}
+          onChangeZoomFactor={handleChangeZoomFactor}
           onParamHint={setParamHint}
           onPanic={handlePanic}
-          onChangeScene={(scene) => setProgram((p) => ({ ...p, scene }))}
-          onChangeBpm={(bpm) => setProgram((p) => ({ ...p, bpm }))}
-          onChangeMasterLevel={(masterLevel) => setProgram((p) => ({ ...p, masterLevel }))}
-          onChangeCrossfade={(splitCrossfade: SplitCrossfade) =>
-            setProgram((p) => ({ ...p, splitCrossfade }))
-          }
+          onChangeScene={handleChangeScene}
+          onChangeBpm={handleChangeBpm}
+          onChangeMasterLevel={handleChangeMasterLevel}
+          onChangeCrossfade={handleChangeCrossfade}
           onUpdateLayer={handleUpdateLayer}
           onUpdateOrgan={handleUpdateOrgan}
           onUpdatePiano={handleUpdatePiano}
           onUpdateSynth={handleUpdateSynth}
           onUpdateFx={handleUpdateFx}
-          onUpdateMasterComp={(patch) => setProgram((p) => ({ ...p, ...patch }))}
-          onNoteOn={(midi, vel) => handleNoteOn(midi, vel, 1)}
-          onNoteOff={(midi) => handleNoteOff(midi, 1)}
+          onUpdateMasterComp={handleUpdateMasterComp}
+          onNoteOn={handlePanelNoteOn}
+          onNoteOff={handlePanelNoteOff}
           onToggleSustain={handleToggleSustain}
           onExportPatch={handleExportPatch}
-          onSaveToSlot={() => setIsSaveModalOpen(true)}
-          onUndoProgram={() => {
-            if (programs.some((p) => p.id === selectedProgramId)) {
-              handleSelectProgram(selectedProgramId);
-            } else {
-              handlePanic();
-              setProgram(createEmptyProgram());
-              setParamHint('INIT · Programa restaurado');
-            }
-          }}
+          onSaveToSlot={handleOpenSaveModal}
+          onUndoProgram={handleUndoProgram}
           midiLearnActive={midiLearnActive}
           armedMidiControlId={armedMidiControlId}
           mappedControlIds={mappedControlIds}
           onArmMidiControl={handleArmMidiControl}
-          onRegisterMidiExecutor={(exec) => {
-            midiExecutorRef.current = exec;
-          }}
+          onRegisterMidiExecutor={handleRegisterMidiExecutor}
         />
 
         <ProgramBankGrid
@@ -1181,13 +1488,13 @@ export default function App() {
           selectedProgramId={selectedProgramId}
           expanded={showPresetGrid}
           showKeybed={showKeybed}
-          onToggleExpanded={() => setShowPresetGrid((v) => !v)}
-          onToggleKeybed={() => setShowKeybed((v) => !v)}
+          onToggleExpanded={handleTogglePresetGrid}
+          onToggleKeybed={handleToggleKeybed}
           onSelectProgram={handleSelectProgram}
           onToggleFavorite={handleToggleFavorite}
           onClearFavorites={handleClearAllFavorites}
           onSaveCurrentToActiveSlot={handleSaveCurrentToActiveSlot}
-          onOpenBankModal={() => setActiveModal('ns4b')}
+          onOpenBankModal={handleOpenBankModal}
         />
       </main>
 
@@ -1202,10 +1509,7 @@ export default function App() {
         mappedControlIds={mappedControlIds}
         onArmMidiControl={handleArmMidiControl}
         onSelectViewPreset={setViewPreset}
-        onSelectBayFocus={(focus) => {
-          setBayFocus(focus);
-          setZoomScale(1.0);
-        }}
+        onSelectBayFocus={handleSelectBayFocus}
         onStepModule={stepModuleFocus}
         onChangeButtonStyle={setButtonStyle}
         onChangePanelTheme={setPanelTheme}
@@ -1610,6 +1914,38 @@ export default function App() {
                   onRefreshAudioDevices={(req) => {
                     void refreshAudioDevices(req);
                   }}
+                  onOpenAsioControlPanel={
+                    isAsioSinkId(audioSettings.outputDeviceId)
+                      ? () => {
+                          void openNativeAsioControlPanel(audioSettings.outputDeviceId).then((opened) => {
+                            if (!opened) {
+                              setParamHint('Não foi possível abrir o painel do ASIO4ALL automaticamente.');
+                            }
+                          });
+                        }
+                      : undefined
+                  }
+                  onPickOutputDevice={
+                    typeof (navigator.mediaDevices as MediaDevices & { selectAudioOutput?: unknown })
+                      ?.selectAudioOutput === 'function'
+                      ? () => {
+                          const md = navigator.mediaDevices as MediaDevices & {
+                            selectAudioOutput?: () => Promise<MediaDeviceInfo>;
+                          };
+                          void md
+                            .selectAudioOutput?.()
+                            .then((dev) => {
+                              if (dev?.deviceId) {
+                                handleUpdateAudioSettings({ outputDeviceId: dev.deviceId });
+                              }
+                              return refreshAudioDevices(false);
+                            })
+                            .catch(() => {
+                              // User cancelled or blocked
+                            });
+                        }
+                      : undefined
+                  }
                   onPlayTestTone={(ch) => {
                     void engineRef.current?.playTestTone(ch);
                   }}

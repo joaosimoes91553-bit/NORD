@@ -57,7 +57,7 @@ const FX_LAYER_LABELS: Array<{ id: LayerId; label: string }> = [
   { id: 'synthC', label: 'FX: Synth C' },
 ];
 
-export const TopBar: React.FC<TopBarProps> = ({
+const TopBarInner: React.FC<TopBarProps> = ({
   program,
   isDirty,
   activeOrganLayer,
@@ -319,3 +319,5 @@ export const TopBar: React.FC<TopBarProps> = ({
     </header>
   );
 };
+
+export const TopBar = React.memo(TopBarInner);

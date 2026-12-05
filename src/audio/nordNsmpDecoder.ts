@@ -35,9 +35,11 @@ export interface NsmpDecodedPcm {
 
 export interface NsmpCachedRegion {
   strokeIndex: number;
-  pcm: NsmpDecodedPcm;
+  pcm: NsmpDecodedPcm | null;
   buffer: AudioBuffer | null;
 }
+
+const MAX_DECODED_NSMP_STROKES = 48;
 
 export interface NsmpRuntimeBank {
   fileBytes: Uint8Array;
@@ -243,14 +245,27 @@ export function getOrDecodeNsmpStroke(
   let reg = bank.decodedStrokes.get(strokeIndex);
   if (!reg) {
     const pcm = decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
+    const buffer = ctx ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
     reg = {
       strokeIndex,
-      pcm,
-      buffer: ctx ? createAudioBufferFromNsmpPcm(ctx, pcm) : null,
+      pcm: buffer ? null : pcm,
+      buffer,
     };
     bank.decodedStrokes.set(strokeIndex, reg);
-  } else if (ctx && !reg.buffer) {
-    reg.buffer = createAudioBufferFromNsmpPcm(ctx, reg.pcm);
+    if (bank.decodedStrokes.size > MAX_DECODED_NSMP_STROKES) {
+      const oldestKey = bank.decodedStrokes.keys().next().value;
+      if (oldestKey !== undefined) {
+        bank.decodedStrokes.delete(oldestKey);
+      }
+    }
+  } else {
+    bank.decodedStrokes.delete(strokeIndex);
+    bank.decodedStrokes.set(strokeIndex, reg);
+    if (ctx && !reg.buffer) {
+      const pcm = reg.pcm ?? decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
+      reg.buffer = createAudioBufferFromNsmpPcm(ctx, pcm);
+      reg.pcm = null;
+    }
   }
   return reg;
 }

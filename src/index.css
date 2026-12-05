@@ -155,3 +155,18 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
   background: #35e0e8;
   border: 1px solid #06090e;
 }
+
+.nd-knob-sprite {
+  filter: brightness(0.97);
+}
+.nd-knob-hit:hover .nd-knob-sprite {
+  filter: brightness(1.09);
+}
+
+.nd-btn-sprite {
+  filter: brightness(0.96);
+}
+.nd-btn-hit:hover .nd-btn-sprite:not(.is-down) {
+  filter: brightness(1.08);
+}
+

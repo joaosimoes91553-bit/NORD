@@ -18,7 +18,7 @@ interface ProgramBankGridProps {
 
 type BankFilter = 'Favoritos' | 'Todos' | 'Acoustic' | 'Electric Piano' | 'Organ' | 'Synth' | 'Performance';
 
-export const ProgramBankGrid: React.FC<ProgramBankGridProps> = ({
+const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
   programs,
   selectedProgramId,
   expanded,
@@ -261,3 +261,5 @@ export const ProgramBankGrid: React.FC<ProgramBankGridProps> = ({
     </section>
   );
 };
+
+export const ProgramBankGrid = React.memo(ProgramBankGridInner);
