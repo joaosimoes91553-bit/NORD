@@ -208,7 +208,18 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
-    Menu.setApplicationMenu(null);
+    if (process.platform === 'darwin') {
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([
+          { role: 'appMenu' },
+          { role: 'editMenu' },
+          { role: 'viewMenu' },
+          { role: 'windowMenu' },
+        ])
+      );
+    } else {
+      Menu.setApplicationMenu(null);
+    }
 
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const url = details?.requestingUrl || webContents.getURL();
