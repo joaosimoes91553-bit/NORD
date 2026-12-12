@@ -20,13 +20,13 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Build web app
         run: npm run build
 
       - name: Install Electron packager and native WinMM MIDI
-        run: npm install --no-save electron electron-builder @julusian/midi
+        run: npm install --no-save --legacy-peer-deps electron electron-builder @julusian/midi
 
       - name: Build Windows .exe
         run: npx electron-builder --config electron-builder.json --win --x64
