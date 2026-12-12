@@ -44,6 +44,7 @@ interface AudioMidiModalProps {
   audioDiagnostics: AudioDiagnostics;
   audioOutputs: MediaAudioDevice[];
   midiSupported: boolean;
+  midiBackend?: string;
   midiInputs: string[];
   midiOutputs: string[];
   selectedMidiInput: string;
@@ -91,6 +92,7 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
   audioDiagnostics,
   audioOutputs,
   midiSupported,
+  midiBackend = 'Web MIDI',
   midiInputs,
   midiOutputs,
   selectedMidiInput,
@@ -223,8 +225,14 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
           >
             Áudio: {audioActive ? `${audioDiagnostics.actualSampleRate} Hz` : 'Standby'}
           </span>
-          <span className="px-2 py-0.5 rounded border bg-zinc-900 border-zinc-700 text-zinc-300">
-            MIDI In: {midiInputs.length}
+          <span
+            className={`px-2 py-0.5 rounded border ${
+              midiBackend.includes('Nativo')
+                ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-300'
+            }`}
+          >
+            MIDI ({midiBackend}): {midiInputs.length}
           </span>
         </div>
       </div>

@@ -144,6 +144,7 @@ export default function App() {
   const [sustainDown, setSustainDown] = useState(false);
 
   const [midiSupported, setMidiSupported] = useState(false);
+  const [midiBackend, setMidiBackend] = useState<string>('Web MIDI');
   const [midiInputs, setMidiInputs] = useState<string[]>([]);
   const [midiOutputs, setMidiOutputs] = useState<string[]>([]);
   const [selectedMidiInput, setSelectedMidiInput] = useState<string>('all');
@@ -199,6 +200,7 @@ export default function App() {
   const logSeqRef = useRef(1);
   const prevCcValRef = useRef<Record<string, number>>({});
   const prevViewTrigTimeRef = useRef<Record<string, number>>({});
+  const singleShotLearnRef = useRef(false);
 
   const engineRef = useRef<StageAudioEngine | null>(null);
   if (!engineRef.current) {
@@ -556,16 +558,40 @@ export default function App() {
     [persistMidiMappings]
   );
 
-  const handleArmMidiControl = useCallback((controlId: string | null) => {
-    if (controlId) {
-      setMidiLearnActive(true);
-      setArmedMidiControlId(controlId);
-      const label = MIDI_CONTROL_BY_ID[controlId]?.label ?? controlId;
-      setParamHint(`MIDI LEARN: Mova controle MIDI para "${label}"`);
-    } else {
-      setArmedMidiControlId(null);
-    }
+  const handleArmMidiControl = useCallback(
+    (controlId: string | null) => {
+      if (controlId) {
+        if (!midiLearnActive) {
+          singleShotLearnRef.current = true;
+        }
+        setMidiLearnActive(true);
+        setArmedMidiControlId(controlId);
+        const label = MIDI_CONTROL_BY_ID[controlId]?.label ?? controlId;
+        setParamHint(`MIDI LEARN: Mova o fader/knob no teclado para "${label}"`);
+      } else {
+        setArmedMidiControlId(null);
+      }
+    },
+    [midiLearnActive]
+  );
+
+  const handleCancelMidiLearn = useCallback(() => {
+    singleShotLearnRef.current = false;
+    setArmedMidiControlId(null);
+    setMidiLearnActive(false);
+    setParamHint('MIDI LEARN cancelado');
   }, []);
+
+  useEffect(() => {
+    if (!armedMidiControlId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleCancelMidiLearn();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [armedMidiControlId, handleCancelMidiLearn]);
 
   const stepModuleFocus = useCallback((dir: -1 | 1) => {
     const order: BayFocusMode[] = ['org', 'pno_prg', 'syn', 'fx', 'org_pno_prg', 'syn_fx'];
@@ -621,16 +647,19 @@ export default function App() {
   };
 
   useEffect(() => {
-    const nav = navigator as Navigator & {
-      requestMIDIAccess?: () => Promise<MIDIAccess>;
-    };
-    if (!nav.requestMIDIAccess) {
-      setMidiSupported(false);
-      return;
+    interface NativeMidiStatus {
+      available: boolean;
+      backend: string;
+      inputs: string[];
+      outputs: string[];
     }
-    setMidiSupported(true);
-
-    let midiAccess: MIDIAccess | null = null;
+    interface ElectronNativeMidiBridge {
+      getStatus: () => Promise<NativeMidiStatus>;
+      refreshPorts: () => Promise<NativeMidiStatus>;
+      sendOutput: (portName: string, bytes: number[]) => void;
+      onMessage: (cb: (payload: { deviceName: string; data: number[] }) => void) => () => void;
+      onPortsChanged: (cb: (status: NativeMidiStatus) => void) => () => void;
+    }
 
     const pushLog = (
       deviceName: string,
@@ -646,41 +675,27 @@ export default function App() {
       ]);
     };
 
-    const bindPorts = () => {
-      if (!midiAccess) return;
-      const inNames: string[] = [];
-      const outNames: string[] = [];
-      midiOutPortsRef.current.clear();
+    const processMidiMessage = (
+      devName: string,
+      data: ArrayLike<number>,
+      sendThru: (bytes: number[], outId: string) => void
+    ) => {
+      const st = midiStateRef.current;
+      if (st.selectedMidiInput !== 'all' && devName !== st.selectedMidiInput) return;
+      if (!data || data.length < 2) return;
 
-      midiAccess.outputs.forEach((output) => {
-        if (output.name) {
-          outNames.push(output.name);
-          midiOutPortsRef.current.set(output.name, output);
+      if (st.audioSettings.midiThru && st.audioSettings.midiOutputId !== 'none') {
+        try {
+          sendThru(Array.from(data), st.audioSettings.midiOutputId);
+        } catch {
+          // Ignore send error
         }
-      });
+      }
 
-      midiAccess.inputs.forEach((input) => {
-        if (input.name) inNames.push(input.name);
-        input.onmidimessage = (event: MIDIMessageEvent) => {
-          const st = midiStateRef.current;
-          if (st.selectedMidiInput !== 'all' && input.name !== st.selectedMidiInput) return;
-          const data = event.data;
-          if (!data || data.length < 2) return;
-
-          if (st.audioSettings.midiThru && st.audioSettings.midiOutputId !== 'none') {
-            const outPort = midiOutPortsRef.current.get(st.audioSettings.midiOutputId);
-            try {
-              outPort?.send(Array.from(data));
-            } catch {
-              // Ignore send error
-            }
-          }
-
-          const status = data[0] & 0xf0;
-          const ch = (data[0] & 0x0f) + 1;
-          const d1 = data[1];
-          const d2 = data[2] ?? 0;
-          const devName = input.name ?? 'MIDI In';
+      const status = data[0] & 0xf0;
+      const ch = (data[0] & 0x0f) + 1;
+      const d1 = data[1];
+      const d2 = data[2] ?? 0;
 
           // 1. MIDI LEARN CAPTURE
           if (st.armedMidiControlId) {
@@ -720,6 +735,10 @@ export default function App() {
               };
               handleUpsertMidiMapping(newMapping);
               setArmedMidiControlId(null);
+              if (singleShotLearnRef.current) {
+                singleShotLearnRef.current = false;
+                setMidiLearnActive(false);
+              }
               const badge = formatMidiMappingBadge(newMapping);
               setParamHint(`MAPEADO: ${ctrlDef?.label ?? targetId} -> ${badge}`);
               pushLog(devName, ch, `LEARN ${badge}`, ctrlDef?.label ?? targetId);
@@ -888,24 +907,107 @@ export default function App() {
           } else if (status === 0xb0 && matchedMappings.length === 0) {
             pushLog(devName, ch, `CC ${d1} = ${d2}`);
           }
-        };
-      });
-      setMidiInputs(inNames);
-      setMidiOutputs(outNames);
     };
 
-    nav
-      .requestMIDIAccess()
-      .then((access) => {
-        midiAccess = access;
-        bindPorts();
-        access.onstatechange = bindPorts;
-      })
-      .catch(() => {
+    let disposed = false;
+    let midiAccess: MIDIAccess | null = null;
+    let unsubNativeMsg: (() => void) | null = null;
+    let unsubNativePorts: (() => void) | null = null;
+
+    const startWebMidiFallback = () => {
+      if (disposed) return;
+      const nav = navigator as Navigator & {
+        requestMIDIAccess?: () => Promise<MIDIAccess>;
+      };
+      if (!nav.requestMIDIAccess) {
         setMidiSupported(false);
-      });
+        return;
+      }
+      setMidiSupported(true);
+      setMidiBackend('Web MIDI');
+
+      const bindPorts = () => {
+        if (!midiAccess || disposed) return;
+        const inNames: string[] = [];
+        const outNames: string[] = [];
+        midiOutPortsRef.current.clear();
+
+        midiAccess.outputs.forEach((output) => {
+          if (output.name) {
+            outNames.push(output.name);
+            midiOutPortsRef.current.set(output.name, output);
+          }
+        });
+
+        midiAccess.inputs.forEach((input) => {
+          if (input.name) inNames.push(input.name);
+          input.onmidimessage = (event: MIDIMessageEvent) => {
+            if (!event.data) return;
+            processMidiMessage(input.name ?? 'MIDI In', event.data, (bytes, outId) => {
+              midiOutPortsRef.current.get(outId)?.send(bytes);
+            });
+          };
+        });
+        setMidiInputs(inNames);
+        setMidiOutputs(outNames);
+      };
+
+      nav
+        .requestMIDIAccess()
+        .then((access) => {
+          if (disposed) return;
+          midiAccess = access;
+          bindPorts();
+          access.onstatechange = bindPorts;
+        })
+        .catch(() => {
+          if (!disposed) setMidiSupported(false);
+        });
+    };
+
+    // Priority 1: REAL native OS MIDI (WinMM on Windows via Electron main process)
+    const nativeMidi = (
+      window as Window & { electronAPI?: { midi?: ElectronNativeMidiBridge } }
+    ).electronAPI?.midi;
+
+    if (nativeMidi) {
+      const fetchStatus =
+        midiRefreshToken > 0 ? nativeMidi.refreshPorts() : nativeMidi.getStatus();
+      fetchStatus
+        .then((status) => {
+          if (disposed) return;
+          if (!status?.available) {
+            startWebMidiFallback();
+            return;
+          }
+          setMidiSupported(true);
+          setMidiBackend(status.backend || 'WinMM Nativo');
+          setMidiInputs(status.inputs);
+          setMidiOutputs(status.outputs);
+
+          unsubNativePorts = nativeMidi.onPortsChanged((next) => {
+            if (disposed) return;
+            setMidiInputs(next.inputs);
+            setMidiOutputs(next.outputs);
+          });
+          unsubNativeMsg = nativeMidi.onMessage((payload) => {
+            if (disposed || !payload?.data) return;
+            processMidiMessage(payload.deviceName, payload.data, (bytes, outId) => {
+              nativeMidi.sendOutput(outId, bytes);
+            });
+          });
+        })
+        .catch(() => {
+          startWebMidiFallback();
+        });
+    } else {
+      startWebMidiFallback();
+    }
 
     return () => {
+      disposed = true;
+      unsubNativeMsg?.();
+      unsubNativePorts?.();
       if (midiAccess) {
         midiAccess.inputs.forEach((input) => {
           input.onmidimessage = null;
@@ -1322,13 +1424,6 @@ export default function App() {
     void ensureAudio();
   }, [ensureAudio]);
 
-  const handleToggleMidiLearn = useCallback(() => {
-    setMidiLearnActive((prev) => {
-      if (prev) setArmedMidiControlId(null);
-      return !prev;
-    });
-  }, []);
-
   const handleSelectBayFocus = useCallback((focus: BayFocusMode) => {
     setBayFocus(focus);
     setZoomScale(1.0);
@@ -1422,7 +1517,7 @@ export default function App() {
         onToggleFullWidth={handleToggleFullWidth}
         onToggleModal={handleToggleModal}
         onToggleAudio={handleToggleAudio}
-        onToggleMidiLearn={handleToggleMidiLearn}
+        onCancelMidiLearn={handleCancelMidiLearn}
         onPanic={handlePanic}
       />
 
@@ -1479,7 +1574,10 @@ export default function App() {
           midiLearnActive={midiLearnActive}
           armedMidiControlId={armedMidiControlId}
           mappedControlIds={mappedControlIds}
+          midiMappings={midiMappings}
           onArmMidiControl={handleArmMidiControl}
+          onUpsertMidiMapping={handleUpsertMidiMapping}
+          onRemoveMidiMapping={handleRemoveMidiMapping}
           onRegisterMidiExecutor={handleRegisterMidiExecutor}
         />
 
@@ -1507,7 +1605,10 @@ export default function App() {
         midiLearnActive={midiLearnActive}
         armedMidiControlId={armedMidiControlId}
         mappedControlIds={mappedControlIds}
+        midiMappings={midiMappings}
         onArmMidiControl={handleArmMidiControl}
+        onUpsertMidiMapping={handleUpsertMidiMapping}
+        onRemoveMidiMapping={handleRemoveMidiMapping}
         onSelectViewPreset={setViewPreset}
         onSelectBayFocus={handleSelectBayFocus}
         onStepModule={stepModuleFocus}
@@ -1900,6 +2001,7 @@ export default function App() {
                   audioDiagnostics={audioDiagnostics}
                   audioOutputs={audioOutputs}
                   midiSupported={midiSupported}
+                  midiBackend={midiBackend}
                   midiInputs={midiInputs}
                   midiOutputs={midiOutputs}
                   selectedMidiInput={selectedMidiInput}
@@ -1970,6 +2072,7 @@ export default function App() {
                   }
                   onToggleMidiLearn={() => {
                     setMidiLearnActive((prev) => {
+                      singleShotLearnRef.current = false;
                       if (prev) setArmedMidiControlId(null);
                       return !prev;
                     });

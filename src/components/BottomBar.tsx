@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { BayFocusMode } from './NdMatrixPanel';
 import { ButtonStyleMode, PanelColorTheme } from '../utils/nordThemePlate';
+import { MidiMapping } from '../types/midiAudio';
+import { MidiContextMenu, buildDefaultBehaviorForControl } from './MidiContextMenu';
 
 export type PanelViewPreset = 'complete' | 'org_piano_oled' | 'synth_fx' | 'stacked_keys';
 
@@ -14,7 +16,10 @@ interface BottomBarProps {
   midiLearnActive?: boolean;
   armedMidiControlId?: string | null;
   mappedControlIds?: Set<string>;
+  midiMappings?: MidiMapping[];
   onArmMidiControl?: (controlId: string) => void;
+  onUpsertMidiMapping?: (mapping: MidiMapping) => void;
+  onRemoveMidiMapping?: (controlId: string) => void;
   onSelectViewPreset: (preset: PanelViewPreset) => void;
   onSelectBayFocus: (focus: BayFocusMode) => void;
   onStepModule: (dir: -1 | 1) => void;
@@ -56,7 +61,10 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
   midiLearnActive = false,
   armedMidiControlId = null,
   mappedControlIds,
+  midiMappings = [],
   onArmMidiControl,
+  onUpsertMidiMapping,
+  onRemoveMidiMapping,
   onSelectViewPreset,
   onSelectBayFocus,
   onStepModule,
@@ -64,6 +72,42 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
   onChangePanelTheme,
   onChangeZoom,
 }) => {
+  const [contextMenu, setContextMenu] = useState<{
+    controlId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const mappingByControlId = useMemo(
+    () => new Map(midiMappings.map((m) => [m.controlId, m])),
+    [midiMappings]
+  );
+
+  const openMidiMenu = useCallback(
+    (controlId: string, e: React.MouseEvent) => {
+      if (!onArmMidiControl && !onUpsertMidiMapping) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({ controlId, x: e.clientX, y: e.clientY });
+    },
+    [onArmMidiControl, onUpsertMidiMapping]
+  );
+
+  const handleAssignCc = useCallback(
+    (controlId: string, ccNumber: number, channel: number, isPitchBend?: boolean) => {
+      onUpsertMidiMapping?.({
+        controlId,
+        msgType: isPitchBend ? 'pb' : 'cc',
+        channel,
+        number: isPitchBend ? 0 : ccNumber,
+        min: 0,
+        max: 1,
+        invert: false,
+        behavior: buildDefaultBehaviorForControl(controlId),
+      });
+    },
+    [onUpsertMidiMapping]
+  );
   const midiStateClass = (ctrlId: string) => {
     const isArmed = armedMidiControlId === ctrlId;
     const isMapped = Boolean(mappedControlIds?.has(ctrlId));
@@ -113,11 +157,7 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
       <div className="flex items-center gap-2 shrink-0">
         <button
           type="button"
-          onContextMenu={(e) => {
-            if (!onArmMidiControl) return;
-            e.preventDefault();
-            onArmMidiControl('view:module-full');
-          }}
+          onContextMenu={(e) => openMidiMenu('view:module-full', e)}
           onClick={() => {
             if (midiLearnActive && onArmMidiControl) {
               onArmMidiControl('view:module-full');
@@ -148,11 +188,7 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
           <button
             type="button"
             aria-label="Módulo Anterior"
-            onContextMenu={(e) => {
-              if (!onArmMidiControl) return;
-              e.preventDefault();
-              onArmMidiControl('view:module-prev');
-            }}
+            onContextMenu={(e) => openMidiMenu('view:module-prev', e)}
             onClick={() => {
               if (midiLearnActive && onArmMidiControl) {
                 onArmMidiControl('view:module-prev');
@@ -200,11 +236,7 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
           <button
             type="button"
             aria-label="Próximo Módulo"
-            onContextMenu={(e) => {
-              if (!onArmMidiControl) return;
-              e.preventDefault();
-              onArmMidiControl('view:module-next');
-            }}
+            onContextMenu={(e) => openMidiMenu('view:module-next', e)}
             onClick={() => {
               if (midiLearnActive && onArmMidiControl) {
                 onArmMidiControl('view:module-next');
@@ -295,6 +327,19 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
           </select>
         </div>
       </div>
+
+      {contextMenu && (
+        <MidiContextMenu
+          controlId={contextMenu.controlId}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          currentMapping={mappingByControlId.get(contextMenu.controlId)}
+          onLearnMidiCc={(ctrlId) => onArmMidiControl?.(ctrlId)}
+          onAssignMidiCc={handleAssignCc}
+          onRemoveMapping={onRemoveMidiMapping}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </footer>
   );
 };

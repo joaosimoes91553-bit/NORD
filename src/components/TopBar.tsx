@@ -41,7 +41,7 @@ interface TopBarProps {
   onToggleFullWidth: () => void;
   onToggleModal: (modal: ActiveModal) => void;
   onToggleAudio: () => void;
-  onToggleMidiLearn: () => void;
+  onCancelMidiLearn?: () => void;
   onPanic: () => void;
   onRenameProgram?: (newName: string) => void;
   onOpenSaveModal?: () => void;
@@ -85,7 +85,7 @@ const TopBarInner: React.FC<TopBarProps> = ({
   onToggleFavorites,
   onToggleFullWidth,
   onToggleModal,
-  onToggleMidiLearn,
+  onCancelMidiLearn,
   onPanic,
 }) => {
   const pillCls = (active = false) =>
@@ -123,9 +123,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
               {isDirty ? ' *' : ''}
             </span>
 
-            {(midiLearnActive || paramHint) && (
+            {(armedMidiControlLabel || midiLearnActive || paramHint) && (
               <span
-                className={`inline-block text-[10px] font-mono truncate max-w-[300px] px-2 py-0.5 rounded ${
+                className={`inline-flex items-center gap-1.5 text-[10px] font-mono truncate max-w-[360px] px-2 py-0.5 rounded ${
                   armedMidiControlLabel
                     ? 'bg-[#33220B] border border-[#FFB020]/70 text-[#FFD06B]'
                     : midiLearnActive
@@ -133,11 +133,23 @@ const TopBarInner: React.FC<TopBarProps> = ({
                       : 'text-[#8F98A6]'
                 }`}
               >
-                {midiLearnActive
-                  ? armedMidiControlLabel
-                    ? `MIDI LEARN: Pressione no controlador -> ${armedMidiControlLabel}`
-                    : `MIDI LEARN (${mappedCount}) · Clique no botão/seta desejado`
-                  : paramHint}
+                <span className="truncate">
+                  {armedMidiControlLabel
+                    ? `MIDI LEARN: Mova o fader/knob no teclado -> ${armedMidiControlLabel}`
+                    : midiLearnActive
+                      ? `MIDI LEARN (${mappedCount}) · Clique no controle desejado`
+                      : paramHint}
+                </span>
+                {armedMidiControlLabel && onCancelMidiLearn && (
+                  <button
+                    type="button"
+                    onClick={onCancelMidiLearn}
+                    className="ml-1 px-1 rounded bg-[#4D330E] hover:bg-[#6E4915] text-[#FFD06B] text-[9px] font-bold cursor-pointer shrink-0"
+                    title="Cancelar MIDI Learn (Esc)"
+                  >
+                    ESC
+                  </button>
+                )}
               </span>
             )}
           </div>
@@ -168,18 +180,6 @@ const TopBarInner: React.FC<TopBarProps> = ({
             className={pillCls(activeModal === 'debug')}
           >
             {`AUDIO / MIDI${midiInputsCount > 0 ? ` (${midiInputsCount})` : ''}`}
-          </button>
-          <button
-            type="button"
-            onClick={onToggleMidiLearn}
-            className={`h-7 px-3 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border transition-colors whitespace-nowrap cursor-pointer ${
-              midiLearnActive
-                ? 'bg-[#2C1E0A] text-[#FFB020] border-[#FFB020]'
-                : 'bg-[#14161B] text-[#DCE1EA] border-white/12 hover:bg-[#1E2129] hover:text-white'
-            }`}
-            title={`Mapear controles MIDI (${mappedCount} mapeados)`}
-          >
-            {midiLearnActive ? `MAPEO MIDI (${mappedCount})` : 'MAPEO MIDI'}
           </button>
           <button
             type="button"

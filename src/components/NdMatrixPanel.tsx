@@ -25,7 +25,8 @@ import { StageAudioEngine } from '../audio/StageAudioEngine';
 import { ParsedInstrumentPreset } from '../audio/sampleFormats';
 import { ButtonStyleMode, PanelColorTheme } from '../utils/nordThemePlate';
 import { PanelViewPreset } from './BottomBar';
-import { MIDI_CONTROL_BY_ID, MidiControlBehavior } from '../types/midiAudio';
+import { MIDI_CONTROL_BY_ID, MidiControlBehavior, MidiMapping } from '../types/midiAudio';
+import { MidiContextMenu, buildDefaultBehaviorForControl } from './MidiContextMenu';
 
 export type BayFocusMode = 'fit' | 'org' | 'pno_prg' | 'syn' | 'fx' | 'org_pno_prg' | 'syn_fx';
 export type PanelLayoutMode = 'wide' | 'stacked';
@@ -354,7 +355,10 @@ interface NdMatrixPanelProps {
   midiLearnActive?: boolean;
   armedMidiControlId?: string | null;
   mappedControlIds?: Set<string>;
+  midiMappings?: MidiMapping[];
   onArmMidiControl?: (controlId: string) => void;
+  onUpsertMidiMapping?: (mapping: MidiMapping) => void;
+  onRemoveMidiMapping?: (controlId: string) => void;
   onRegisterMidiExecutor?: (
     executor: (
       controlId: string,
@@ -505,10 +509,49 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   midiLearnActive = false,
   armedMidiControlId = null,
   mappedControlIds,
+  midiMappings = [],
   onArmMidiControl,
+  onUpsertMidiMapping,
+  onRemoveMidiMapping,
   onRegisterMidiExecutor,
   activeNotes,
 }) => {
+  const [contextMenu, setContextMenu] = useState<{
+    controlId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const mappingByControlId = useMemo(
+    () => new Map(midiMappings.map((m) => [m.controlId, m])),
+    [midiMappings]
+  );
+
+  const openMidiContextMenu = useCallback(
+    (controlId: string, e: React.MouseEvent) => {
+      if (!onArmMidiControl && !onUpsertMidiMapping) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({ controlId, x: e.clientX, y: e.clientY });
+    },
+    [onArmMidiControl, onUpsertMidiMapping]
+  );
+
+  const handleAssignMidiCc = useCallback(
+    (controlId: string, ccNumber: number, channel: number, isPitchBend?: boolean) => {
+      onUpsertMidiMapping?.({
+        controlId,
+        msgType: isPitchBend ? 'pb' : 'cc',
+        channel,
+        number: isPitchBend ? 0 : ccNumber,
+        min: 0,
+        max: 1,
+        invert: false,
+        behavior: buildDefaultBehaviorForControl(controlId),
+      });
+    },
+    [onUpsertMidiMapping]
+  );
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const meterLineRef = useRef<SVGPolylineElement | null>(null);
@@ -3369,11 +3412,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             key={k.index}
             className="nd-knob-hit"
             title={`${label} (${Math.round(val * 100)}%)`}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onArmMidiControl?.(ctrlId);
-            }}
+            onContextMenu={(e) => openMidiContextMenu(ctrlId, e)}
             onPointerEnter={() => {
               onParamHint(
                 midiLearnActive
@@ -3385,6 +3424,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               onParamHint(null);
             }}
             onPointerDown={(e) => {
+              if (e.button === 2) return;
               e.stopPropagation();
               if (midiLearnActive && onArmMidiControl) {
                 onArmMidiControl(ctrlId);
@@ -3495,6 +3535,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
       mappedControlIds,
       midiLearnActive,
       onArmMidiControl,
+      openMidiContextMenu,
       onParamHint,
       applyKnob,
       activeSpritesUrl,
@@ -3529,11 +3570,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             className="nd-btn-hit"
             aria-label={ctrlLabel}
             title={midiLearnActive ? `MIDI Learn: ${ctrlLabel}` : ctrlLabel}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onArmMidiControl?.(ctrlId);
-            }}
+            onContextMenu={(e) => openMidiContextMenu(ctrlId, e)}
             onPointerEnter={() => {
               if (midiLearnActive) onParamHint(`MIDI LEARN: ${ctrlLabel}`);
             }}
@@ -3541,6 +3578,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               if (midiLearnActive) onParamHint(null);
             }}
             onPointerDown={(e) => {
+              if (e.button === 2) return;
               e.stopPropagation();
               setPressedBtn(b.index);
             }}
@@ -3612,6 +3650,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
       isNordStyle,
       midiLearnActive,
       onArmMidiControl,
+      openMidiContextMenu,
       onParamHint,
       handleButtonClick,
       activeSpritesUrl,
@@ -4189,14 +4228,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             return (
             <div
               title="Pitch Stick (drag left/right · Right-click MIDI Learn)"
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onArmMidiControl?.('wheel:pitch');
-              }}
+              onContextMenu={(e) => openMidiContextMenu('wheel:pitch', e)}
               onPointerEnter={() => onParamHint(`Pitch Stick: ${Math.round(pitchBend * 200)} ct`)}
               onPointerLeave={() => onParamHint(null)}
               onPointerDown={(e) => {
+                if (e.button === 2) return;
                 e.stopPropagation();
                 if (midiLearnActive && onArmMidiControl) {
                   onArmMidiControl('wheel:pitch');
@@ -4258,14 +4294,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             return (
             <div
               title={`Mod Wheel: ${Math.round(modWheel * 100)}% (Right-click MIDI Learn)`}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onArmMidiControl?.('wheel:mod');
-              }}
+              onContextMenu={(e) => openMidiContextMenu('wheel:mod', e)}
               onPointerEnter={() => onParamHint(`Mod Wheel: ${Math.round(modWheel * 100)}%`)}
               onPointerLeave={() => onParamHint(null)}
               onPointerDown={(e) => {
+                if (e.button === 2) return;
                 e.stopPropagation();
                 if (midiLearnActive && onArmMidiControl) {
                   onArmMidiControl('wheel:mod');
@@ -4381,12 +4414,9 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
 
                 <div
                   title={`${faderLayers[idx].toUpperCase()} Level Fader`}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onArmMidiControl?.(ctrlId);
-                  }}
+                  onContextMenu={(e) => openMidiContextMenu(ctrlId, e)}
                   onPointerDown={(e) => {
+                    if (e.button === 2) return;
                     e.stopPropagation();
                     if (midiLearnActive && onArmMidiControl) {
                       onArmMidiControl(ctrlId);
@@ -4482,12 +4512,9 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
 
                 <div
                   title={`Organ Drawbar #${idx + 1} (${step}/8)`}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onArmMidiControl?.(ctrlId);
-                  }}
+                  onContextMenu={(e) => openMidiContextMenu(ctrlId, e)}
                   onPointerDown={(e) => {
+                    if (e.button === 2) return;
                     e.stopPropagation();
                     if (midiLearnActive && onArmMidiControl) {
                       onArmMidiControl(ctrlId);
@@ -5053,12 +5080,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 aria-label={dirLabel}
                 onPointerDown={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
-                onContextMenu={(e) => {
-                  if (!onArmMidiControl) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onArmMidiControl(ctrlId);
-                }}
+                onContextMenu={(e) => openMidiContextMenu(ctrlId, e)}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (midiLearnActive && onArmMidiControl) {
@@ -5111,6 +5133,31 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           );
         })()}
       </div>
+
+      {contextMenu && (
+        <MidiContextMenu
+          controlId={contextMenu.controlId}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          currentMapping={mappingByControlId.get(contextMenu.controlId)}
+          onLearnMidiCc={(ctrlId) => {
+            const label = MIDI_CONTROL_BY_ID[ctrlId]?.label ?? ctrlId;
+            showPopup('MIDI LEARN', label.slice(0, 18));
+            onArmMidiControl?.(ctrlId);
+          }}
+          onAssignMidiCc={(ctrlId, cc, ch, isPb) => {
+            handleAssignMidiCc(ctrlId, cc, ch, isPb);
+            const label = MIDI_CONTROL_BY_ID[ctrlId]?.label ?? ctrlId;
+            showPopup('MIDI CC', `${label.slice(0, 10)}->${isPb ? 'PB' : `CC${cc}`}`);
+          }}
+          onRemoveMapping={(ctrlId) => {
+            onRemoveMidiMapping?.(ctrlId);
+            const label = MIDI_CONTROL_BY_ID[ctrlId]?.label ?? ctrlId;
+            showPopup('MIDI REMOVIDO', label.slice(0, 18));
+          }}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </div>
   );
 };

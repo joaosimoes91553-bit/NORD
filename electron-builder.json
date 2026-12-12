@@ -1,0 +1,46 @@
+{
+  "appId": "com.nordstage4.workstation",
+  "productName": "Nord Stage 4",
+  "npmRebuild": false,
+  "extraMetadata": {
+    "main": "electron/main.cjs"
+  },
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "scripts/asio-bridge.mjs",
+    "package.json",
+    "node_modules/@julusian/midi/**/*",
+    "node_modules/pkg-prebuilds/**/*",
+    "node_modules/node-addon-api/**/*"
+  ],
+  "asarUnpack": [
+    "scripts/asio-bridge.mjs",
+    "node_modules/@julusian/midi/**/*",
+    "node_modules/pkg-prebuilds/**/*"
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true
+  },
+  "portable": {
+    "artifactName": "NordStage4-Portable-x64.exe"
+  }
+}
