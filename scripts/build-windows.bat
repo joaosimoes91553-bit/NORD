@@ -22,7 +22,7 @@ call npm install --no-save --legacy-peer-deps electron electron-builder @julusia
 if errorlevel 1 goto :error
 
 echo [4/4] Gerando executavel Windows (.exe)...
-call npx electron-builder --config electron-builder.json --win --x64
+call npx electron-builder --config electron-builder.json --win --x64 --publish never
 if errorlevel 1 goto :error
 
 echo.
