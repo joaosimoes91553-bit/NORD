@@ -70,7 +70,7 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
     : 0;
 
   return (
-    <section className="shrink-0 bg-[#0D0F13] px-4 pt-1 pb-1.5 select-none">
+    <section className="safe-px shrink-0 bg-[#0D0F13] px-4 pt-1 pb-1.5 select-none">
       {/* Control Strip: Minimal [v] arrow when collapsed (matching screenshot), full filter strip when expanded */}
       {!expanded ? (
         <div className="flex items-center justify-between gap-3">
@@ -88,7 +88,7 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
           </span>
         </div>
       ) : (
-        <div className="flex items-center justify-between gap-3 border-t border-[#20222A] pt-2">
+        <div className="touch-scroll-x flex items-center justify-between gap-3 border-t border-[#20222A] pt-2 overflow-x-auto">
           <div className="flex items-center gap-2">
             <button
               type="button"

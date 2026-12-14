@@ -106,9 +106,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
     }`;
 
   return (
-    <header className="shrink-0 bg-[#0D0F13] border-b border-white/[0.08] px-4 py-1.5 flex flex-col gap-1.5 select-none">
+    <header className="ns4-topbar safe-px shrink-0 bg-[#0D0F13] border-b border-white/[0.08] px-4 py-1.5 flex flex-col gap-1.5 select-none">
       {/* Row 1: nord stage 4 TECHSYNTHS v0.5.62 + Program Name + Primary Actions */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto">
+      <div className="touch-scroll-x flex items-center justify-between gap-3 overflow-x-auto">
         <div className="flex items-center gap-5 shrink-0 min-w-0">
           <div className="flex flex-col leading-none">
             <div className="text-[22px] tracking-tight text-white flex items-baseline gap-1 font-sans">
@@ -207,7 +207,7 @@ const TopBarInner: React.FC<TopBarProps> = ({
       </div>
 
       {/* Row 2: EDIT FOCUS selectors + LAYER SCENE + TRANSPOSE + LOAD / RESONANCIA / DETALLE */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto pt-0.5">
+      <div className="touch-scroll-x flex items-center justify-between gap-3 overflow-x-auto pt-0.5">
         <div className="flex items-center gap-2 shrink-0">
           <span className="text-[10px] font-sans font-semibold tracking-[0.08em] text-[#7D8593] uppercase mr-1">
             EDIT FOCUS

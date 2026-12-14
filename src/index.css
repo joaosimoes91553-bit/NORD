@@ -170,3 +170,44 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
   filter: brightness(1.08);
 }
 
+/* Mobile & Tablet touch optimizations (same PC layout, desktop untouched) */
+.safe-px {
+  padding-left: max(0.5rem, env(safe-area-inset-left));
+  padding-right: max(0.5rem, env(safe-area-inset-right));
+}
+
+.safe-pb {
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+
+.touch-scroll-x {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  scrollbar-width: thin;
+}
+
+@media (pointer: coarse) {
+  button,
+  select {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .nd-knob-hit,
+  .nd-btn-hit {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Compact vertical spacing only on short landscape phones */
+@media (max-height: 500px) {
+  .ns4-topbar {
+    padding-top: 2px;
+    padding-bottom: 2px;
+    gap: 2px;
+  }
+  .ns4-bottombar {
+    padding-top: 4px;
+    padding-bottom: max(4px, env(safe-area-inset-bottom));
+  }
+}

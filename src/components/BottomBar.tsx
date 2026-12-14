@@ -152,7 +152,7 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
   const fullMapped = Boolean(mappedControlIds?.has('view:module-full'));
 
   return (
-    <footer className="shrink-0 bg-[#0D0E12] border-t border-white/[0.06] px-4 py-2 flex items-center justify-between gap-4 overflow-x-auto select-none">
+    <footer className="ns4-bottombar safe-px safe-pb touch-scroll-x shrink-0 bg-[#0D0E12] border-t border-white/[0.06] px-4 py-2 flex items-center justify-between gap-4 overflow-x-auto select-none">
       {/* Left View Mode Switchers + Mappable Module Arrows */}
       <div className="flex items-center gap-2 shrink-0">
         <button

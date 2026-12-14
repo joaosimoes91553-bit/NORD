@@ -1,0 +1,18 @@
+{
+  "name": "Nord Stage 4 — Multi-Engine Stage Synthesizer",
+  "short_name": "Stage 4",
+  "description": "Workstation de palco com 3 motores e 7 camadas, mesmo layout do PC otimizado para celulares e tablets.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0C0E12",
+  "theme_color": "#0D0F13",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

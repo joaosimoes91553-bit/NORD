@@ -1,0 +1,12 @@
+{
+  "appId": "com.nordstage4.workstation",
+  "appName": "Nord Stage 4",
+  "webDir": "dist",
+  "backgroundColor": "#0D0F13",
+  "android": {
+    "backgroundColor": "#0D0F13",
+    "allowMixedContent": false,
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  }
+}

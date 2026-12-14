@@ -132,7 +132,9 @@ export default function App() {
   const [buttonStyle, setButtonStyle] = useState<ButtonStyleMode>('nord');
   const [panelTheme, setPanelTheme] = useState<PanelColorTheme>('nord-red');
   const [showKeybed, setShowKeybed] = useState(false);
-  const [showPresetGrid, setShowPresetGrid] = useState(true);
+  const [showPresetGrid, setShowPresetGrid] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerHeight >= 580 && window.innerWidth >= 768
+  );
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
   const [isSaveModalOpen, setIsSaveModalOpen] = useState(false);
   const [zoomScale, setZoomScale] = useState(1.0);
@@ -1486,7 +1488,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0D0F13] text-[#EEF2F6] overflow-hidden">
+    <div className="h-[100dvh] w-screen flex flex-col bg-[#0D0F13] text-[#EEF2F6] overflow-hidden">
       <TopBar
         program={program}
         isDirty={isDirty}
@@ -1620,15 +1622,15 @@ export default function App() {
       {/* Modal Overlay for OPEN .NS4B / AUDIO & MIDI / ? HELP */}
       {activeModal !== 'none' && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-1.5 sm:p-4"
           onClick={() => setActiveModal('none')}
         >
           <div
-            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#16181F] border border-[#9E1922]/50 rounded-lg shadow-2xl"
+            className="w-full max-w-5xl max-h-[94dvh] sm:max-h-[88vh] overflow-y-auto bg-[#16181F] border border-[#9E1922]/50 rounded-t-xl sm:rounded-lg shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3 border-b border-[#272A35] flex items-center justify-between bg-[#101116]">
-              <h2 className="text-sm font-mono font-bold text-[#FF6B74]">
+            <div className="px-3 sm:px-5 py-3 border-b border-[#272A35] flex items-center justify-between gap-2 bg-[#101116] sticky top-0 z-10">
+              <h2 className="text-xs sm:text-sm font-mono font-bold text-[#FF6B74] truncate">
                 {activeModal === 'ns4b'
                   ? 'DETALLE DO PROGRAMA & TOOLKIT .NS4B'
                   : activeModal === 'sonido'
@@ -1644,14 +1646,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveModal('none')}
-                className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+                className="p-1 text-zinc-400 hover:text-white cursor-pointer shrink-0"
                 aria-label="Close"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-5">
+            <div className="p-3 sm:p-5 space-y-5">
               {(activeModal === 'editar' || activeModal === 'sonido') && (
                 <div className="space-y-4 text-xs">
                   {/* Modal Sub-Tabs: Per-Channel Sample/SoundFont Folders vs Engine Parameters */}

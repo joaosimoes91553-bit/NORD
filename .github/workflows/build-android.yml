@@ -1,0 +1,82 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Trim unused heavy assets from Android bundle (3GB RAM optimization)
+        run: |
+          rm -rf dist/assets/aistudio dist/assets/prototype-6eea530
+          rm -f dist/assets/baked/panel_plate_2x.png dist/assets/baked/nord_red_panel.png dist/assets/baked/panel_plate_slate.png
+          du -sh dist
+
+      - name: Install Capacitor Android packager
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+
+      - name: Generate and sync Android project
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Enable largeHeap and fullscreen audio metadata in AndroidManifest
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q 'android:largeHeap=' "$MANIFEST"; then
+              sed -i 's/<application/<application android:largeHeap="true"/' "$MANIFEST"
+            fi
+            if ! grep -q 'MODIFY_AUDIO_SETTINGS' "$MANIFEST"; then
+              sed -i 's|</manifest>|    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n</manifest>|' "$MANIFEST"
+            fi
+          fi
+
+      - name: Build Android APK (Debug, installable directly)
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Package APK artifact
+        run: |
+          mkdir -p release
+          cp android/app/build/outputs/apk/debug/app-debug.apk release/NordStage4-Android.apk
+          ls -lh release/NordStage4-Android.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nord-Stage-4-Android-APK
+          path: release/*.apk
+          if-no-files-found: error

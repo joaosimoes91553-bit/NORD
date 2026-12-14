@@ -141,10 +141,21 @@ const STACK_H = KEY_TOP + KEY_H; // 955
 
 const RUNTIME_ASSET_BUST = 'v2';
 const PLATE_RED_URL = `/assets/baked/nord_red_panel.png?v=${RUNTIME_ASSET_BUST}`;
+const PLATE_RED_1X_URL = `/assets/baked/nord_red_panel_1x.webp?v=${RUNTIME_ASSET_BUST}`;
 const FLANK_RED_TEXTURE_URL = '/assets/aistudio/Nord_Stage_6_-_Name-Nord_Stage_6_de770c86.PNG';
 const PLATE_SLATE_URL = `/assets/baked/panel_plate_slate.png?v=${RUNTIME_ASSET_BUST}`;
+const PLATE_SLATE_1X_URL = `/assets/baked/panel_plate_slate_1x.webp?v=${RUNTIME_ASSET_BUST}`;
 const SPRITES_NORD_URL = `/assets/baked/panel_sprites_nord.png?v=${RUNTIME_ASSET_BUST}`;
 const SPRITES_SLATE_URL = `/assets/baked/panel_sprites_2x.png?v=${RUNTIME_ASSET_BUST}`;
+
+function detectLowMemOrTouchDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  if (typeof navMem === 'number' && navMem <= 4) return true;
+  if (window.matchMedia?.('(pointer: coarse)').matches) return true;
+  if (window.innerWidth < 1024 || window.innerHeight < 520) return true;
+  return false;
+}
 
 const ORGAN_KB_ZONE_LEDS = [16, 17, 18, 19];
 const PIANO_KB_ZONE_LEDS = [37, 38, 39, 40];
@@ -613,6 +624,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     origX: number;
     origY: number;
   }>({ active: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+  const pinchStateRef = useRef<{
+    pointers: Map<number, { x: number; y: number }>;
+    lastDist: number | null;
+  }>({ pointers: new Map(), lastDist: null });
+  const isLowMemOrTouch = useMemo(() => detectLowMemOrTouchDevice(), []);
 
   const [knobVals, setKnobVals] = useState<number[]>(() =>
     LAYOUT.knobs.map((k) => k.default_value)
@@ -646,7 +662,13 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const accentHex = isNordStyle ? '#FF2D38' : '#35E0E8';
   const greenHex = isNordStyle ? '#2CE67A' : '#3DE8A8';
   const isNordRed = panelTheme === 'nord-red';
-  const activePlateUrl = isNordRed ? PLATE_RED_URL : PLATE_SLATE_URL;
+  const activePlateUrl = isNordRed
+    ? isLowMemOrTouch
+      ? PLATE_RED_1X_URL
+      : PLATE_RED_URL
+    : isLowMemOrTouch
+      ? PLATE_SLATE_1X_URL
+      : PLATE_SLATE_URL;
   const activeSpritesUrl = isNordStyle ? SPRITES_NORD_URL : SPRITES_SLATE_URL;
 
   useEffect(() => {
@@ -678,7 +700,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const [flankTileUrls, setFlankTileUrls] = useState<Partial<Record<PanelColorTheme, string>>>({});
 
   useEffect(() => {
-    if (!isIsolatedModule || flankTileUrls[panelTheme]) return;
+    if (!isIsolatedModule || isLowMemOrTouch || flankTileUrls[panelTheme]) return;
     let cancelled = false;
     const img = new Image();
     img.onload = () => {
@@ -799,7 +821,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isIsolatedModule, panelTheme, flankTileUrls]);
+  }, [isIsolatedModule, isLowMemOrTouch, panelTheme, flankTileUrls]);
 
   const activeFlankTileUrl = flankTileUrls[panelTheme] ?? null;
 
@@ -919,21 +941,28 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const camera = useMemo(() => {
     const availW = stageSize.width;
     const winH = typeof window !== 'undefined' ? window.innerHeight : 820;
-    const singleDeckMaxH = Math.max(320, Math.min(540, winH - 120));
-    const stackedMaxH = Math.max(380, Math.min(600, winH - 120));
+    const isShortLandscape = winH < 520;
+    const singleDeckMaxH = isShortLandscape
+      ? Math.max(150, winH - 126)
+      : Math.max(320, Math.min(540, winH - 120));
+    const stackedMaxH = isShortLandscape
+      ? Math.max(190, winH - 116)
+      : Math.max(380, Math.min(600, winH - 120));
 
     if (isIsolatedModule && activeModuleCrop) {
       const cropL = activeModuleCrop.leftPx;
       const cropR = activeModuleCrop.rightPx;
       const modW = cropR - cropL;
       const modH = DECK_BOTTOM_PX - DECK_TOP_PX;
-      const isolatedMaxH = Math.max(360, Math.min(600, winH - 165));
+      const isolatedMaxH = isShortLandscape
+        ? Math.max(160, winH - 126)
+        : Math.max(360, Math.min(600, winH - 165));
       const padX = modW > 900 ? Math.min(148, availW * 0.14) : availW * 0.06;
 
       const baseScale = Math.min((availW - padX) / modW, (isolatedMaxH - 4) / modH);
-      const s = clamp(baseScale * zoomScale, 0.35, 2.5);
+      const s = clamp(baseScale * zoomScale, 0.3, 2.5);
       const frameW = availW;
-      const frameH = Math.min(isolatedMaxH, Math.max(280, Math.round(modH * s)));
+      const frameH = Math.min(isolatedMaxH, Math.max(isShortLandscape ? 140 : 280, Math.round(modH * s)));
       const modCenterX = (cropL + modW * 0.5) * s;
       const modCenterY = (DECK_TOP_PX + modH * 0.5) * s;
       const canPanNow = zoomScale > 1.02;
@@ -1077,10 +1106,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     let wasFlat = false;
     const buf = new Float32Array(256);
 
+    const minFrameMs = isLowMemOrTouch ? 66 : 38;
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (now - lastDrawMs < 38) return; // ~26 fps cap for low-end CPUs
+      if (now - lastDrawMs < minFrameMs) return; // ~15 fps mobile / ~26 fps desktop
       lastDrawMs = now;
 
       const poly = meterLineRef.current;
@@ -1108,7 +1138,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [audioEngine, audioActive]);
+  }, [audioEngine, audioActive, isLowMemOrTouch]);
 
   const triggerNoteWithPerformance = useCallback(
     (rawMidi: number, velocity = 96): boolean => {
@@ -3430,10 +3460,17 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 onArmMidiControl(ctrlId);
                 return;
               }
+              const targetEl = e.currentTarget;
+              try {
+                targetEl.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore capture failures
+              }
               let lastY = e.clientY;
               let acc = 0;
               let cur = knobVals[k.index] ?? k.default_value;
               const onMove = (me: PointerEvent) => {
+                if (me.pointerId !== e.pointerId) return;
                 const dy = (lastY - me.clientY) / scale;
                 lastY = me.clientY;
                 const delta = dy * 0.0065;
@@ -3448,12 +3485,15 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 acc -= whole;
                 applyKnob(k.index, cur, whole);
               };
-              const onUp = () => {
+              const onUp = (ue: PointerEvent) => {
+                if (ue.pointerId !== e.pointerId) return;
                 window.removeEventListener('pointermove', onMove);
                 window.removeEventListener('pointerup', onUp);
+                window.removeEventListener('pointercancel', onUp);
               };
               window.addEventListener('pointermove', onMove);
               window.addEventListener('pointerup', onUp);
+              window.addEventListener('pointercancel', onUp);
             }}
             onWheel={(e) => {
               if (e.ctrlKey || e.metaKey) return;
@@ -3475,6 +3515,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               width: hitSize,
               height: hitSize,
               cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
+              touchAction: 'none',
               borderRadius: '50%',
               outline: isArmed
                 ? '2.5px solid #FFB020'
@@ -3862,29 +3903,46 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           onChangeZoomFactor(e.deltaY < 0 ? 1.12 : 1 / 1.12);
         }
       }}
-      onPointerUp={() => {
+      onPointerUp={(e) => {
         setPressedBtn(null);
         panStateRef.current.active = false;
-        releasePointerKey();
+        releasePointerKey(e.pointerId);
+      }}
+      onPointerCancel={(e) => {
+        setPressedBtn(null);
+        panStateRef.current.active = false;
+        pinchStateRef.current.pointers.delete(e.pointerId);
+        pinchStateRef.current.lastDist = null;
+        releasePointerKey(e.pointerId);
       }}
       onPointerLeave={(e) => {
         setPressedBtn(null);
         setHoveredBay(null);
         panStateRef.current.active = false;
-        if ((e.buttons & 1) === 0) {
+        if ((e.buttons & 1) === 0 && e.pointerType !== 'touch') {
           releasePointerKey();
         }
       }}
-      className="shrink-0 min-w-0 w-full flex items-center justify-center py-2 px-2 select-none overflow-hidden"
+      className="shrink-0 min-w-0 w-full flex items-center justify-center py-1 sm:py-2 px-1 sm:px-2 select-none overflow-hidden"
       style={{
         background: '#0E1014',
       }}
     >
-      {/* Clipped Viewport Frame (Exact Fit, Crop, or Centered Zoom) */}
+      {/* Clipped Viewport Frame (Exact Fit, Crop, or Centered Zoom + 2-finger pinch zoom) */}
       <div
         ref={frameRef}
         onMouseMove={handleFrameMouseMove}
         onPointerDown={(e) => {
+          if (e.pointerType === 'touch') {
+            const pmap = pinchStateRef.current.pointers;
+            pmap.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (pmap.size === 2) {
+              const pts = Array.from(pmap.values());
+              pinchStateRef.current.lastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+              panStateRef.current.active = false;
+              return;
+            }
+          }
           if (!camera.canPan) return;
           panStateRef.current = {
             active: true,
@@ -3894,6 +3952,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             origY: panOffset.y,
           };
           const onMove = (me: PointerEvent) => {
+            if (me.pointerType === 'touch' && pinchStateRef.current.pointers.size >= 2) return;
             if (!panStateRef.current.active) return;
             setPanOffset({
               x: panStateRef.current.origX + (me.clientX - panStateRef.current.startX),
@@ -3904,9 +3963,33 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             panStateRef.current.active = false;
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
           };
           window.addEventListener('pointermove', onMove);
           window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType !== 'touch') return;
+          const pmap = pinchStateRef.current.pointers;
+          if (!pmap.has(e.pointerId)) return;
+          pmap.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (pmap.size === 2) {
+            const pts = Array.from(pmap.values());
+            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+            const last = pinchStateRef.current.lastDist;
+            if (last && last > 12 && Math.abs(dist - last) > 4) {
+              onChangeZoomFactor(clamp(dist / last, 0.88, 1.14));
+              pinchStateRef.current.lastDist = dist;
+            }
+          }
+        }}
+        onPointerUp={(e) => {
+          if (e.pointerType !== 'touch') return;
+          pinchStateRef.current.pointers.delete(e.pointerId);
+          if (pinchStateRef.current.pointers.size < 2) {
+            pinchStateRef.current.lastDist = null;
+          }
         }}
         onDoubleClick={(e) => {
           const targetBay = findBayAtClientPoint(e.clientX, e.clientY) ?? hoveredBay;
@@ -3923,6 +4006,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           borderRadius: Math.max(4, 8 * scale),
           boxShadow: '0 20px 55px rgba(0,0,0,0.85), 0 0 0 1px rgba(255,255,255,0.08)',
           cursor: camera.canPan ? 'grab' : 'default',
+          touchAction: camera.canPan ? 'none' : 'pan-y',
         }}
       >
         {/* Seamless Textured Panel Flanks for AMPLIAR MÓDULO (color-matched to module red tone) */}
@@ -3935,10 +4019,14 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               width: '100%',
               height: (DECK_BOTTOM_PX - DECK_TOP_PX) * scale,
               backgroundColor: isNordRed ? '#921E29' : '#182233',
-              backgroundImage: activeFlankTileUrl ? `url(${activeFlankTileUrl})` : undefined,
-              backgroundRepeat: 'repeat-x',
+              backgroundImage: activeFlankTileUrl
+                ? `url(${activeFlankTileUrl})`
+                : isNordRed
+                  ? 'linear-gradient(180deg, #A72F39 0%, #9F252F 4%, #941F29 48%, #8D1D26 96%, #7F1922 100%)'
+                  : 'linear-gradient(180deg, #101622 0%, #182233 5%, #1D293D 50%, #172031 95%, #0C111B 100%)',
+              backgroundRepeat: activeFlankTileUrl ? 'repeat-x' : 'no-repeat',
               backgroundPosition: 'center center',
-              backgroundSize: 'auto 100%',
+              backgroundSize: activeFlankTileUrl ? 'auto 100%' : '100% 100%',
               boxShadow: isNordRed
                 ? undefined
                 : 'inset 0 8px 14px rgba(4,8,14,0.45), inset 0 -6px 12px rgba(4,8,14,0.5)',
@@ -4238,23 +4326,32 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   onArmMidiControl('wheel:pitch');
                   return;
                 }
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore
+                }
                 const startX = e.clientX;
                 const onMove = (me: PointerEvent) => {
+                  if (me.pointerId !== e.pointerId) return;
                   const dx = (me.clientX - startX) / scale;
                   const val = clamp(dx * 0.045, -1, 1);
                   setPitchBend(val);
                   audioEngine.setPitchBend(val);
                   onParamHint(`Pitch Stick: ${Math.round(val * 200)} ct`);
                 };
-                const onUp = () => {
+                const onUp = (ue: PointerEvent) => {
+                  if (ue.pointerId !== e.pointerId) return;
                   setPitchBend(0);
                   audioEngine.setPitchBend(0);
                   onParamHint(null);
                   window.removeEventListener('pointermove', onMove);
                   window.removeEventListener('pointerup', onUp);
+                  window.removeEventListener('pointercancel', onUp);
                 };
                 window.addEventListener('pointermove', onMove);
                 window.addEventListener('pointerup', onUp);
+                window.addEventListener('pointercancel', onUp);
               }}
               style={{
                 position: 'absolute',
@@ -4263,6 +4360,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 width: pitchBox.width,
                 height: pitchBox.height,
                 cursor: midiLearnActive ? 'crosshair' : 'ew-resize',
+                touchAction: 'none',
                 outline: isArmed
                   ? '2px solid #FFB020'
                   : midiLearnActive && isMapped
@@ -4304,6 +4402,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   onArmMidiControl('wheel:mod');
                   return;
                 }
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore
+                }
                 let lastY = e.clientY;
                 const rect = e.currentTarget.getBoundingClientRect();
                 const clickVal = clamp(1 - (e.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
@@ -4311,6 +4414,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 audioEngine.setModWheel(clickVal);
                 onParamHint(`Mod Wheel: ${Math.round(clickVal * 100)}%`);
                 const onMove = (me: PointerEvent) => {
+                  if (me.pointerId !== e.pointerId) return;
                   const dy = (lastY - me.clientY) / scale;
                   lastY = me.clientY;
                   setModWheel((v) => {
@@ -4320,12 +4424,15 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                     return next;
                   });
                 };
-                const onUp = () => {
+                const onUp = (ue: PointerEvent) => {
+                  if (ue.pointerId !== e.pointerId) return;
                   window.removeEventListener('pointermove', onMove);
                   window.removeEventListener('pointerup', onUp);
+                  window.removeEventListener('pointercancel', onUp);
                 };
                 window.addEventListener('pointermove', onMove);
                 window.addEventListener('pointerup', onUp);
+                window.addEventListener('pointercancel', onUp);
               }}
               style={{
                 position: 'absolute',
@@ -4334,6 +4441,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 width: modBox.width,
                 height: modBox.height,
                 cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
+                touchAction: 'none',
                 outline: isArmed
                   ? '2px solid #FFB020'
                   : midiLearnActive && isMapped
@@ -4422,6 +4530,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                       onArmMidiControl(ctrlId);
                       return;
                     }
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Ignore
+                    }
                     const elRect = e.currentTarget.getBoundingClientRect();
                     const updateFromY = (clientY: number) => {
                       const next = clamp(1 - (clientY - elRect.top) / Math.max(1, elRect.height), 0, 1);
@@ -4429,13 +4542,19 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                       onParamHint(`${faderLayers[idx].toUpperCase()} Level: ${Math.round(next * 100)}%`);
                     };
                     updateFromY(e.clientY);
-                    const onMove = (me: PointerEvent) => updateFromY(me.clientY);
-                    const onUp = () => {
+                    const onMove = (me: PointerEvent) => {
+                      if (me.pointerId !== e.pointerId) return;
+                      updateFromY(me.clientY);
+                    };
+                    const onUp = (ue: PointerEvent) => {
+                      if (ue.pointerId !== e.pointerId) return;
                       window.removeEventListener('pointermove', onMove);
                       window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
                     };
                     window.addEventListener('pointermove', onMove);
                     window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
                   }}
                   style={{
                     position: 'absolute',
@@ -4444,6 +4563,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                     width: Math.max(24 * scale, box.width + 20 * scale),
                     height: box.height,
                     cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
+                    touchAction: 'none',
                     outline: isArmed
                       ? '2px solid #FFB020'
                       : midiLearnActive && isMapped
@@ -4520,6 +4640,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                       onArmMidiControl(ctrlId);
                       return;
                     }
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Ignore
+                    }
                     const elRect = e.currentTarget.getBoundingClientRect();
                     const updateFromY = (clientY: number) => {
                       const relY = clientY - elRect.top;
@@ -4531,13 +4656,19 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                       onParamHint(`Organ Drawbar #${idx + 1}: ${nextStep}/8`);
                     };
                     updateFromY(e.clientY);
-                    const onMove = (me: PointerEvent) => updateFromY(me.clientY);
-                    const onUp = () => {
+                    const onMove = (me: PointerEvent) => {
+                      if (me.pointerId !== e.pointerId) return;
+                      updateFromY(me.clientY);
+                    };
+                    const onUp = (ue: PointerEvent) => {
+                      if (ue.pointerId !== e.pointerId) return;
                       window.removeEventListener('pointermove', onMove);
                       window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
                     };
                     window.addEventListener('pointermove', onMove);
                     window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
                   }}
                   onWheel={(e) => {
                     if (e.ctrlKey || e.metaKey) return;
@@ -4557,6 +4688,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                     width: box.width + 18 * scale,
                     height: box.height,
                     cursor: midiLearnActive ? 'crosshair' : 'ns-resize',
+                    touchAction: 'none',
                     outline: isArmed
                       ? '2px solid #FFB020'
                       : midiLearnActive && isMapped
