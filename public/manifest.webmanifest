@@ -4,7 +4,7 @@
   "description": "Workstation de palco com 3 motores e 7 camadas, mesmo layout do PC otimizado para celulares e tablets.",
   "start_url": "/",
   "display": "standalone",
-  "orientation": "any",
+  "orientation": "landscape",
   "background_color": "#0C0E12",
   "theme_color": "#0D0F13",
   "icons": [

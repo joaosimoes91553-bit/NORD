@@ -30,6 +30,9 @@ if [ -f "$MANIFEST" ]; then
   if ! grep -q 'android:largeHeap=' "$MANIFEST"; then
     sed -i.bak 's/<application/<application android:largeHeap="true"/' "$MANIFEST" && rm -f "${MANIFEST}.bak"
   fi
+  if ! grep -q 'android:screenOrientation=' "$MANIFEST"; then
+    sed -i.bak 's/<activity/<activity android:screenOrientation="sensorLandscape"/' "$MANIFEST" && rm -f "${MANIFEST}.bak"
+  fi
   if ! grep -q 'MODIFY_AUDIO_SETTINGS' "$MANIFEST"; then
     sed -i.bak 's|</manifest>|    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n</manifest>|' "$MANIFEST" && rm -f "${MANIFEST}.bak"
   fi

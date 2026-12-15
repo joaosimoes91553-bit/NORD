@@ -273,6 +273,12 @@ export class ChannelSampleLibrary {
       }
     }
 
+    if (parsedPresets.length === 0 && warnings.length === 0) {
+      warnings.push(
+        `Nenhum arquivo compatível encontrado (${files[0].name}). Use .npno, .nsmp/.nsmp3/.nsmp4, .sf2, .sf3, .sfz ou .wav/.ogg/.flac.`
+      );
+    }
+
     const prev = this.getChannelState(layerId);
     const mergedPresets = append ? [...prev.presets, ...parsedPresets] : parsedPresets;
     const activePreset =

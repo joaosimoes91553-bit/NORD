@@ -62,6 +62,15 @@ const CHANNEL_GROUPS: Array<{ title: string; subtitle: string; items: ChannelMet
 const ACCEPTED_EXTENSIONS =
   '.sf2,.sf3,.sfz,.npno,.nsmp4,.nsmp3,.nsmp,.wav,.ogg,.flac,.mp3,.aif,.aiff';
 
+const isAndroidOrTouchPicker = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  if (/Android/i.test(navigator.userAgent)) return true;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches) {
+    return true;
+  }
+  return false;
+};
+
 export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
   program,
   audioEngine,
@@ -229,7 +238,11 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
             disabled={isLoading}
             onClick={() => {
               void audioEngine.ensureStarted().catch(() => false);
-              folderInputsRef.current[meta.id]?.click();
+              if (isAndroidOrTouchPicker()) {
+                fileInputsRef.current[meta.id]?.click();
+              } else {
+                folderInputsRef.current[meta.id]?.click();
+              }
             }}
             className="h-7 px-2.5 text-[11px] font-medium bg-[#1C212C] hover:bg-[#272E3D] border border-[#323A4B] text-zinc-100 rounded flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -301,7 +314,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
             }}
             type="file"
             multiple
-            accept={ACCEPTED_EXTENSIONS}
+            accept={isAndroidOrTouchPicker() ? undefined : ACCEPTED_EXTENSIONS}
             className="hidden"
             onChange={(e) => {
               const input = e.currentTarget;

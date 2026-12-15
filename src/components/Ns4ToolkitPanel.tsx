@@ -106,7 +106,14 @@ export const Ns4ToolkitPanel: React.FC<Ns4ToolkitPanelProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".ns4,.ns4p,.ns4b,.zip,.json,application/json"
+              accept={
+                typeof navigator !== 'undefined' &&
+                (/Android/i.test(navigator.userAgent) ||
+                  (typeof window !== 'undefined' &&
+                    window.matchMedia?.('(pointer: coarse)').matches))
+                  ? undefined
+                  : '.ns4,.ns4p,.ns4b,.zip,.json,application/json'
+              }
               className="hidden"
               onChange={(e) => {
                 const input = e.currentTarget;
