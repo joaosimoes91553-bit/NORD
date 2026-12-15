@@ -139,7 +139,7 @@ const KEY_SRC_H = CHASSIS_H - DECK_BOTTOM_PX; // 245
 const KEY_H = 152;
 const STACK_H = KEY_TOP + KEY_H; // 955
 
-const RUNTIME_ASSET_BUST = 'v2';
+const RUNTIME_ASSET_BUST = 'v3';
 const PLATE_RED_URL = `/assets/baked/nord_red_panel.png?v=${RUNTIME_ASSET_BUST}`;
 const PLATE_RED_1X_URL = `/assets/baked/nord_red_panel_1x.webp?v=${RUNTIME_ASSET_BUST}`;
 const FLANK_RED_TEXTURE_URL = '/assets/aistudio/Nord_Stage_6_-_Name-Nord_Stage_6_de770c86.PNG';
@@ -151,9 +151,8 @@ const SPRITES_SLATE_URL = `/assets/baked/panel_sprites_2x.png?v=${RUNTIME_ASSET_
 function detectLowMemOrTouchDevice(): boolean {
   if (typeof window === 'undefined') return false;
   const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  // Use lossless 1x plate only on genuinely low-RAM devices (3-4 GB) so high-RAM phones (e.g. 8 GB S21+) and desktop keep crisp 2x PNG plates.
   if (typeof navMem === 'number' && navMem <= 4) return true;
-  if (window.matchMedia?.('(pointer: coarse)').matches) return true;
-  if (window.innerWidth < 1024 || window.innerHeight < 520) return true;
   return false;
 }
 

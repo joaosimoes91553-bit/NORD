@@ -11,6 +11,8 @@ export interface AudioSettings {
   limiterEnabled: boolean;
   velocityCurve: VelocityCurve;
   pitchBendRange: number; // 1..24 semitones
+  disableModWheel: boolean;
+  disablePitchBend: boolean;
   globalMidiChannel: number; // 0 = Omni, 1..16
   sustainPolarity: 'Normal' | 'Inverted';
   acceptProgramChange: boolean;
@@ -27,6 +29,8 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   limiterEnabled: true,
   velocityCurve: 'Linear',
   pitchBendRange: 2,
+  disableModWheel: false,
+  disablePitchBend: false,
   globalMidiChannel: 0,
   sustainPolarity: 'Normal',
   acceptProgramChange: true,

@@ -466,6 +466,18 @@ export default function App() {
           asioMetaRef.current.streamingActive = false;
           engineRef.current?.configureNativeAsioStream(false);
         }
+        if (patch.disableModWheel) {
+          engineRef.current?.setModWheel(0);
+          setParamHint('Modulation (CC 1) DESATIVADO');
+        } else if (patch.disableModWheel === false) {
+          setParamHint('Modulation (CC 1) ATIVO');
+        }
+        if (patch.disablePitchBend) {
+          engineRef.current?.setPitchBend(0);
+          setParamHint('Pitch Bend (PB) DESATIVADO');
+        } else if (patch.disablePitchBend === false) {
+          setParamHint('Pitch Bend (PB) ATIVO');
+        }
         void engineRef.current?.updateAudioSettings(next).then(() => {
           refreshDiagnostics();
         });
@@ -748,8 +760,20 @@ export default function App() {
             }
           }
 
-          // 2. MATCH CUSTOM MIDI MAPPINGS
+          // 2. AUTO-FILTER DISABLED MODULATION (CC 1) / PITCH BEND (0xE0)
+          const isModWheelMsg = status === 0xb0 && d1 === 1;
+          const isPitchBendMsg = status === 0xe0;
+          if (st.audioSettings.disableModWheel && isModWheelMsg) {
+            return;
+          }
+          if (st.audioSettings.disablePitchBend && isPitchBendMsg) {
+            return;
+          }
+
+          // 3. MATCH CUSTOM MIDI MAPPINGS
           const matchedMappings = st.midiMappings.filter((m) => {
+            if (st.audioSettings.disableModWheel && m.controlId === 'wheel:mod') return false;
+            if (st.audioSettings.disablePitchBend && m.controlId === 'wheel:pitch') return false;
             if (m.channel !== 0 && m.channel !== ch) return false;
             if (m.msgType === 'cc' && status === 0xb0 && m.number === d1) return true;
             if (m.msgType === 'note' && status === 0x90 && d2 > 0 && m.number === d1) return true;

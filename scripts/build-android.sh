@@ -14,9 +14,10 @@ npm install --legacy-peer-deps
 echo "[2/5] Compilando a interface (Vite)..."
 npm run build
 
-echo "[3/5] Otimizando assets para celulares e tablets (3GB+ RAM)..."
-rm -rf dist/assets/aistudio dist/assets/prototype-6eea530
-rm -f dist/assets/baked/panel_plate_2x.png dist/assets/baked/nord_red_panel.png dist/assets/baked/panel_plate_slate.png
+echo "[3/5] Removendo arquivos nao usados (mantendo paineis 2x nitidos e 1x lossless)..."
+find dist/assets/aistudio -type f ! -name 'Nord_Stage_6_-_Name-Nord_Stage_6_de770c86.PNG' -delete 2>/dev/null || true
+rm -rf dist/assets/prototype-6eea530
+rm -f dist/assets/baked/panel_plate_2x.png
 
 echo "[4/5] Instalando Capacitor Android e sincronizando projeto..."
 npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7

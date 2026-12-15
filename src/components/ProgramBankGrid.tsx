@@ -73,16 +73,30 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
     <section className="safe-px shrink-0 bg-[#0D0F13] px-4 pt-1 pb-1.5 select-none">
       {/* Control Strip: Minimal [v] arrow when collapsed (matching screenshot), full filter strip when expanded */}
       {!expanded ? (
-        <div className="flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={onToggleExpanded}
-            aria-label="Expandir grade de favoritos e presets"
-            title="Mostrar Favoritos & Presets"
-            className="w-6 h-5 flex items-center justify-center rounded-[3px] bg-[#191B22] border border-white/12 text-zinc-300 hover:text-white hover:bg-[#232630] cursor-pointer"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleExpanded}
+              aria-label="Expandir grade de favoritos e presets"
+              title="Mostrar Favoritos & Presets"
+              className="w-6 h-5 flex items-center justify-center rounded-[3px] bg-[#191B22] border border-white/12 text-zinc-300 hover:text-white hover:bg-[#232630] cursor-pointer"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleKeybed}
+              className={`h-5 px-2 flex items-center gap-1 text-[9px] font-sans font-bold tracking-wider uppercase rounded-[3px] border transition-colors cursor-pointer whitespace-nowrap ${
+                showKeybed
+                  ? 'bg-[#8F1820] text-white border-[#C42B36]'
+                  : 'bg-[#191B22] text-[#C8CDD8] border-white/12 hover:bg-[#232630] hover:text-white'
+              }`}
+            >
+              <Piano className="w-3 h-3" />
+              TECLADO 88
+            </button>
+          </div>
           <span className="text-[10px] font-sans text-[#6D7583] truncate">
             {programs.length} presets | {activeProg ? `Programa cargado | ${activeProg.id}` : 'Banco vazio (Init Program)'} | Muestras al soltar disponibles en Piano / RESONANCIA; nivel independiente de los apagadores.
           </span>

@@ -469,6 +469,44 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
             </div>
 
             <div className="bg-[#151820] border border-[#252834] rounded p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono text-zinc-300">Controles do Controlador MIDI</span>
+                <span className="text-[9px] font-mono text-zinc-500">Detecção automática</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateAudioSettings({ disableModWheel: !audioSettings.disableModWheel })
+                  }
+                  className={`h-8 px-2 rounded border font-mono text-[10px] font-bold tracking-wide cursor-pointer transition-colors ${
+                    audioSettings.disableModWheel
+                      ? 'bg-[#6E171E] border-[#E53E49] text-white'
+                      : 'bg-[#1D202A] border-[#323645] text-zinc-100 hover:border-[#4A5066]'
+                  }`}
+                >
+                  Modulation (CC 1): {audioSettings.disableModWheel ? 'DESATIVADO' : 'ATIVO'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateAudioSettings({ disablePitchBend: !audioSettings.disablePitchBend })
+                  }
+                  className={`h-8 px-2 rounded border font-mono text-[10px] font-bold tracking-wide cursor-pointer transition-colors ${
+                    audioSettings.disablePitchBend
+                      ? 'bg-[#6E171E] border-[#E53E49] text-white'
+                      : 'bg-[#1D202A] border-[#323645] text-zinc-100 hover:border-[#4A5066]'
+                  }`}
+                >
+                  Pitch Bend (PB): {audioSettings.disablePitchBend ? 'DESATIVADO' : 'ATIVO'}
+                </button>
+              </div>
+              <p className="text-[10px] text-zinc-500 leading-snug">
+                Ignora automaticamente o CC 1 (Modulation), o Pitch Bend e qualquer mapeamento ligado às rodas, zerando o valor na hora.
+              </p>
+            </div>
+
+            <div className="bg-[#151820] border border-[#252834] rounded p-3 space-y-2">
               <div className="text-[11px] font-mono text-zinc-400">Teste de Sinal na Placa</div>
               <div className="grid grid-cols-3 gap-2">
                 {(['stereo', 'left', 'right'] as const).map((ch) => (

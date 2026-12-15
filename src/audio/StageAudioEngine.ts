@@ -1431,8 +1431,13 @@ export class StageAudioEngine {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const isAndroid =
+          typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
         const opts: AudioContextOptions = {
-          latencyHint: this.audioSettings.latencyMode,
+          latencyHint:
+            isAndroid && this.audioSettings.latencyMode === 'interactive'
+              ? 0.01
+              : this.audioSettings.latencyMode,
         };
         if (this.audioSettings.sampleRate > 0) {
           opts.sampleRate = this.audioSettings.sampleRate;
