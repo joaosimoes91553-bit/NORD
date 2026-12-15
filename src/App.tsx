@@ -200,6 +200,9 @@ export default function App() {
   >(null);
   const midiOutPortsRef = useRef<Map<string, MIDIOutput>>(new Map());
   const logSeqRef = useRef(1);
+  const midiLogBufRef = useRef<MidiEventLog[]>([]);
+  const activeNotesRef = useRef<Set<number>>(new Set());
+  const activeNotesRafRef = useRef<number | null>(null);
   const prevCcValRef = useRef<Record<string, number>>({});
   const prevViewTrigTimeRef = useRef<Record<string, number>>({});
   const singleShotLearnRef = useRef(false);
@@ -512,31 +515,52 @@ export default function App() {
     };
   }, [audioActive, ensureAudio]);
 
+  const scheduleActiveNotesFlush = useCallback(() => {
+    if (activeNotesRafRef.current !== null) return;
+    activeNotesRafRef.current = window.requestAnimationFrame(() => {
+      activeNotesRafRef.current = null;
+      setActiveNotes(new Set(activeNotesRef.current));
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (activeNotesRafRef.current !== null) {
+        window.cancelAnimationFrame(activeNotesRafRef.current);
+        activeNotesRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeModal === 'debug') {
+      setMidiLogs([...midiLogBufRef.current]);
+    }
+  }, [activeModal]);
+
   const handleNoteOn = useCallback(
     (midi: number, velocity = 100, channel = 1) => {
       if (!audioActive) {
         void ensureAudio();
       }
       engineRef.current?.noteOn(midi, velocity, channel);
-      setActiveNotes((prev) => {
-        if (prev.has(midi)) return prev;
-        const next = new Set(prev);
-        next.add(midi);
-        return next;
-      });
+      if (!activeNotesRef.current.has(midi)) {
+        activeNotesRef.current.add(midi);
+        scheduleActiveNotesFlush();
+      }
     },
-    [audioActive, ensureAudio]
+    [audioActive, ensureAudio, scheduleActiveNotesFlush]
   );
 
-  const handleNoteOff = useCallback((midi: number, channel?: number) => {
-    engineRef.current?.noteOff(midi, channel);
-    setActiveNotes((prev) => {
-      if (!prev.has(midi)) return prev;
-      const next = new Set(prev);
-      next.delete(midi);
-      return next;
-    });
-  }, []);
+  const handleNoteOff = useCallback(
+    (midi: number, channel?: number) => {
+      engineRef.current?.noteOff(midi, channel);
+      if (activeNotesRef.current.delete(midi)) {
+        scheduleActiveNotesFlush();
+      }
+    },
+    [scheduleActiveNotesFlush]
+  );
 
   const handleToggleSustain = useCallback((down: boolean) => {
     setSustainDown(down);
@@ -545,6 +569,11 @@ export default function App() {
 
   const handlePanic = useCallback(() => {
     engineRef.current?.panic();
+    activeNotesRef.current.clear();
+    if (activeNotesRafRef.current !== null) {
+      window.cancelAnimationFrame(activeNotesRafRef.current);
+      activeNotesRafRef.current = null;
+    }
     setActiveNotes(new Set());
     setSustainDown(false);
   }, []);
@@ -650,6 +679,7 @@ export default function App() {
     armedMidiControlId,
     programs,
     midiRouting: program.midiRouting,
+    activeModal,
   });
   midiStateRef.current = {
     selectedMidiInput,
@@ -658,6 +688,7 @@ export default function App() {
     armedMidiControlId,
     programs,
     midiRouting: program.midiRouting,
+    activeModal,
   };
 
   useEffect(() => {
@@ -683,10 +714,14 @@ export default function App() {
     ) => {
       const now = new Date();
       const timestamp = now.toTimeString().slice(0, 8);
-      setMidiLogs((prev) => [
+      const nextBuf = [
         { id: logSeqRef.current++, timestamp, deviceName, channel, summary, matchedControl },
-        ...prev.slice(0, 24),
-      ]);
+        ...midiLogBufRef.current.slice(0, 24),
+      ];
+      midiLogBufRef.current = nextBuf;
+      if (midiStateRef.current.activeModal === 'debug') {
+        setMidiLogs(nextBuf);
+      }
     };
 
     const processMidiMessage = (
@@ -2121,7 +2156,10 @@ export default function App() {
                     persistMidiMappings(imported);
                     setParamHint(`${imported.length} mapeamentos MIDI importados`);
                   }}
-                  onClearLogs={() => setMidiLogs([])}
+                  onClearLogs={() => {
+                    midiLogBufRef.current = [];
+                    setMidiLogs([]);
+                  }}
                 />
               )}
 

@@ -31,7 +31,13 @@ interface ActiveVoice {
   setPitchBend?: (cents: number) => void;
   setModWheel?: (amt: number) => void;
   sustained: boolean;
+  isStopped?: () => boolean;
 }
+
+const IS_MOBILE_AUDIO =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 24 : 36;
+const MAX_ZONES_PER_NOTE = IS_MOBILE_AUDIO ? 2 : 3;
 
 const DRAWBAR_HARMONICS = [1, 3, 2, 4, 6, 8, 10, 12, 16];
 
@@ -212,7 +218,7 @@ function buildLayerFxChain(
   const inputNode = ctx.createGain();
   inputNode.gain.value = 1.0;
 
-  // 1. Mod 1: Auto-Pan / Tremolo / RingMod / Wah / Pump
+  // 1. Mod 1: Auto-Pan / Tremolo / RingMod / Wah / Pump (LFO created lazily only when enabled)
   const mod1Pan = ctx.createStereoPanner();
   const mod1Gain = ctx.createGain();
   const mod1Filter = ctx.createBiquadFilter();
@@ -220,34 +226,73 @@ function buildLayerFxChain(
   mod1Filter.frequency.value = 16000;
   mod1Filter.Q.value = 0.7;
 
-  const mod1Lfo = ctx.createOscillator();
+  let mod1Lfo: OscillatorNode | null = null;
   const mod1PanDepth = ctx.createGain();
   const mod1TremDepth = ctx.createGain();
   const mod1WahDepth = ctx.createGain();
-  mod1Lfo.type = 'sine';
-  mod1Lfo.connect(mod1PanDepth);
-  mod1Lfo.connect(mod1TremDepth);
-  mod1Lfo.connect(mod1WahDepth);
+  mod1PanDepth.gain.value = 0;
+  mod1TremDepth.gain.value = 0;
+  mod1WahDepth.gain.value = 0;
   mod1PanDepth.connect(mod1Pan.pan);
   mod1TremDepth.connect(mod1Gain.gain);
   mod1WahDepth.connect(mod1Filter.frequency);
-  mod1Lfo.start();
 
-  // 2. Mod 2: Phaser / Flanger / Chorus / Vibe / Ensemble / Spin
+  const ensureMod1Lfo = () => {
+    if (mod1Lfo) return mod1Lfo;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.connect(mod1PanDepth);
+    osc.connect(mod1TremDepth);
+    osc.connect(mod1WahDepth);
+    osc.start();
+    mod1Lfo = osc;
+    return osc;
+  };
+  const stopMod1Lfo = () => {
+    if (!mod1Lfo) return;
+    try {
+      mod1Lfo.stop();
+      mod1Lfo.disconnect();
+    } catch {
+      // ignore
+    }
+    mod1Lfo = null;
+  };
+
+  // 2. Mod 2: Phaser / Flanger / Chorus / Vibe / Ensemble / Spin (LFO created lazily only when enabled)
   const mod2Dry = ctx.createGain();
   const mod2Wet = ctx.createGain();
   const mod2DelayL = ctx.createDelay(0.08);
   const mod2DelayR = ctx.createDelay(0.08);
   const mod2Merger = ctx.createChannelMerger(2);
-  const mod2Lfo = ctx.createOscillator();
+  let mod2Lfo: OscillatorNode | null = null;
   const mod2LfoGainL = ctx.createGain();
   const mod2LfoGainR = ctx.createGain();
-  mod2Lfo.type = 'sine';
-  mod2Lfo.connect(mod2LfoGainL);
-  mod2Lfo.connect(mod2LfoGainR);
+  mod2LfoGainL.gain.value = 0;
+  mod2LfoGainR.gain.value = 0;
   mod2LfoGainL.connect(mod2DelayL.delayTime);
   mod2LfoGainR.connect(mod2DelayR.delayTime);
-  mod2Lfo.start();
+
+  const ensureMod2Lfo = () => {
+    if (mod2Lfo) return mod2Lfo;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.connect(mod2LfoGainL);
+    osc.connect(mod2LfoGainR);
+    osc.start();
+    mod2Lfo = osc;
+    return osc;
+  };
+  const stopMod2Lfo = () => {
+    if (!mod2Lfo) return;
+    try {
+      mod2Lfo.stop();
+      mod2Lfo.disconnect();
+    } catch {
+      // ignore
+    }
+    mod2Lfo = null;
+  };
 
   // 3. Amp Sim & 3-Band EQ (incl. LP24 / HP24 filter models)
   const shaper = ctx.createWaveShaper();
@@ -350,7 +395,6 @@ function buildLayerFxChain(
     // Mod 1
     const mod1RateMul = fx.mod1.variation ? 1.5 : 1.0;
     const mod1Freq = fx.mod1.type === 'RingMod' ? 18 + fx.mod1.rate * 14 : fx.mod1.rate * mod1RateMul;
-    mod1Lfo.frequency.setTargetAtTime(mod1Freq, now, 0.02);
     if (!active || !fx.mod1.enabled) {
       mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
@@ -359,19 +403,23 @@ function buildLayerFxChain(
       mod1Filter.type = 'lowpass';
       mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
       mod1Filter.Q.setTargetAtTime(0.7, now, 0.02);
+      stopMod1Lfo();
     } else if (fx.mod1.type === 'A-Pan') {
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
       mod1PanDepth.gain.setTargetAtTime(fx.mod1.amount, now, 0.02);
       mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1Gain.gain.setTargetAtTime(1, now, 0.02);
       mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
     } else if (fx.mod1.type === 'RingMod') {
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
       mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1TremDepth.gain.setTargetAtTime(fx.mod1.amount * 0.9, now, 0.02);
       mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1Gain.gain.setTargetAtTime(Math.max(0.05, 1 - fx.mod1.amount * 0.85), now, 0.02);
       mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
     } else if (fx.mod1.type === 'A-Wah' || fx.mod1.type === 'Wah') {
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
       mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1Gain.gain.setTargetAtTime(1, now, 0.02);
@@ -381,6 +429,7 @@ function buildLayerFxChain(
       mod1WahDepth.gain.setTargetAtTime(fx.mod1.amount * 900, now, 0.02);
     } else {
       // Tremolo or Pump
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
       mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
       mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
@@ -390,11 +439,14 @@ function buildLayerFxChain(
     }
 
     // Mod 2
-    mod2Lfo.frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, 0.02);
     if (!active || !fx.mod2.enabled) {
       mod2Dry.gain.setTargetAtTime(1, now, 0.02);
       mod2Wet.gain.setTargetAtTime(0, now, 0.02);
+      mod2LfoGainL.gain.setTargetAtTime(0, now, 0.02);
+      mod2LfoGainR.gain.setTargetAtTime(0, now, 0.02);
+      stopMod2Lfo();
     } else {
+      ensureMod2Lfo().frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, 0.02);
       const baseDelay =
         fx.mod2.type === 'Flanger'
           ? 0.004
@@ -433,7 +485,7 @@ function buildLayerFxChain(
       const modelBass = m === 'Twin' ? 2.5 : m === 'Small' ? -1.5 : m === 'ToRotary' ? 1.5 : 0;
       const modelMid = m === 'Small' ? 3.5 : m === 'JC' ? -1.0 : m === 'ToRotary' ? 2.0 : 0;
       const modelTreb = m === 'JC' ? 3.0 : m === 'Twin' ? 2.0 : m === 'Small' ? -1.0 : m === 'ToRotary' ? -1.5 : 0;
-      shaper.oversample = totalDrive > 0.01 ? '2x' : 'none';
+      shaper.oversample = !IS_MOBILE_AUDIO && totalDrive > 0.01 ? '2x' : 'none';
       shaper.curve = makeDriveCurve(totalDrive);
       if (isFilterModel) {
         ampToneFilter.type = m === 'HP24' ? 'highpass' : 'lowpass';
@@ -532,8 +584,8 @@ function buildLayerFxChain(
     update,
     dispose: () => {
       try {
-        mod1Lfo.stop();
-        mod2Lfo.stop();
+        stopMod1Lfo();
+        stopMod2Lfo();
         inputNode.disconnect();
       } catch {
         // Ignore cleanup errors
@@ -659,10 +711,10 @@ function pickMatchingZones(
       velocity >= z.loVel &&
       velocity <= z.hiVel
   );
-  if (exact.length > 0) return exact.slice(0, 3);
+  if (exact.length > 0) return exact.slice(0, MAX_ZONES_PER_NOTE);
 
   const keyOnly = zones.filter((z) => midiNote >= z.loKey && midiNote <= z.hiKey);
-  if (keyOnly.length > 0) return keyOnly.slice(0, 3);
+  if (keyOnly.length > 0) return keyOnly.slice(0, MAX_ZONES_PER_NOTE);
 
   // Fallback to closest rootKey zone across full keybed
   let best = zones[0];
@@ -699,10 +751,16 @@ function triggerLayerVoice(
   const freq = midiToFreq(shiftedMidi);
 
   const voiceGain = ctx.createGain();
-  const panner = ctx.createStereoPanner();
-  panner.pan.value = Math.max(-1, Math.min(1, layer.pan));
-  voiceGain.connect(panner);
-  panner.connect(destination);
+  const panVal = Math.max(-1, Math.min(1, layer.pan));
+  const panner = Math.abs(panVal) > 0.01 ? ctx.createStereoPanner() : null;
+  if (panner) {
+    panner.pan.value = panVal;
+    voiceGain.connect(panner);
+    panner.connect(destination);
+  } else {
+    voiceGain.connect(destination);
+  }
+  const voiceOut: AudioNode = panner ?? voiceGain;
 
   const stopCallbacks: Array<(tStop: number) => void> = [];
   const bendTargets: Array<{ param: AudioParam; baseDetune: number }> = [];
@@ -760,7 +818,7 @@ function triggerLayerVoice(
             try {
               src.disconnect();
               voiceGain.disconnect();
-              panner.disconnect();
+              panner?.disconnect();
             } catch {
               // ignore
             }
@@ -775,6 +833,7 @@ function triggerLayerVoice(
             channel,
             layerId: layer.id,
             sustained: false,
+            isStopped: () => stoppedNpno,
             setPitchBend: (cents: number) => {
               if (stoppedNpno) return;
               const now = ctx.currentTime;
@@ -833,6 +892,8 @@ function triggerLayerVoice(
       releaseSec = Math.max(0.04, z0.releaseSec);
 
       let cancelled = false;
+      let stoppedSample = false;
+      let remainingSources = 0;
       const startZoneSource = (zone: SampleZoneSpec, buf: AudioBuffer) => {
         if (cancelled) return;
         try {
@@ -858,14 +919,42 @@ function triggerLayerVoice(
             }
           }
 
-          const zPan = ctx.createStereoPanner();
-          zPan.pan.value = zone.pan;
-          const zGain = ctx.createGain();
-          zGain.gain.value = zone.gain / zones.length;
+          const gainVal = zone.gain / zones.length;
+          const zGain = Math.abs(gainVal - 1) > 0.01 ? ctx.createGain() : null;
+          if (zGain) zGain.gain.value = gainVal;
+          const zPan = Math.abs(zone.pan) > 0.01 ? ctx.createStereoPanner() : null;
+          if (zPan) zPan.pan.value = zone.pan;
 
-          src.connect(zGain);
-          zGain.connect(zPan);
-          zPan.connect(voiceGain);
+          let tail: AudioNode = src;
+          if (zGain) {
+            tail.connect(zGain);
+            tail = zGain;
+          }
+          if (zPan) {
+            tail.connect(zPan);
+            tail = zPan;
+          }
+          tail.connect(voiceGain);
+
+          remainingSources++;
+          src.onended = () => {
+            try {
+              src.disconnect();
+              zGain?.disconnect();
+              zPan?.disconnect();
+            } catch {
+              // ignore
+            }
+            remainingSources = Math.max(0, remainingSources - 1);
+            if (remainingSources === 0 && (stoppedSample || cancelled)) {
+              try {
+                voiceGain.disconnect();
+                panner?.disconnect();
+              } catch {
+                // ignore
+              }
+            }
+          };
 
           src.start(Math.max(t0, ctx.currentTime));
           bendTargets.push({ param: src.detune, baseDetune: 0 });
@@ -921,12 +1010,12 @@ function triggerLayerVoice(
         }
       });
 
-      let stoppedSample = false;
       return {
         note: midiNote,
         channel,
         layerId: layer.id,
         sustained: false,
+        isStopped: () => stoppedSample,
         setPitchBend: (cents: number) => {
           if (stoppedSample) return;
           const now = ctx.currentTime;
@@ -1006,6 +1095,7 @@ function triggerLayerVoice(
     osc.setPeriodicWave(wave);
     osc.frequency.setValueAtTime(baseOrganFreq, t0);
 
+    const extraOrganNodes: AudioNode[] = [];
     const rotaryActive = org.rotaryEnabled !== false && org.rotarySpeed !== 'Stop';
     if (rotaryActive) {
       const rotLfo = ctx.createOscillator();
@@ -1015,6 +1105,7 @@ function triggerLayerVoice(
       rotLfo.connect(rotDepth);
       rotDepth.connect(osc.frequency);
       rotLfo.start(t0);
+      extraOrganNodes.push(rotLfo, rotDepth);
       stopCallbacks.push((tStop) => {
         try {
           rotLfo.stop(tStop);
@@ -1036,6 +1127,7 @@ function triggerLayerVoice(
       vibLfo.connect(vibDepth);
       vibDepth.connect(osc.frequency);
       vibLfo.start(t0);
+      extraOrganNodes.push(vibLfo, vibDepth);
       stopCallbacks.push((tStop) => {
         try {
           vibLfo.stop(tStop);
@@ -1053,6 +1145,7 @@ function triggerLayerVoice(
         dryOsc.connect(dryGain);
         dryGain.connect(voiceGain);
         dryOsc.start(t0);
+        extraOrganNodes.push(dryOsc, dryGain);
         bendTargets.push({ param: dryOsc.detune, baseDetune: 0 });
         stopCallbacks.push((tStop) => {
           try {
@@ -1072,8 +1165,11 @@ function triggerLayerVoice(
     osc.onended = () => {
       try {
         osc.disconnect();
+        for (const n of extraOrganNodes) {
+          n.disconnect();
+        }
         voiceGain.disconnect();
-        panner.disconnect();
+        panner?.disconnect();
       } catch {
         // ignore
       }
@@ -1107,7 +1203,7 @@ function triggerLayerVoice(
         }
       };
       percOsc.connect(percGain);
-      percGain.connect(panner);
+      percGain.connect(voiceOut);
       percOsc.start(t0);
       percOsc.stop(t0 + percDecay + 0.02);
     }
@@ -1124,6 +1220,7 @@ function triggerLayerVoice(
     channel,
     layerId: layer.id,
     sustained: false,
+    isStopped: () => stopped,
     setPitchBend: (cents: number) => {
       if (stopped) return;
       const now = ctx.currentTime;
@@ -1436,7 +1533,7 @@ export class StageAudioEngine {
         const opts: AudioContextOptions = {
           latencyHint:
             isAndroid && this.audioSettings.latencyMode === 'interactive'
-              ? 0.01
+              ? 0.025
               : this.audioSettings.latencyMode,
         };
         if (this.audioSettings.sampleRate > 0) {
@@ -1632,7 +1729,10 @@ export class StageAudioEngine {
     if (!this.ctx || !this.graph) return;
     this.heldNotes.add(midiNote);
 
-    if (this.activeVoices.length > 36) {
+    if (this.activeVoices.length >= MAX_ACTIVE_VOICES) {
+      this.activeVoices = this.activeVoices.filter((v) => !v.isStopped?.());
+    }
+    while (this.activeVoices.length >= MAX_ACTIVE_VOICES) {
       const oldest = this.activeVoices.shift();
       oldest?.stop(true);
     }
