@@ -41,12 +41,16 @@ export interface NsmpCachedRegion {
   buffer: AudioBuffer | null;
 }
 
-const MAX_DECODED_NSMP_STROKES = 48;
+const IS_MOBILE_NSMP =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const MAX_DECODED_NSMP_STROKES = IS_MOBILE_NSMP ? 32 : 48;
+const MAX_DECODED_NSMP_BYTES = IS_MOBILE_NSMP ? 48 * 1024 * 1024 : 160 * 1024 * 1024;
 
 export interface NsmpRuntimeBank {
   fileBytes: Uint8Array;
   index: NsmpIndex;
   decodedStrokes: Map<number, NsmpCachedRegion>;
+  decodedBytesTotal?: number;
 }
 
 function readAsciiRange(bytes: Uint8Array, start: number, end: number): string {
@@ -365,12 +369,19 @@ export function createNsmpRuntimeBank(buffer: ArrayBuffer): NsmpRuntimeBank {
   };
 }
 
+function estimateNsmpBytes(reg: NsmpCachedRegion): number {
+  if (reg.buffer) return Math.max(4096, reg.buffer.length * reg.buffer.numberOfChannels * 4);
+  if (reg.pcm) return Math.max(4096, reg.pcm.frames * reg.pcm.channels * 4);
+  return 0;
+}
+
 export function getOrDecodeNsmpStroke(
   bank: NsmpRuntimeBank,
   strokeIndex: number,
   ctx?: BaseAudioContext | null
 ): NsmpCachedRegion {
   let reg = bank.decodedStrokes.get(strokeIndex);
+  let total = bank.decodedBytesTotal ?? 0;
   if (!reg) {
     const pcm = decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
     const buffer = pcm && ctx ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
@@ -380,19 +391,27 @@ export function getOrDecodeNsmpStroke(
       buffer,
     };
     bank.decodedStrokes.set(strokeIndex, reg);
-    if (bank.decodedStrokes.size > MAX_DECODED_NSMP_STROKES) {
+    total += estimateNsmpBytes(reg);
+    while (
+      (bank.decodedStrokes.size > MAX_DECODED_NSMP_STROKES || total > MAX_DECODED_NSMP_BYTES) &&
+      bank.decodedStrokes.size > 6
+    ) {
       const oldestKey = bank.decodedStrokes.keys().next().value;
-      if (oldestKey !== undefined) {
-        bank.decodedStrokes.delete(oldestKey);
-      }
+      if (oldestKey === undefined) break;
+      const oldReg = bank.decodedStrokes.get(oldestKey);
+      bank.decodedStrokes.delete(oldestKey);
+      if (oldReg) total = Math.max(0, total - estimateNsmpBytes(oldReg));
     }
+    bank.decodedBytesTotal = total;
   } else {
     bank.decodedStrokes.delete(strokeIndex);
     bank.decodedStrokes.set(strokeIndex, reg);
     if (ctx && !reg.buffer) {
+      const oldBytes = estimateNsmpBytes(reg);
       const pcm = reg.pcm ?? decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
       reg.buffer = pcm ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
       reg.pcm = null;
+      bank.decodedBytesTotal = Math.max(0, total - oldBytes) + estimateNsmpBytes(reg);
     }
   }
   return reg;

@@ -1,7 +1,12 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { BayFocusMode } from './NdMatrixPanel';
-import { ButtonStyleMode, PanelColorTheme } from '../utils/nordThemePlate';
+import {
+  ButtonStyleMode,
+  PANEL_THEME_META,
+  PANEL_THEME_ORDER,
+  PanelColorTheme,
+} from '../utils/nordThemePlate';
 import { MidiMapping } from '../types/midiAudio';
 import { MidiContextMenu, buildDefaultBehaviorForControl } from './MidiContextMenu';
 
@@ -289,10 +294,13 @@ const BottomBarInner: React.FC<BottomBarProps> = ({
           aria-label="Tema do Painel"
           value={panelTheme}
           onChange={(e) => onChangePanelTheme(e.target.value as PanelColorTheme)}
-          className={`${selectCls} min-w-[144px]`}
+          className={`${selectCls} min-w-[152px]`}
         >
-          <option value="nord-red">Tema: Vermelho Nord</option>
-          <option value="slate">Tema: Azul Matrix</option>
+          {PANEL_THEME_ORDER.map((id) => (
+            <option key={id} value={id}>
+              {`Tema: ${PANEL_THEME_META[id].label}`}
+            </option>
+          ))}
         </select>
 
         <select

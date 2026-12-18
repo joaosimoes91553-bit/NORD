@@ -49,7 +49,11 @@ import { SplitRouterPanel } from './components/SplitRouterPanel';
 import { ChannelBanksPanel } from './components/ChannelBanksPanel';
 import { SavePresetModal } from './components/SavePresetModal';
 import { ParsedInstrumentPreset } from './audio/sampleFormats';
-import { ButtonStyleMode, PanelColorTheme } from './utils/nordThemePlate';
+import {
+  ButtonStyleMode,
+  PanelColorTheme,
+  isValidPanelColorTheme,
+} from './utils/nordThemePlate';
 import {
   AudioDiagnostics,
   AudioSettings,
@@ -160,7 +164,23 @@ export default function App() {
   const [viewPreset, setViewPreset] = useState<PanelViewPreset>('complete');
   const [bayFocus, setBayFocus] = useState<BayFocusMode>('fit');
   const [buttonStyle, setButtonStyle] = useState<ButtonStyleMode>('nord');
-  const [panelTheme, setPanelTheme] = useState<PanelColorTheme>('nord-red');
+  const [panelTheme, setPanelTheme] = useState<PanelColorTheme>(() => {
+    try {
+      const saved = localStorage.getItem('en_stage_iv_panel_theme');
+      if (isValidPanelColorTheme(saved)) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'nord-red';
+  });
+  const handleChangePanelTheme = useCallback((next: PanelColorTheme) => {
+    setPanelTheme(next);
+    try {
+      localStorage.setItem('en_stage_iv_panel_theme', next);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
   const [showKeybed, setShowKeybed] = useState(false);
   const [showPresetGrid, setShowPresetGrid] = useState(() =>
     typeof window === 'undefined' ? true : window.innerHeight >= 580 && window.innerWidth >= 768
@@ -770,29 +790,26 @@ export default function App() {
       org_pno_prg: 'ORGAN + PIANO + PROGRAM',
       syn_fx: 'SYNTH + LAYER EFFECT',
     };
+    const prev = bayFocusRef.current;
+    let next: BayFocusMode;
+    if (prev === 'fit') {
+      next = dir > 0 ? order[0] : order[order.length - 1];
+    } else {
+      const idx = order.indexOf(prev);
+      next = order[(idx + dir + order.length) % order.length];
+    }
     setViewPreset((vp) => (vp === 'stacked_keys' ? 'complete' : vp));
     setZoomScale(1.0);
-    setBayFocus((prev) => {
-      let next: BayFocusMode;
-      if (prev === 'fit') {
-        next = dir > 0 ? order[0] : order[order.length - 1];
-      } else {
-        const idx = order.indexOf(prev);
-        next = order[(idx + dir + order.length) % order.length];
-      }
-      setParamHint(`MÓDULO: ${labels[next]}`);
-      return next;
-    });
+    setBayFocus(next);
+    setParamHint(`MÓDULO: ${labels[next]}`);
   }, []);
 
   const toggleFullPanelView = useCallback(() => {
+    const next: BayFocusMode = bayFocusRef.current === 'fit' ? 'org' : 'fit';
     setZoomScale(1.0);
     setViewPreset('complete');
-    setBayFocus((prev) => {
-      const next: BayFocusMode = prev === 'fit' ? 'org' : 'fit';
-      setParamHint(next === 'fit' ? 'VISÃO: PANEL COMPLETO' : 'MÓDULO: ORGAN');
-      return next;
-    });
+    setBayFocus(next);
+    setParamHint(next === 'fit' ? 'VISÃO: PANEL COMPLETO' : 'MÓDULO: ORGAN');
   }, []);
 
   const midiStateRef = useRef({
@@ -1419,56 +1436,54 @@ export default function App() {
       section: K,
       patch: Partial<FxRackParams[K]>
     ) => {
-      setProgram((prev) => {
-        const nextLayerFx: Record<LayerId, FxRackParams> = {} as Record<LayerId, FxRackParams>;
+      const prev = programRef.current;
+      const nextLayerFx: Record<LayerId, FxRackParams> = {} as Record<LayerId, FxRackParams>;
+      ALL_LAYER_IDS.forEach((lid) => {
+        nextLayerFx[lid] = cloneFxRack(getLayerFx(prev, lid));
+      });
+
+      let next: StageProgram;
+      if (section === 'reverb') {
+        const currentReverb = nextLayerFx[layerId].reverb;
+        const updatedReverb = {
+          ...currentReverb,
+          ...(patch as Partial<FxRackParams['reverb']>),
+        };
         ALL_LAYER_IDS.forEach((lid) => {
-          nextLayerFx[lid] = cloneFxRack(getLayerFx(prev, lid));
+          nextLayerFx[lid] = {
+            ...nextLayerFx[lid],
+            reverb: { ...updatedReverb },
+          };
         });
-
-        if (section === 'reverb') {
-          const currentReverb = nextLayerFx[layerId].reverb;
-          const updatedReverb = {
-            ...currentReverb,
-            ...(patch as Partial<FxRackParams['reverb']>),
+        next = {
+          ...prev,
+          layerFx: nextLayerFx,
+          fx: {
+            ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
+            reverb: { ...updatedReverb },
+          },
+        };
+      } else if (section === 'comp') {
+        const currentComp = nextLayerFx[layerId].comp ?? { enabled: false, amount: 0, fast: false };
+        const updatedComp = {
+          ...currentComp,
+          ...(patch as Partial<NonNullable<FxRackParams['comp']>>),
+        };
+        ALL_LAYER_IDS.forEach((lid) => {
+          nextLayerFx[lid] = {
+            ...nextLayerFx[lid],
+            comp: { ...updatedComp },
           };
-          ALL_LAYER_IDS.forEach((lid) => {
-            nextLayerFx[lid] = {
-              ...nextLayerFx[lid],
-              reverb: { ...updatedReverb },
-            };
-          });
-          return {
-            ...prev,
-            layerFx: nextLayerFx,
-            fx: {
-              ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
-              reverb: { ...updatedReverb },
-            },
-          };
-        }
-
-        if (section === 'comp') {
-          const currentComp = nextLayerFx[layerId].comp ?? { enabled: false, amount: 0, fast: false };
-          const updatedComp = {
-            ...currentComp,
-            ...(patch as Partial<NonNullable<FxRackParams['comp']>>),
-          };
-          ALL_LAYER_IDS.forEach((lid) => {
-            nextLayerFx[lid] = {
-              ...nextLayerFx[lid],
-              comp: { ...updatedComp },
-            };
-          });
-          return {
-            ...prev,
-            layerFx: nextLayerFx,
-            fx: {
-              ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
-              comp: { ...updatedComp },
-            },
-          };
-        }
-
+        });
+        next = {
+          ...prev,
+          layerFx: nextLayerFx,
+          fx: {
+            ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
+            comp: { ...updatedComp },
+          },
+        };
+      } else {
         const targetRack = nextLayerFx[layerId];
         const currentSection = targetRack[section] as Record<string, unknown> | undefined;
         const patchObj = patch as Record<string, unknown>;
@@ -1481,12 +1496,17 @@ export default function App() {
           masterEnabled: patchObj.enabled === true ? true : targetRack.masterEnabled,
           [section]: updatedSection,
         };
-        return {
+        next = {
           ...prev,
           layerFx: nextLayerFx,
           fx: layerId === fxFocusLayerRef.current ? cloneFxRack(nextLayerFx[layerId]) : prev.fx,
         };
-      });
+      }
+
+      // Push directly to audio engine with zero React render delay so FX OFF->ON feels instantaneous
+      programRef.current = next;
+      engineRef.current?.updateProgram(next);
+      setProgram(next);
     },
     []
   );
@@ -1821,7 +1841,7 @@ export default function App() {
         onSelectBayFocus={handleSelectBayFocus}
         onStepModule={stepModuleFocus}
         onChangeButtonStyle={setButtonStyle}
-        onChangePanelTheme={setPanelTheme}
+        onChangePanelTheme={handleChangePanelTheme}
         onChangeZoom={setZoomScale}
       />
 
@@ -2291,7 +2311,7 @@ export default function App() {
                   onResetDefaultMappings={() => {
                     setMidiMappings(DEFAULT_MIDI_MAPPINGS);
                     persistMidiMappings(DEFAULT_MIDI_MAPPINGS);
-                    setParamHint('Mapeamento MIDI restaurado para padrão Nord Stage 4');
+                    setParamHint('Mapeamento MIDI restaurado para padrão EN Stage IV');
                   }}
                   onClearAllMappings={() => {
                     setMidiMappings([]);

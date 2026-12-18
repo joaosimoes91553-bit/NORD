@@ -1,6 +1,6 @@
 {
   "appId": "com.nordstage4.workstation",
-  "productName": "Nord Stage 4",
+  "productName": "EN Stage IV",
   "npmRebuild": false,
   "extraMetadata": {
     "main": "electron/main.cjs"
@@ -36,18 +36,18 @@
     ]
   },
   "nsis": {
-    "artifactName": "NordStage4-Windows10+-Setup-${arch}.${ext}",
+    "artifactName": "ENStageIV-Windows10+-Setup-${arch}.${ext}",
     "oneClick": false,
     "perMachine": false,
     "allowElevation": false,
     "allowToChangeInstallationDirectory": false,
     "runAfterFinish": true,
-    "shortcutName": "Nord Stage 4",
+    "shortcutName": "EN Stage IV",
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true
   },
   "portable": {
-    "artifactName": "NordStage4-Windows10+-Portable-${arch}.${ext}"
+    "artifactName": "ENStageIV-Windows10+-Portable-${arch}.${ext}"
   },
   "afterSign": "scripts/mac-adhoc-sign.cjs",
   "mac": {
@@ -68,17 +68,17 @@
     ]
   },
   "dmg": {
-    "artifactName": "NordStage4-macOS-Universal.${ext}"
+    "artifactName": "ENStageIV-macOS-Universal.${ext}"
   },
   "linux": {
     "category": "Audio;AudioVideo;Music;",
     "icon": "electron/icon.png",
-    "executableName": "nord-stage-4",
+    "executableName": "en-stage-iv",
     "executableArgs": ["--no-sandbox"],
     "desktop": {
       "entry": {
-        "Name": "Nord Stage 4",
-        "Comment": "Nord Stage 4 Workstation",
+        "Name": "EN Stage IV",
+        "Comment": "EN Stage IV Workstation",
         "Categories": "Audio;AudioVideo;Music;"
       }
     },
@@ -92,6 +92,6 @@
         "arch": ["x64"]
       }
     ],
-    "artifactName": "NordStage4-Linux-${arch}.${ext}"
+    "artifactName": "ENStageIV-Linux-${arch}.${ext}"
   }
 }

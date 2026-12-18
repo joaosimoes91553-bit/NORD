@@ -166,7 +166,7 @@ function createWindow() {
     height: 820,
     minWidth: 1024,
     minHeight: 600,
-    title: 'Nord Stage 4',
+    title: 'EN Stage IV',
     ...(fs.existsSync(windowIconPath) ? { icon: windowIconPath } : {}),
     backgroundColor: '#0D0F13',
     autoHideMenuBar: true,

@@ -6,7 +6,7 @@ export const NPNO_OVERLAP = 64;
 export const MAX_ORDER = 4;
 export const NPNO_LADDER_UNITY = 0x00800000;
 export const NPNO_DECAY_PER_UNIT = 0.024;
-export const MAX_SAMPLE_LIBRARY_BYTES = 1610612736; // 1.5 GB real
+export const MAX_SAMPLE_LIBRARY_BYTES = 600 * 1024 * 1024; // 600 MB real
 
 export const NPNO_ANCHOR_MIDI_NOTES = [36, 48, 60, 72, 84] as const;
 
@@ -74,7 +74,233 @@ export interface CachedRegion {
 
 const IS_MOBILE_NPNO =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const MAX_DECODED_NPNO_STROKES = IS_MOBILE_NPNO ? 120 : 200;
+const MAX_DECODED_NPNO_STROKES = IS_MOBILE_NPNO ? 88 : 200;
+const MAX_DECODED_NPNO_BYTES = IS_MOBILE_NPNO ? 80 * 1024 * 1024 : 256 * 1024 * 1024;
+
+let lastUserPlayMs = 0;
+
+/** Notify decoder that user is actively playing notes so background warming yields CPU cleanly. */
+export function markNpnoUserPlaying(): void {
+  lastUserPlayMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function isUserActivelyPlaying(): boolean {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return lastUserPlayMs > 0 && now - lastUserPlayMs < 420;
+}
+
+// Inline Blob Web Worker for off-main-thread .npno predictive PCM decoding (zero Vite/bundler config required)
+interface WorkerDecodeResult {
+  channels: 1 | 2;
+  frames: number;
+  pcmLeft: ArrayBuffer;
+  pcmRight?: ArrayBuffer;
+}
+
+const NPNO_WORKER_CODE = `
+const NPNO_BLOCK_WORDS = 511;
+const NPNO_OVERLAP = 64;
+const MAX_ORDER = 4;
+let scratchLen = 0;
+let scratch0 = new Int32Array(0);
+let scratch1 = new Int32Array(0);
+function getScratch(n) {
+  if (n > scratchLen) {
+    scratchLen = n;
+    scratch0 = new Int32Array(n);
+    scratch1 = new Int32Array(n);
+  }
+  return [scratch0, scratch1];
+}
+function be16(bytes, off) {
+  return ((bytes[off] << 8) | bytes[off + 1]) >>> 0;
+}
+self.onmessage = function(e) {
+  const msg = e.data;
+  const id = msg.id;
+  try {
+    const fileBytes = new Uint8Array(msg.slice);
+    const channels = msg.channels;
+    const totalFrames = msg.frames;
+    const blocks = msg.blocks;
+    const baseOffset = msg.baseOffset;
+    const seeds0 = msg.seed0;
+    const seeds1 = msg.seed1;
+    const pcmLeft = new Float32Array(totalFrames);
+    const pcmRight = channels === 2 ? new Float32Array(totalFrames) : null;
+    if (totalFrames > 0 && blocks > 0) {
+      const blockBytes = NPNO_BLOCK_WORDS * 2 * channels;
+      const h0 = new Int32Array([seeds0[3], seeds0[2], seeds0[1], seeds0[0]]);
+      const h1 = new Int32Array([seeds1[3], seeds1[2], seeds1[1], seeds1[0]]);
+      const histories = [h0, h1];
+      const maxBlockFrames = 8 * (blockBytes - 2) + 8;
+      const blockBuf = getScratch(maxBlockFrames);
+      let emitted = 0;
+      for (let b = 0; b < blocks && emitted < totalFrames; b++) {
+        const rawOffset = baseOffset + b * blockBytes;
+        if (rawOffset < 0 || rawOffset + 2 > fileBytes.length) break;
+        const headerWord = be16(fileBytes, rawOffset);
+        const width = Math.max(1, Math.min(16, headerWord & 0x1f));
+        const order = Math.min(MAX_ORDER, (headerWord >> 5) & 0x7);
+        const blockFrames = Math.floor((8 * (blockBytes - 2)) / (width * channels));
+        const owned = Math.max(0, blockFrames - NPNO_OVERLAP);
+        if (owned <= 0) break;
+        const blockLimit = Math.min(fileBytes.length, rawOffset + blockBytes);
+        let bytePos = rawOffset + 2;
+        let bitBuf = 0;
+        let bitsInBuf = 0;
+        const widthMask = (1 << width) - 1;
+        const signBit = 1 << (width - 1);
+        const signSub = 1 << width;
+        for (let f = 0; f < blockFrames; f++) {
+          for (let c = 0; c < channels; c++) {
+            while (bitsInBuf < width) {
+              const nextWord = bytePos + 1 < blockLimit ? be16(fileBytes, bytePos) : 0;
+              bytePos += 2;
+              bitBuf = (bitBuf | (nextWord << bitsInBuf)) >>> 0;
+              bitsInBuf += 16;
+            }
+            const u = (bitBuf & widthMask) >>> 0;
+            bitBuf >>>= width;
+            bitsInBuf -= width;
+            const residual = (u & signBit) !== 0 ? u - signSub : u;
+            const h = histories[c];
+            let pred = 0;
+            if (order === 1) pred = h[0];
+            else if (order === 2) pred = 2 * h[0] - h[1];
+            else if (order === 3) pred = 3 * h[0] - 3 * h[1] + h[2];
+            else if (order === 4) pred = 4 * h[0] - 6 * h[1] + 4 * h[2] - h[3];
+            const sample = pred + residual;
+            h[3] = h[2]; h[2] = h[1]; h[1] = h[0]; h[0] = sample;
+            blockBuf[c][f] = sample;
+          }
+        }
+        for (let c = 0; c < channels; c++) {
+          const h = histories[c];
+          const bb = blockBuf[c];
+          for (let j = 0; j < 4; j++) {
+            const idx = owned - 1 - j;
+            h[j] = idx >= 0 ? bb[idx] : 0;
+          }
+        }
+        const toEmit = Math.min(owned, totalFrames - emitted);
+        const b0 = blockBuf[0];
+        if (pcmRight) {
+          const b1 = blockBuf[1];
+          for (let f = 0; f < toEmit; f++) {
+            const sL = b0[f];
+            pcmLeft[emitted + f] = (sL < -32768 ? -32768 : sL > 32767 ? 32767 : sL) / 32768;
+            const sR = b1[f];
+            pcmRight[emitted + f] = (sR < -32768 ? -32768 : sR > 32767 ? 32767 : sR) / 32768;
+          }
+        } else {
+          for (let f = 0; f < toEmit; f++) {
+            const sL = b0[f];
+            pcmLeft[emitted + f] = (sL < -32768 ? -32768 : sL > 32767 ? 32767 : sL) / 32768;
+          }
+        }
+        emitted += toEmit;
+      }
+    }
+    const transfers = [pcmLeft.buffer];
+    const res = { channels, frames: totalFrames, pcmLeft: pcmLeft.buffer };
+    if (pcmRight) {
+      res.pcmRight = pcmRight.buffer;
+      transfers.push(pcmRight.buffer);
+    }
+    self.postMessage({ id, ok: true, result: res }, transfers);
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: err && err.message ? err.message : 'Decode error' });
+  }
+};
+`;
+
+let npnoWorker: Worker | null = null;
+let npnoWorkerDisabled = false;
+let npnoWorkerSeq = 1;
+const npnoWorkerPending = new Map<
+  number,
+  { resolve: (r: WorkerDecodeResult) => void; reject: (e: Error) => void }
+>();
+
+function getNpnoWorker(): Worker | null {
+  if (npnoWorkerDisabled || typeof Worker === 'undefined' || typeof Blob === 'undefined') {
+    return null;
+  }
+  if (npnoWorker) return npnoWorker;
+  try {
+    const blob = new Blob([NPNO_WORKER_CODE], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    const w = new Worker(url);
+    URL.revokeObjectURL(url);
+    w.onmessage = (ev: MessageEvent<{ id: number; ok: boolean; result?: WorkerDecodeResult; error?: string }>) => {
+      const entry = npnoWorkerPending.get(ev.data.id);
+      if (!entry) return;
+      npnoWorkerPending.delete(ev.data.id);
+      if (ev.data.ok && ev.data.result) entry.resolve(ev.data.result);
+      else entry.reject(new Error(ev.data.error || 'NPNO worker decode failed'));
+    };
+    w.onerror = () => {
+      npnoWorkerDisabled = true;
+      npnoWorkerPending.forEach((p) => p.reject(new Error('NPNO worker unavailable')));
+      npnoWorkerPending.clear();
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+      npnoWorker = null;
+    };
+    npnoWorker = w;
+    return w;
+  } catch {
+    npnoWorkerDisabled = true;
+    return null;
+  }
+}
+
+async function decodeNpnoSliceOffThread(
+  slice: Uint8Array,
+  index: NpnoIndex,
+  stroke: NpnoStrokeMeta,
+  sliceBaseOffset: number
+): Promise<NpnoDecodedPcm> {
+  const worker = getNpnoWorker();
+  if (!worker) {
+    return decodeNpnoStroke(slice, index, stroke.strokeIndex, sliceBaseOffset);
+  }
+  const copy = new Uint8Array(slice.byteLength);
+  copy.set(slice);
+  const id = npnoWorkerSeq++;
+  const baseOffset = index.bodyStart + stroke.audioOffsetInBody - sliceBaseOffset;
+  try {
+    const result = await new Promise<WorkerDecodeResult>((resolve, reject) => {
+      npnoWorkerPending.set(id, { resolve, reject });
+      worker.postMessage(
+        {
+          id,
+          slice: copy.buffer,
+          channels: index.channels,
+          frames: stroke.frames,
+          blocks: stroke.blocks,
+          baseOffset,
+          seed0: [stroke.seeds[0][0], stroke.seeds[0][1], stroke.seeds[0][2], stroke.seeds[0][3]],
+          seed1: [stroke.seeds[1][0], stroke.seeds[1][1], stroke.seeds[1][2], stroke.seeds[1][3]],
+        },
+        [copy.buffer]
+      );
+    });
+    return {
+      channels: result.channels,
+      sampleRate: NORD_SAMPLE_RATE,
+      frames: result.frames,
+      pcmLeft: new Float32Array(result.pcmLeft),
+      pcmRight: result.pcmRight ? new Float32Array(result.pcmRight) : undefined,
+    };
+  } catch {
+    return decodeNpnoStroke(slice, index, stroke.strokeIndex, sliceBaseOffset);
+  }
+}
 
 let scratchBlockLen = 0;
 let scratchBlock0 = new Int32Array(0);
@@ -96,6 +322,7 @@ export interface NpnoRuntimeBank {
   isStreamed: boolean;
   index: NpnoIndex;
   decodedStrokes: Map<number, CachedRegion>;
+  decodedBytesTotal?: number;
   pendingDecodes?: Map<number, Promise<CachedRegion>>;
   warmScheduled?: boolean;
   prefetchQueue?: number[];
@@ -618,18 +845,43 @@ export async function createStreamedNpnoRuntimeBank(file: File): Promise<NpnoRun
   };
 }
 
+function estimateRegionBytes(region: CachedRegion): number {
+  if (region.buffer) {
+    return Math.max(4096, region.buffer.length * region.buffer.numberOfChannels * 4);
+  }
+  if (region.pcm) {
+    return Math.max(4096, region.pcm.frames * region.pcm.channels * 4);
+  }
+  return 0;
+}
+
 function storeDecodedStrokeRegion(
   bank: NpnoRuntimeBank,
   strokeIndex: number,
   region: CachedRegion
 ) {
+  const prev = bank.decodedStrokes.get(strokeIndex);
+  let total = bank.decodedBytesTotal ?? 0;
+  if (prev) {
+    total = Math.max(0, total - estimateRegionBytes(prev));
+    bank.decodedStrokes.delete(strokeIndex);
+  }
   bank.decodedStrokes.set(strokeIndex, region);
-  if (bank.decodedStrokes.size > MAX_DECODED_NPNO_STROKES) {
+  total += estimateRegionBytes(region);
+
+  while (
+    (bank.decodedStrokes.size > MAX_DECODED_NPNO_STROKES || total > MAX_DECODED_NPNO_BYTES) &&
+    bank.decodedStrokes.size > 10
+  ) {
     const oldestKey = bank.decodedStrokes.keys().next().value;
-    if (oldestKey !== undefined) {
-      bank.decodedStrokes.delete(oldestKey);
+    if (oldestKey === undefined) break;
+    const oldestVal = bank.decodedStrokes.get(oldestKey);
+    bank.decodedStrokes.delete(oldestKey);
+    if (oldestVal) {
+      total = Math.max(0, total - estimateRegionBytes(oldestVal));
     }
   }
+  bank.decodedBytesTotal = total;
 }
 
 export function getCachedNpnoStroke(
@@ -676,12 +928,12 @@ export async function getOrDecodeNpnoStrokeAsync(
   strokeIndex: number,
   ctx?: BaseAudioContext | null
 ): Promise<CachedRegion | null> {
-  const syncRes = getOrDecodeNpnoStroke(bank, strokeIndex, ctx);
-  if (syncRes) return syncRes;
+  const cached = getCachedNpnoStroke(bank, strokeIndex, ctx);
+  if (cached && (cached.buffer || cached.pcm)) return cached;
 
-  if (!bank.sourceFile) return null;
   const stroke = bank.index.strokes[strokeIndex];
   if (!stroke) return null;
+  if (!bank.fileBytes && !bank.sourceFile) return null;
 
   if (!bank.pendingDecodes) {
     bank.pendingDecodes = new Map();
@@ -693,9 +945,16 @@ export async function getOrDecodeNpnoStrokeAsync(
     const blockBytes = NPNO_BLOCK_WORDS * 2 * bank.index.channels;
     const startOff = bank.index.bodyStart + stroke.audioOffsetInBody;
     const byteLen = Math.max(blockBytes, stroke.blocks * blockBytes);
-    const endOff = Math.min(bank.fileSizeBytes, startOff + byteLen);
-    const slice = await readFileSlice(bank.sourceFile!, startOff, endOff);
-    const pcm = decodeNpnoStroke(slice, bank.index, strokeIndex, startOff);
+    let pcm: NpnoDecodedPcm;
+    if (bank.fileBytes) {
+      const endOff = Math.min(bank.fileBytes.length, startOff + byteLen);
+      const slice = bank.fileBytes.subarray(startOff, endOff);
+      pcm = await decodeNpnoSliceOffThread(slice, bank.index, stroke, startOff);
+    } else {
+      const endOff = Math.min(bank.fileSizeBytes, startOff + byteLen);
+      const slice = await readFileSlice(bank.sourceFile!, startOff, endOff);
+      pcm = await decodeNpnoSliceOffThread(slice, bank.index, stroke, startOff);
+    }
     const buffer = ctx ? createAudioBufferFromNpnoPcm(ctx, pcm) : null;
     const region: CachedRegion = {
       strokeIndex,
@@ -752,12 +1011,12 @@ export function findNearestCachedNpnoStroke(
     if (sameRoot) return sameRoot;
   }
 
-  // Search nearby covered roots within +/- 5 semitones so fast touch glissandos never stall or go silent
+  // Search nearby covered roots within +/- 7 semitones so fast touch glissandos never stall or go silent
   let bestNearbyRoot: number | null = null;
   let bestRootDist = Infinity;
   for (const r of bank.index.coveredRoots) {
     const d = Math.abs(r - clampedMidi);
-    if (d <= 5 && d < bestRootDist) {
+    if (d <= 7 && d < bestRootDist) {
       const candidate = tryRoot(r);
       if (candidate) {
         bestRootDist = d;
@@ -780,8 +1039,13 @@ export function enqueuePriorityNpnoDecode(
   if (bank.decodedStrokes.has(strokeIndex) || bank.pendingDecodes?.has(strokeIndex)) return;
   if (!bank.fileBytes && (!bank.isStreamed || !bank.sourceFile)) return;
   if (!bank.priorityQueue) bank.priorityQueue = [];
-  if (bank.priorityQueue.includes(strokeIndex)) return;
-  if (bank.priorityQueue.length >= 6) {
+  const existingIdx = bank.priorityQueue.indexOf(strokeIndex);
+  if (existingIdx >= 0) {
+    // Move to most-recent end so active notes decode first
+    bank.priorityQueue.splice(existingIdx, 1);
+  }
+  const maxQ = IS_MOBILE_NPNO ? 4 : 6;
+  while (bank.priorityQueue.length >= maxQ) {
     bank.priorityQueue.shift();
   }
   bank.priorityQueue.push(strokeIndex);
@@ -789,25 +1053,17 @@ export function enqueuePriorityNpnoDecode(
 
   bank.priorityRunning = true;
   const step = () => {
-    const nextIdx = bank.priorityQueue?.shift();
+    // Pop LIFO so the finger's latest key decodes first during rapid glissando
+    const nextIdx = bank.priorityQueue?.pop();
     if (nextIdx === undefined) {
       bank.priorityRunning = false;
       return;
     }
-    if (bank.fileBytes) {
-      try {
-        getOrDecodeNpnoStroke(bank, nextIdx, ctx);
-      } catch {
-        // ignore decode error
-      }
-      setTimeout(step, 4);
-    } else {
-      void getOrDecodeNpnoStrokeAsync(bank, nextIdx, ctx)
-        .catch(() => null)
-        .finally(() => {
-          setTimeout(step, 8);
-        });
-    }
+    void getOrDecodeNpnoStrokeAsync(bank, nextIdx, ctx)
+      .catch(() => null)
+      .finally(() => {
+        setTimeout(step, IS_MOBILE_NPNO ? 6 : 4);
+      });
   };
   setTimeout(step, 0);
 }
@@ -882,36 +1138,32 @@ export function scheduleNpnoBackgroundWarm(
   let cursor = 0;
   const tick = () => {
     if (cursor >= queue.length) return;
-    const strokeIndex = queue[cursor++];
-    if (bank.fileBytes) {
-      try {
-        getOrDecodeNpnoStroke(bank, strokeIndex, ctx);
-      } catch {
-        // ignore background warm failure
-      }
-      setTimeout(tick, IS_MOBILE_NPNO ? 16 : 12);
-    } else if (bank.sourceFile) {
-      void getOrDecodeNpnoStrokeAsync(bank, strokeIndex, ctx)
-        .catch(() => null)
-        .finally(() => {
-          setTimeout(tick, 32);
-        });
+    // Pause background warming while the user is actively playing notes/glissando
+    if (isUserActivelyPlaying()) {
+      setTimeout(tick, 180);
+      return;
     }
+    const strokeIndex = queue[cursor++];
+    void getOrDecodeNpnoStrokeAsync(bank, strokeIndex, ctx)
+      .catch(() => null)
+      .finally(() => {
+        setTimeout(tick, IS_MOBILE_NPNO ? 45 : 18);
+      });
   };
-  setTimeout(tick, 60);
+  setTimeout(tick, IS_MOBILE_NPNO ? 120 : 60);
 }
 
 export function prewarmNpnoAnchorStrokes(
   bank: NpnoRuntimeBank,
   ctx?: BaseAudioContext | null
 ): number {
-  if (!bank.fileBytes) {
+  if (!bank.fileBytes || IS_MOBILE_NPNO) {
     void prewarmNpnoAnchorStrokesAsync(bank, ctx);
     return 0;
   }
   const seen = new Set<number>();
-  const anchors = IS_MOBILE_NPNO ? [60, 72] : NPNO_ANCHOR_MIDI_NOTES;
-  const velocities = IS_MOBILE_NPNO ? [88] : [64, 100, 127];
+  const anchors = NPNO_ANCHOR_MIDI_NOTES;
+  const velocities = [64, 100, 127];
   let count = 0;
   for (const anchorMidi of anchors) {
     for (const vel of velocities) {

@@ -14,7 +14,7 @@ exports.default = async function macAdhocSign(context) {
     return;
   }
 
-  const productFilename = context.packager?.appInfo?.productFilename || 'Nord Stage 4';
+  const productFilename = context.packager?.appInfo?.productFilename || 'EN Stage IV';
   const appPath = path.join(context.appOutDir, `${productFilename}.app`);
   if (!fs.existsSync(appPath)) {
     return;

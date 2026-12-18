@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Nord Stage 4 - Build Android APK (Celulares e Tablets 3GB+ RAM) ==="
+echo "=== EN Stage IV - Build Android APK (Celulares e Tablets 3GB+ RAM) ==="
 
 if ! command -v node >/dev/null 2>&1; then
   echo "[ERRO] Node.js nao encontrado. Instale o Node.js LTS em https://nodejs.org/"
@@ -31,7 +31,7 @@ node scripts/patch-android-native.mjs
 echo "[5/5] Gerando APK..."
 (cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon)
 mkdir -p release
-cp android/app/build/outputs/apk/debug/app-debug.apk release/NordStage4-Android.apk
+cp android/app/build/outputs/apk/debug/app-debug.apk release/ENStageIV-Android.apk
 
 echo ""
-echo "[OK] APK gerado em: release/NordStage4-Android.apk"
+echo "[OK] APK gerado em: release/ENStageIV-Android.apk"

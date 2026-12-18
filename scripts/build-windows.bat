@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Nord Stage 4 - Build Executavel Windows 10+ (.exe) com MIDI Nativo
+title EN Stage IV - Build Executavel Windows 10+ (.exe) com MIDI Nativo
 
 where node >nul 2>nul
 if errorlevel 1 (
@@ -27,8 +27,8 @@ if errorlevel 1 goto :error
 
 echo.
 echo [OK] Executaveis Windows 10+ com MIDI Nativo (WinMM) e ASIO4ALL gerados em "release\":
-echo   - NordStage4-Windows10+-Setup-x64.exe
-echo   - NordStage4-Windows10+-Portable-x64.exe
+echo   - ENStageIV-Windows10+-Setup-x64.exe
+echo   - ENStageIV-Windows10+-Portable-x64.exe
 echo.
 if exist release explorer release
 pause

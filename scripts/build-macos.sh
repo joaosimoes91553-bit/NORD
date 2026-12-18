@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Nord Stage 4 - Build Universal macOS (.dmg / .zip) com CoreMIDI Nativo ==="
+echo "=== EN Stage IV - Build Universal macOS (.dmg / .zip) com CoreMIDI Nativo ==="
 
 if ! command -v node >/dev/null 2>&1; then
   echo "[ERRO] Node.js nao encontrado. Instale o Node.js LTS em https://nodejs.org/"

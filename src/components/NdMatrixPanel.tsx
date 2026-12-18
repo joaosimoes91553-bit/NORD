@@ -23,7 +23,11 @@ import {
 } from '../types/synth';
 import { StageAudioEngine } from '../audio/StageAudioEngine';
 import { ParsedInstrumentPreset } from '../audio/sampleFormats';
-import { ButtonStyleMode, PanelColorTheme } from '../utils/nordThemePlate';
+import {
+  ButtonStyleMode,
+  PANEL_THEME_META,
+  PanelColorTheme,
+} from '../utils/nordThemePlate';
 import { PanelViewPreset } from './BottomBar';
 import { MIDI_CONTROL_BY_ID, MidiControlBehavior, MidiMapping } from '../types/midiAudio';
 import { MidiContextMenu, buildDefaultBehaviorForControl } from './MidiContextMenu';
@@ -119,6 +123,23 @@ const SORTED_DRAWBAR_LADDERS = LAYOUT.drawbar_ladders.map((rawSegs) =>
   [...rawSegs].sort((a, b) => a.y + a.h * 0.5 - (a.y + a.h * 0.5))
 );
 
+// Precomputed O(log N) / O(1) keybed lookup structures for ultra-low-latency mobile touch glissando
+const BLACK_KEYS_SORTED: BakedKey[] = LAYOUT.keys
+  .filter((k) => k.black)
+  .sort((a, b) => a.x - b.x);
+const WHITE_KEYS_SORTED: BakedKey[] = LAYOUT.keys
+  .filter((k) => !k.black)
+  .sort((a, b) => a.x - b.x);
+const KEY_BY_MIDI = new Map<number, BakedKey>();
+const WHITE_OVERLAPPING_BLACKS = new Map<number, BakedKey[]>();
+LAYOUT.keys.forEach((k) => KEY_BY_MIDI.set(k.midi, k));
+WHITE_KEYS_SORTED.forEach((w) => {
+  const overlapping = BLACK_KEYS_SORTED.filter(
+    (b) => b.x < w.x + w.w && b.x + b.w > w.x && b.y < w.y + w.h && b.y + b.h > w.y
+  );
+  if (overlapping.length > 0) WHITE_OVERLAPPING_BLACKS.set(w.midi, overlapping);
+});
+
 const CHASSIS_W = LAYOUT.chassis_px.width; // 2632
 const CHASSIS_H = LAYOUT.chassis_px.height; // 650
 
@@ -139,12 +160,8 @@ const KEY_SRC_H = CHASSIS_H - DECK_BOTTOM_PX; // 245
 const KEY_H = 152;
 const STACK_H = KEY_TOP + KEY_H; // 955
 
-const RUNTIME_ASSET_BUST = 'v3';
-const PLATE_RED_URL = `/assets/baked/nord_red_panel.png?v=${RUNTIME_ASSET_BUST}`;
-const PLATE_RED_1X_URL = `/assets/baked/nord_red_panel_1x.webp?v=${RUNTIME_ASSET_BUST}`;
+const RUNTIME_ASSET_BUST = 'v4';
 const FLANK_RED_TEXTURE_URL = '/assets/aistudio/Nord_Stage_6_-_Name-Nord_Stage_6_de770c86.PNG';
-const PLATE_SLATE_URL = `/assets/baked/panel_plate_slate.png?v=${RUNTIME_ASSET_BUST}`;
-const PLATE_SLATE_1X_URL = `/assets/baked/panel_plate_slate_1x.webp?v=${RUNTIME_ASSET_BUST}`;
 const SPRITES_NORD_URL = `/assets/baked/panel_sprites_nord.png?v=${RUNTIME_ASSET_BUST}`;
 const SPRITES_SLATE_URL = `/assets/baked/panel_sprites_2x.png?v=${RUNTIME_ASSET_BUST}`;
 
@@ -510,16 +527,34 @@ const KeybedOverlaysLayer = React.memo<KeybedOverlaysLayerProps>(
   }) => {
     const [liveNotes, setLiveNotes] = useState<Set<number>>(() => activeNotes ?? EMPTY_NOTES);
 
+    const setNotesIfChanged = (notes: Set<number>) => {
+      setLiveNotes((prev) => {
+        if (prev === notes) return prev;
+        if (prev.size === 0 && notes.size === 0) return prev;
+        if (prev.size === notes.size) {
+          let same = true;
+          for (const n of notes) {
+            if (!prev.has(n)) {
+              same = false;
+              break;
+            }
+          }
+          if (same) return prev;
+        }
+        return notes;
+      });
+    };
+
     useEffect(() => {
       if (activeNotes) {
-        setLiveNotes(activeNotes);
+        setNotesIfChanged(activeNotes);
       }
     }, [activeNotes]);
 
     useEffect(() => {
       if (!subscribeActiveNotes) return;
       return subscribeActiveNotes((notes) => {
-        setLiveNotes(notes);
+        setNotesIfChanged(notes);
         const ledEl = midiLedRef.current;
         if (ledEl) {
           const on = notes.size > 0;
@@ -534,20 +569,39 @@ const KeybedOverlaysLayer = React.memo<KeybedOverlaysLayerProps>(
       });
     }, [subscribeActiveNotes, midiLedRef, midiLedColorRef, accentHex, isLowMemOrTouch]);
 
-    const pressedWhiteKeys = useMemo(
-      () => (showKeysNow && liveNotes.size > 0 ? LAYOUT.keys.filter((k) => !k.black && liveNotes.has(k.midi)) : []),
-      [showKeysNow, liveNotes]
-    );
+    const pressedWhiteKeys = useMemo(() => {
+      if (!showKeysNow || liveNotes.size === 0) return [] as BakedKey[];
+      const out: BakedKey[] = [];
+      liveNotes.forEach((midi) => {
+        const k = KEY_BY_MIDI.get(midi);
+        if (k && !k.black) out.push(k);
+      });
+      return out;
+    }, [showKeysNow, liveNotes]);
 
     const overlappingBlackKeys = useMemo(() => {
-      if (!showKeysNow || liveNotes.size === 0) return [];
-      return LAYOUT.keys.filter((k) => {
-        if (!k.black) return false;
-        if (liveNotes.has(k.midi)) return true;
-        return pressedWhiteKeys.some(
-          (w) => k.x < w.x + w.w && k.x + k.w > w.x && k.y < w.y + w.h && k.y + k.h > w.y
-        );
+      if (!showKeysNow || liveNotes.size === 0) return [] as BakedKey[];
+      const seen = new Set<number>();
+      const out: BakedKey[] = [];
+      liveNotes.forEach((midi) => {
+        const k = KEY_BY_MIDI.get(midi);
+        if (k && k.black && !seen.has(k.midi)) {
+          seen.add(k.midi);
+          out.push(k);
+        }
       });
+      for (let i = 0; i < pressedWhiteKeys.length; i++) {
+        const list = WHITE_OVERLAPPING_BLACKS.get(pressedWhiteKeys[i].midi);
+        if (!list) continue;
+        for (let j = 0; j < list.length; j++) {
+          const bk = list[j];
+          if (!seen.has(bk.midi)) {
+            seen.add(bk.midi);
+            out.push(bk);
+          }
+        }
+      }
+      return out;
     }, [showKeysNow, liveNotes, pressedWhiteKeys]);
 
     if (!showKeysNow || (pressedWhiteKeys.length === 0 && overlappingBlackKeys.length === 0)) {
@@ -768,6 +822,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const midiLedRef = useRef<HTMLDivElement | null>(null);
   const midiLedColorRef = useRef<string>('#FF2D38');
   const keybedRectRef = useRef<DOMRect | null>(null);
+  const isKeybedDraggingRef = useRef(false);
 
   const [stageSize, setStageSize] = useState({ width: 1360, height: 680 });
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
@@ -864,14 +919,8 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const isNordStyle = buttonStyle === 'nord';
   const accentHex = isNordStyle ? '#FF2D38' : '#35E0E8';
   const greenHex = isNordStyle ? '#2CE67A' : '#3DE8A8';
-  const isNordRed = panelTheme === 'nord-red';
-  const activePlateUrl = isNordRed
-    ? isLowMemOrTouch
-      ? PLATE_RED_1X_URL
-      : PLATE_RED_URL
-    : isLowMemOrTouch
-      ? PLATE_SLATE_1X_URL
-      : PLATE_SLATE_URL;
+  const themeMeta = PANEL_THEME_META[panelTheme] ?? PANEL_THEME_META['nord-red'];
+  const activePlateUrl = isLowMemOrTouch ? themeMeta.plate1x : themeMeta.plate2x;
   const activeSpritesUrl = isNordStyle ? SPRITES_NORD_URL : SPRITES_SLATE_URL;
 
   useEffect(() => {
@@ -901,130 +950,156 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   );
 
   const [flankTileUrls, setFlankTileUrls] = useState<Partial<Record<PanelColorTheme, string>>>({});
+  const flankAttemptedRef = useRef<Set<PanelColorTheme>>(new Set());
 
   useEffect(() => {
-    if (!isIsolatedModule || isLowMemOrTouch || flankTileUrls[panelTheme]) return;
+    if (!isIsolatedModule || isLowMemOrTouch || flankAttemptedRef.current.has(panelTheme)) return;
+    flankAttemptedRef.current.add(panelTheme);
     let cancelled = false;
-    const img = new Image();
-    img.onload = () => {
-      if (cancelled) return;
-      if (panelTheme === 'nord-red') {
-        // Sample only the clean upper/left Nord textured red surface (excludes top-right UI icons & bottom-right logo)
-        const sx = 16;
-        const sy = 24;
-        const sw = Math.min(880, Math.max(200, img.naturalWidth - 220));
-        const sh = Math.min(380, Math.max(200, img.naturalHeight - 210));
-        const deckH = DECK_BOTTOM_PX - DECK_TOP_PX; // 393
-        const cw = sw * 2;
-        const canvas = document.createElement('canvas');
-        canvas.width = cw;
-        canvas.height = deckH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
 
-        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, deckH);
-        ctx.save();
-        ctx.translate(cw, 0);
-        ctx.scale(-1, 1);
-        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, deckH);
-        ctx.restore();
-
-        // Exact vertical RGB profile sampled from nord_red_panel.png bay borders so flank tone matches module 1:1
-        const stops: Array<[number, number, number, number]> = [
-          [12, 167, 47, 57],
-          [15, 166, 45, 55],
-          [25, 159, 37, 47],
-          [40, 157, 35, 45],
-          [100, 148, 31, 41],
-          [200, 146, 30.5, 41],
-          [300, 145, 30.5, 41],
-          [395, 141, 29, 38],
-          [405, 139, 29, 38],
-        ];
-        const targetAtY1x = (y1x: number): [number, number, number] => {
-          for (let i = 0; i < stops.length - 1; i++) {
-            const [y0, r0, g0, b0] = stops[i];
-            const [y1, r1, g1, b1] = stops[i + 1];
-            if (y1x <= y1 || i === stops.length - 2) {
-              const t = clamp((y1x - y0) / Math.max(1, y1 - y0), 0, 1);
-              return [r0 + (r1 - r0) * t, g0 + (g1 - g0) * t, b0 + (b1 - b0) * t];
-            }
-          }
-          return [146, 30.5, 41];
-        };
-
-        try {
-          const imgData = ctx.getImageData(0, 0, cw, deckH);
-          const d = imgData.data;
-          const grainScale = 0.88;
-          for (let y = 0; y < deckH; y++) {
-            let sumR = 0;
-            let sumG = 0;
-            let sumB = 0;
-            const rowStart = y * cw * 4;
-            for (let x = 0; x < sw; x++) {
-              const p = rowStart + x * 4;
-              sumR += d[p];
-              sumG += d[p + 1];
-              sumB += d[p + 2];
-            }
-            const avgR = sumR / sw;
-            const avgG = sumG / sw;
-            const avgB = sumB / sw;
-            const [tR, tG, tB] = targetAtY1x(DECK_TOP_PX + y);
-
-            for (let x = 0; x < cw; x++) {
-              const p = rowStart + x * 4;
-              d[p] = clamp(Math.round(tR + (d[p] - avgR) * grainScale), 0, 255);
-              d[p + 1] = clamp(Math.round(tG + (d[p + 1] - avgG) * grainScale), 0, 255);
-              d[p + 2] = clamp(Math.round(tB + (d[p + 2] - avgB) * grainScale), 0, 255);
-            }
-          }
-          ctx.putImageData(imgData, 0, 0);
-          const dataUrl = canvas.toDataURL('image/png');
-          setFlankTileUrls((prev) => ({ ...prev, [panelTheme]: dataUrl }));
-        } catch {
-          // Ignore if canvas cannot be serialized
-        }
-        return;
-      }
-
-      // Slate theme seamless metallic texture derived cleanly without narrow repeating bars
+    if (!themeMeta.isTexturedRed) {
+      // Non-red themes synthesize their matched metallic flank tile immediately without waiting on an image
       const sh = DECK_BOTTOM_PX - DECK_TOP_PX;
       const sw = 256;
       const canvas = document.createElement('canvas');
       canvas.width = sw;
       canvas.height = sh;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const grad = ctx.createLinearGradient(0, 0, 0, sh);
-      grad.addColorStop(0, '#101622');
-      grad.addColorStop(0.04, '#182233');
-      grad.addColorStop(0.5, '#1D293D');
-      grad.addColorStop(0.95, '#172031');
-      grad.addColorStop(1, '#0C111B');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, sw, sh);
-      for (let i = 0; i < 6500; i++) {
-        const rx = (Math.sin(i * 12.9898) * 43758.5453) % 1;
-        const ry = (Math.sin(i * 78.233) * 43758.5453) % 1;
-        const x = Math.abs(rx) * sw;
-        const y = Math.abs(ry) * sh;
-        ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.024)' : 'rgba(0,0,0,0.04)';
-        ctx.fillRect(x, y, 1.5, 1.5);
+      if (ctx) {
+        const [s0, s1, s2] = themeMeta.flankStops;
+        const grad = ctx.createLinearGradient(0, 0, 0, sh);
+        grad.addColorStop(0, `rgb(${s0[0]}, ${s0[1]}, ${s0[2]})`);
+        grad.addColorStop(
+          0.06,
+          `rgb(${Math.round((s0[0] + s1[0]) * 0.5)}, ${Math.round((s0[1] + s1[1]) * 0.5)}, ${Math.round((s0[2] + s1[2]) * 0.5)})`
+        );
+        grad.addColorStop(0.5, `rgb(${s1[0]}, ${s1[1]}, ${s1[2]})`);
+        grad.addColorStop(
+          0.94,
+          `rgb(${Math.round((s1[0] + s2[0]) * 0.5)}, ${Math.round((s1[1] + s2[1]) * 0.5)}, ${Math.round((s1[2] + s2[2]) * 0.5)})`
+        );
+        grad.addColorStop(1, `rgb(${s2[0]}, ${s2[1]}, ${s2[2]})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, sw, sh);
+        for (let i = 0; i < 6500; i++) {
+          const rx = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+          const ry = (Math.sin(i * 78.233) * 43758.5453) % 1;
+          const x = Math.abs(rx) * sw;
+          const y = Math.abs(ry) * sh;
+          ctx.fillStyle =
+            i % 2 === 0
+              ? themeMeta.isLightSurface
+                ? 'rgba(0,0,0,0.025)'
+                : 'rgba(255,255,255,0.026)'
+              : 'rgba(0,0,0,0.036)';
+          ctx.fillRect(x, y, 1.5, 1.5);
+        }
+        try {
+          const dataUrl = canvas.toDataURL('image/png');
+          if (!cancelled && dataUrl) {
+            setFlankTileUrls((prev) =>
+              prev[panelTheme] === dataUrl ? prev : { ...prev, [panelTheme]: dataUrl }
+            );
+          }
+        } catch {
+          // Ignore if canvas cannot be serialized
+        }
       }
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      // Sample only the clean upper/left Nord textured red surface (excludes top-right UI icons & bottom-right logo)
+      const sx = 16;
+      const sy = 24;
+      const sw = Math.min(880, Math.max(200, img.naturalWidth - 220));
+      const sh = Math.min(380, Math.max(200, img.naturalHeight - 210));
+      const deckH = DECK_BOTTOM_PX - DECK_TOP_PX; // 393
+      const cw = sw * 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = deckH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, deckH);
+      ctx.save();
+      ctx.translate(cw, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, deckH);
+      ctx.restore();
+
+      // Exact vertical RGB profile sampled from nord_red_panel.png bay borders so flank tone matches module 1:1
+      const stops: Array<[number, number, number, number]> = [
+        [12, 167, 47, 57],
+        [15, 166, 45, 55],
+        [25, 159, 37, 47],
+        [40, 157, 35, 45],
+        [100, 148, 31, 41],
+        [200, 146, 30.5, 41],
+        [300, 145, 30.5, 41],
+        [395, 141, 29, 38],
+        [405, 139, 29, 38],
+      ];
+      const targetAtY1x = (y1x: number): [number, number, number] => {
+        for (let i = 0; i < stops.length - 1; i++) {
+          const [y0, r0, g0, b0] = stops[i];
+          const [y1, r1, g1, b1] = stops[i + 1];
+          if (y1x <= y1 || i === stops.length - 2) {
+            const t = clamp((y1x - y0) / Math.max(1, y1 - y0), 0, 1);
+            return [r0 + (r1 - r0) * t, g0 + (g1 - g0) * t, b0 + (b1 - b0) * t];
+          }
+        }
+        return [146, 30.5, 41];
+      };
+
       try {
+        const imgData = ctx.getImageData(0, 0, cw, deckH);
+        const d = imgData.data;
+        const grainScale = 0.88;
+        for (let y = 0; y < deckH; y++) {
+          let sumR = 0;
+          let sumG = 0;
+          let sumB = 0;
+          const rowStart = y * cw * 4;
+          for (let x = 0; x < sw; x++) {
+            const p = rowStart + x * 4;
+            sumR += d[p];
+            sumG += d[p + 1];
+            sumB += d[p + 2];
+          }
+          const avgR = sumR / sw;
+          const avgG = sumG / sw;
+          const avgB = sumB / sw;
+          const [tR, tG, tB] = targetAtY1x(DECK_TOP_PX + y);
+
+          for (let x = 0; x < cw; x++) {
+            const p = rowStart + x * 4;
+            d[p] = clamp(Math.round(tR + (d[p] - avgR) * grainScale), 0, 255);
+            d[p + 1] = clamp(Math.round(tG + (d[p + 1] - avgG) * grainScale), 0, 255);
+            d[p + 2] = clamp(Math.round(tB + (d[p + 2] - avgB) * grainScale), 0, 255);
+          }
+        }
+        ctx.putImageData(imgData, 0, 0);
         const dataUrl = canvas.toDataURL('image/png');
-        setFlankTileUrls((prev) => ({ ...prev, [panelTheme]: dataUrl }));
+        if (!cancelled && dataUrl) {
+          setFlankTileUrls((prev) =>
+            prev[panelTheme] === dataUrl ? prev : { ...prev, [panelTheme]: dataUrl }
+          );
+        }
       } catch {
         // Ignore if canvas cannot be serialized
       }
     };
-    img.src = panelTheme === 'nord-red' ? FLANK_RED_TEXTURE_URL : PLATE_SLATE_URL;
+    img.src = FLANK_RED_TEXTURE_URL;
     return () => {
       cancelled = true;
     };
-  }, [isIsolatedModule, isLowMemOrTouch, panelTheme, flankTileUrls]);
+  }, [isIsolatedModule, isLowMemOrTouch, panelTheme, themeMeta]);
 
   const activeFlankTileUrl = flankTileUrls[panelTheme] ?? null;
 
@@ -1123,23 +1198,35 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const update = () => {
-      setStageSize({
-        width: Math.max(320, el.clientWidth - 16),
-        height: Math.max(260, el.clientHeight - 16),
-      });
+    let rafId = 0;
+    const commitSize = () => {
+      rafId = 0;
+      const nextW = Math.max(320, el.clientWidth - 16);
+      const nextH = Math.max(260, el.clientHeight - 16);
+      setStageSize((prev) =>
+        Math.abs(prev.width - nextW) < 1 && Math.abs(prev.height - nextH) < 1
+          ? prev
+          : { width: nextW, height: nextH }
+      );
     };
-    update();
-    const obs = new ResizeObserver(update);
+    const schedule = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(commitSize);
+    };
+    commitSize();
+    const obs = new ResizeObserver(schedule);
     obs.observe(el);
-    return () => obs.disconnect();
+    return () => {
+      obs.disconnect();
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
   }, []);
 
   // Reset drag pan offset & cached keybed rect whenever view preset, scale, or bay focus resets
   useEffect(() => {
-    setPanOffset({ x: 0, y: 0 });
+    setPanOffset((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
     keybedRectRef.current = null;
-  }, [viewPreset, bayFocus, zoomScale, showKeybed, stageSize]);
+  }, [viewPreset, bayFocus, zoomScale, showKeybed, stageSize.width, stageSize.height]);
 
   // Unified Camera + Framing Math (guarantees centered individual bays without leakage)
   const camera = useMemo(() => {
@@ -1267,14 +1354,30 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
       next[28] = clamp(fxRack.delay.mix, 0, 1);
       next[29] = clamp((-program.masterCompThreshold - 4) / 32, 0, 1);
       next[30] = clamp(fxRack.reverb.mix, 0, 1);
-      return next;
+      let changed = next.length !== prev.length;
+      if (!changed) {
+        for (let i = 0; i < next.length; i++) {
+          if (next[i] !== prev[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      return changed ? next : prev;
     });
 
     setTriMap((prev) => {
       const next = { ...prev };
+      let changed = false;
       const setGroup = (group: string, targetIdx: number) => {
         LAYOUT.tris.forEach((t) => {
-          if (t.group === group) next[t.index] = t.tri_idx === targetIdx;
+          if (t.group === group) {
+            const val = t.tri_idx === targetIdx;
+            if (next[t.index] !== val) {
+              next[t.index] = val;
+              changed = true;
+            }
+          }
         });
       };
       if (org.organ) {
@@ -1294,7 +1397,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
       setGroup('fx-mod2', mod2Idx >= 0 ? mod2Idx : 2);
       setGroup('fx-amp', ampIdx >= 0 ? ampIdx : 2);
       setGroup('fx-rev', revIdx >= 0 ? revIdx : 3);
-      return next;
+      return changed ? next : prev;
     });
   }, [program, fxRack, activeOrganLayer, activePianoLayer, activeSynthLayer, arpRange]);
 
@@ -1314,6 +1417,8 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
       if (typeof document !== 'undefined' && document.hidden) return;
+      // Yield main-thread SVG mutations while sliding fingers across keys on mobile
+      if (isLowMemOrTouch && isKeybedDraggingRef.current) return;
       if (now - lastDrawMs < minFrameMs) return; // ~15 fps mobile / ~26 fps desktop
       lastDrawMs = now;
 
@@ -3442,12 +3547,40 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     [keysNormBounds, mapRect, scale]
   );
 
+  useEffect(() => {
+    keybedRectRef.current = null;
+  }, [scale, stageSize.width, stageSize.height]);
+
   const hitTestKey = useCallback((nx: number, ny: number): BakedKey | null => {
-    for (const k of LAYOUT.keys) {
-      if (k.black && nx >= k.x && nx <= k.x + k.w && ny >= k.y && ny <= k.y + k.h) return k;
+    // Check black keys first via binary search on sorted X bounds
+    let lo = 0;
+    let hi = BLACK_KEYS_SORTED.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const k = BLACK_KEYS_SORTED[mid];
+      if (nx < k.x) {
+        hi = mid - 1;
+      } else if (nx > k.x + k.w) {
+        lo = mid + 1;
+      } else {
+        if (ny >= k.y && ny <= k.y + k.h) return k;
+        break;
+      }
     }
-    for (const k of LAYOUT.keys) {
-      if (!k.black && nx >= k.x && nx <= k.x + k.w && ny >= k.y && ny <= k.y + k.h) return k;
+    // Check white keys via binary search on sorted X bounds
+    lo = 0;
+    hi = WHITE_KEYS_SORTED.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const k = WHITE_KEYS_SORTED[mid];
+      if (nx < k.x) {
+        hi = mid - 1;
+      } else if (nx > k.x + k.w) {
+        lo = mid + 1;
+      } else {
+        if (ny >= k.y && ny <= k.y + k.h) return k;
+        break;
+      }
     }
     return null;
   }, []);
@@ -3455,7 +3588,10 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const releasePointerKey = useCallback(
     (pointerId?: number) => {
       const map = pointerHeldNotesRef.current;
-      if (map.size === 0) return;
+      if (map.size === 0) {
+        isKeybedDraggingRef.current = false;
+        return;
+      }
       const releaseEntry = (entry: { rawMidi: number; triggeredMidi: number }) => {
         if (kbHold && heldLatchNotesRef.current.has(entry.triggeredMidi)) {
           return;
@@ -3477,6 +3613,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
         map.clear();
         entries.forEach(releaseEntry);
       }
+      isKeybedDraggingRef.current = map.size > 0;
     },
     [kbHold, arpOn, onNoteOff]
   );
@@ -3513,8 +3650,8 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
 
       if (hit && (!prev || prev.rawMidi !== hit.midi)) {
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        // Anti-jitter hysteresis on narrow mobile touch keys so sliding along a black/white seam doesn't machine-gun retrigger
-        if (!isDown && prev && nowMs - prev.lastMs < 11 && Math.abs(e.clientX - prev.lastX) < 5) {
+        // Ultra-tight anti-jitter guard prevents double-trigger on key seams while staying instant on fast slides
+        if (!isDown && prev && nowMs - prev.lastMs < 8 && Math.abs(e.clientX - prev.lastX) < 3.5) {
           return;
         }
         if (prev) {
@@ -3529,6 +3666,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           lastX: e.clientX,
           lastMs: nowMs,
         });
+        isKeybedDraggingRef.current = true;
         triggerNoteWithPerformance(hit.midi, vel);
       } else if (!hit && prev && isDown) {
         releasePointerKey(e.pointerId);
@@ -4089,14 +4227,14 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           height: camera.frameH,
           position: 'relative',
           overflow: 'hidden',
-          background: isNordRed ? '#1A070A' : '#0D121B',
+          background: themeMeta.frameBg,
           borderRadius: Math.max(4, 8 * scale),
           boxShadow: '0 20px 55px rgba(0,0,0,0.85), 0 0 0 1px rgba(255,255,255,0.08)',
           cursor: camera.canPan ? 'grab' : 'default',
           touchAction: camera.canPan ? 'none' : 'pan-y',
         }}
       >
-        {/* Seamless Textured Panel Flanks for AMPLIAR MÓDULO (color-matched to module red tone) */}
+        {/* Seamless Textured Panel Flanks for AMPLIAR MÓDULO (color-matched to active chassis theme) */}
         {isIsolatedModule && (
           <div
             style={{
@@ -4105,18 +4243,16 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               top: camera.offsetY + DECK_TOP_PX * scale,
               width: '100%',
               height: (DECK_BOTTOM_PX - DECK_TOP_PX) * scale,
-              backgroundColor: isNordRed ? '#921E29' : '#182233',
+              backgroundColor: themeMeta.flankBg,
               backgroundImage: activeFlankTileUrl
                 ? `url(${activeFlankTileUrl})`
-                : isNordRed
-                  ? 'linear-gradient(180deg, #A72F39 0%, #9F252F 4%, #941F29 48%, #8D1D26 96%, #7F1922 100%)'
-                  : 'linear-gradient(180deg, #101622 0%, #182233 5%, #1D293D 50%, #172031 95%, #0C111B 100%)',
+                : themeMeta.flankGrad,
               backgroundRepeat: activeFlankTileUrl ? 'repeat-x' : 'no-repeat',
               backgroundPosition: 'center center',
               backgroundSize: activeFlankTileUrl ? 'auto 100%' : '100% 100%',
-              boxShadow: isNordRed
+              boxShadow: themeMeta.isTexturedRed
                 ? undefined
-                : 'inset 0 8px 14px rgba(4,8,14,0.45), inset 0 -6px 12px rgba(4,8,14,0.5)',
+                : 'inset 0 8px 14px rgba(4,8,14,0.32), inset 0 -6px 12px rgba(4,8,14,0.38)',
               pointerEvents: 'none',
             }}
           />
@@ -4147,7 +4283,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             >
               <img
                 src={activePlateUrl}
-                alt="Nord Stage 4 Module"
+                alt="EN Stage IV Module"
                 draggable={false}
                 style={{
                   position: 'absolute',
@@ -4189,7 +4325,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             >
               <img
                 src={activePlateUrl}
-                alt="Nord Stage 4 Front Panel"
+                alt="EN Stage IV Front Panel"
                 draggable={false}
                 style={{
                   position: 'absolute',
@@ -4215,7 +4351,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   pointerEvents: 'none',
                 }}
               />
-              {isNordRed && (
+              {panelTheme !== 'slate' && (
                 <div
                   style={{
                     position: 'absolute',
@@ -4223,7 +4359,9 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                     top: 300 * scale,
                     transform: 'rotate(-90deg)',
                     transformOrigin: 'right bottom',
-                    color: 'rgba(255,255,255,0.78)',
+                    color: themeMeta.isLightSurface
+                      ? 'rgba(24,28,36,0.72)'
+                      : 'rgba(255,255,255,0.78)',
                     fontSize: Math.max(5, 6.8 * scale),
                     fontFamily: 'Plus Jakarta Sans, sans-serif',
                     fontWeight: 700,
@@ -4232,7 +4370,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                     pointerEvents: 'none',
                   }}
                 >
-                  HANDMADE IN SWEDEN BY CLAVIA DMI AB v2.0 Rev.B
+                  EN STAGE IV · WORKSTATION
                 </div>
               )}
             </div>
@@ -4271,9 +4409,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   top: ROW1_H * scale,
                   width: STACK_W * scale,
                   height: STACK_DIV_H * scale,
-                  background: isNordRed
-                    ? 'linear-gradient(180deg, #160609 0%, #6B0E14 50%, #160609 100%)'
-                    : 'linear-gradient(180deg, #06090E 0%, #1F2B3D 50%, #06090E 100%)',
+                  background: themeMeta.dividerGrad,
                   pointerEvents: 'none',
                 }}
               />
@@ -4285,9 +4421,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   top: ROW2_TOP * scale,
                   width: ROW2_LEFT_CHEEK * scale,
                   height: ROW2_H * scale,
-                  background: isNordRed
-                    ? 'linear-gradient(90deg, #520A0E 0%, #8E1118 65%, #371015 100%)'
-                    : 'linear-gradient(90deg, #161E2B 0%, #243044 65%, #1F9AA2 100%)',
+                  background: themeMeta.cheekGrad,
                   pointerEvents: 'none',
                 }}
               />
@@ -4338,9 +4472,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   top: (ROW2_TOP + ROW2_H) * scale,
                   width: STACK_W * scale,
                   height: STACK_DIV_H * scale,
-                  background: isNordRed
-                    ? 'linear-gradient(180deg, #160609 0%, #7C1018 50%, #160609 100%)'
-                    : 'linear-gradient(180deg, #06090E 0%, #243249 50%, #06090E 100%)',
+                  background: themeMeta.dividerGrad,
                   pointerEvents: 'none',
                 }}
               />
@@ -4387,9 +4519,9 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                   top: box.top,
                   width: box.width,
                   height: box.height,
-                  border: `1.5px solid ${isNordRed ? 'rgba(255,255,255,0.28)' : `${meta.color}55`}`,
+                  border: `1.5px solid ${themeMeta.hoverBorder}`,
                   borderRadius: 4 * scale,
-                  boxShadow: `inset 0 0 24px ${isNordRed ? 'rgba(255,255,255,0.06)' : `${meta.color}14`}`,
+                  boxShadow: `inset 0 0 24px ${themeMeta.hoverGlow}`,
                   pointerEvents: 'none',
                 }}
               />

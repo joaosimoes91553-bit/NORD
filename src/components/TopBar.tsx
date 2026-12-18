@@ -111,9 +111,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
       <div className="touch-scroll-x flex items-center justify-between gap-3 overflow-x-auto">
         <div className="flex items-center gap-3 sm:gap-5 shrink-0 min-w-0">
           <div className="flex flex-col leading-none shrink-0">
-            <div className="text-[19px] sm:text-[22px] tracking-tight text-white flex items-baseline gap-1 font-sans whitespace-nowrap">
-              <span className="font-extrabold">nord</span>
-              <span className="font-light text-zinc-200">stage 4</span>
+            <div className="text-[19px] sm:text-[22px] tracking-tight text-white flex items-baseline gap-1.5 font-sans whitespace-nowrap">
+              <span className="font-extrabold">EN</span>
+              <span className="font-light text-zinc-200">Stage IV</span>
             </div>
           </div>
 

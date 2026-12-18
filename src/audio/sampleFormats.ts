@@ -18,14 +18,15 @@ import {
 
 const IS_MOBILE_FORMATS =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const NPNO_STREAM_THRESHOLD_BYTES = IS_MOBILE_FORMATS ? 192 * 1024 * 1024 : 512 * 1024 * 1024;
-const MAX_SF_DECODED_CACHE = IS_MOBILE_FORMATS ? 72 : 180;
+const NPNO_STREAM_THRESHOLD_BYTES = IS_MOBILE_FORMATS ? 48 * 1024 * 1024 : 512 * 1024 * 1024;
+const MAX_SF_DECODED_CACHE = IS_MOBILE_FORMATS ? 48 : 180;
+const MAX_SF_DECODED_BYTES = IS_MOBILE_FORMATS ? 64 * 1024 * 1024 : 220 * 1024 * 1024;
 
 function assertUnderLibraryLimit(file: File): void {
   if (file.size > MAX_SAMPLE_LIBRARY_BYTES) {
-    const gb = (file.size / (1024 * 1024 * 1024)).toFixed(2);
+    const mb = (file.size / (1024 * 1024)).toFixed(1);
     throw new Error(
-      `${file.name}: arquivo de ${gb} GB excede o limite de 1.5 GB (1536 MB) desta versão.`
+      `${file.name}: arquivo de ${mb} MB excede o limite máximo de 600 MB.`
     );
   }
 }
@@ -606,7 +607,7 @@ export async function parseSoundFontFile(
     });
   }
 
-  // Preload smpl payload into RAM only when small; larger SoundFonts (600MB-1.5GB) stream via File.slice
+  // Preload smpl payload into RAM only when small; larger SoundFonts (up to 600 MB) stream via File.slice
   let ramSmpl: Uint8Array | null = null;
   let ramSm24: Uint8Array | null = null;
   const ramSmplLimit = IS_MOBILE_FORMATS ? 24 * 1024 * 1024 : 64 * 1024 * 1024;
@@ -621,8 +622,21 @@ export async function parseSoundFontFile(
   const format: SampleFormatType = isSf3Ext ? 'sf3' : 'sf2';
   const cleanFileName = file.name.replace(/\.(sf2|sf3)$/i, '').trim();
 
-  // LRU-bounded decoded sample cache across presets in this SoundFont file
-  const decodedCache = new Map<string, Promise<AudioBuffer | null>>();
+  // LRU-bounded (count + byte budget) decoded sample cache across presets in this SoundFont file
+  const decodedCache = new Map<string, { promise: Promise<AudioBuffer | null>; bytes: number }>();
+  let decodedCacheBytes = 0;
+  const evictSfCache = () => {
+    while (
+      (decodedCache.size > MAX_SF_DECODED_CACHE || decodedCacheBytes > MAX_SF_DECODED_BYTES) &&
+      decodedCache.size > 8
+    ) {
+      const oldestKey = decodedCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldEntry = decodedCache.get(oldestKey);
+      decodedCache.delete(oldestKey);
+      if (oldEntry) decodedCacheBytes = Math.max(0, decodedCacheBytes - oldEntry.bytes);
+    }
+  };
 
   const loadSfSampleBuffer = (
     ctx: BaseAudioContext,
@@ -639,7 +653,7 @@ export async function parseSoundFontFile(
     if (existing) {
       decodedCache.delete(cacheKey);
       decodedCache.set(cacheKey, existing);
-      return existing;
+      return existing.promise;
     }
 
     const task = (async (): Promise<AudioBuffer | null> => {
@@ -707,9 +721,16 @@ export async function parseSoundFontFile(
             const val24 = (hi16 << 8) | lo8;
             ch[i] = val24 / 8388608;
           }
-        } else {
+        } else if ((pcmBytes.byteOffset & 1) === 0) {
+          const i16 = new Int16Array(pcmBytes.buffer, pcmBytes.byteOffset, actualFrames);
+          const inv = 1 / 32768;
           for (let i = 0; i < actualFrames; i++) {
-            ch[i] = pcmView.getInt16(i * 2, true) / 32768;
+            ch[i] = i16[i] * inv;
+          }
+        } else {
+          const inv = 1 / 32768;
+          for (let i = 0; i < actualFrames; i++) {
+            ch[i] = pcmView.getInt16(i * 2, true) * inv;
           }
         }
         return buf;
@@ -718,11 +739,16 @@ export async function parseSoundFontFile(
       }
     })();
 
-    decodedCache.set(cacheKey, task);
-    if (decodedCache.size > MAX_SF_DECODED_CACHE) {
-      const oldestKey = decodedCache.keys().next().value;
-      if (oldestKey !== undefined) decodedCache.delete(oldestKey);
-    }
+    const entry = { promise: task, bytes: 0 };
+    decodedCache.set(cacheKey, entry);
+    void task.then((buf) => {
+      if (!buf || decodedCache.get(cacheKey) !== entry) return;
+      const bufBytes = Math.max(4096, buf.length * buf.numberOfChannels * 4);
+      entry.bytes = bufBytes;
+      decodedCacheBytes += bufBytes;
+      evictSfCache();
+    });
+    evictSfCache();
     return task;
   };
 
@@ -1044,7 +1070,20 @@ export async function parseSfzFile(
     }
   }
 
-  const bufferCache = new Map<File, Promise<AudioBuffer | null>>();
+  const bufferCache = new Map<File, { promise: Promise<AudioBuffer | null>; bytes: number }>();
+  let bufferCacheBytes = 0;
+  const evictSfzCache = () => {
+    while (
+      (bufferCache.size > MAX_SF_DECODED_CACHE || bufferCacheBytes > MAX_SF_DECODED_BYTES) &&
+      bufferCache.size > 6
+    ) {
+      const oldestFile = bufferCache.keys().next().value;
+      if (oldestFile === undefined) break;
+      const oldEntry = bufferCache.get(oldestFile);
+      bufferCache.delete(oldestFile);
+      if (oldEntry) bufferCacheBytes = Math.max(0, bufferCacheBytes - oldEntry.bytes);
+    }
+  };
   const zones: SampleZoneSpec[] = [];
 
   for (let i = 0; i < regionList.length; i++) {
@@ -1092,22 +1131,28 @@ export async function parseSfzFile(
       sustainLevel: Math.max(0.01, Math.min(1, (Number(r.ampeg_sustain ?? 100) || 100) / 100)),
       releaseSec: Math.max(0.04, Number(r.ampeg_release) || 0.28),
       loadBuffer: (ctx: BaseAudioContext) => {
-        let p = bufferCache.get(sampleFile);
-        if (!p) {
-          p = sampleFile
+        let entry = bufferCache.get(sampleFile);
+        if (!entry) {
+          const p = sampleFile
             .arrayBuffer()
             .then((ab) => ctx.decodeAudioData(ab))
             .catch(() => null);
-          bufferCache.set(sampleFile, p);
-          if (bufferCache.size > MAX_SF_DECODED_CACHE) {
-            const oldestFile = bufferCache.keys().next().value;
-            if (oldestFile !== undefined) bufferCache.delete(oldestFile);
-          }
+          entry = { promise: p, bytes: 0 };
+          bufferCache.set(sampleFile, entry);
+          const captured = entry;
+          void p.then((buf) => {
+            if (!buf || bufferCache.get(sampleFile) !== captured) return;
+            const bufBytes = Math.max(4096, buf.length * buf.numberOfChannels * 4);
+            captured.bytes = bufBytes;
+            bufferCacheBytes += bufBytes;
+            evictSfzCache();
+          });
+          evictSfzCache();
         } else {
           bufferCache.delete(sampleFile);
-          bufferCache.set(sampleFile, p);
+          bufferCache.set(sampleFile, entry);
         }
-        return p;
+        return entry.promise;
       },
     });
   }

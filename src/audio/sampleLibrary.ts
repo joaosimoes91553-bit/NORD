@@ -22,10 +22,10 @@ import {
 
 const IS_MOBILE_LIB =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const MAX_DECODED_ZONE_BYTES = IS_MOBILE_LIB ? 192 * 1024 * 1024 : 512 * 1024 * 1024;
-const MAX_PREWARM_ZONES = IS_MOBILE_LIB ? 24 : 72;
-const MAX_PREWARM_BYTES = IS_MOBILE_LIB ? 48 * 1024 * 1024 : 220 * 1024 * 1024;
-const MAX_IDB_NPNO_BYTES = IS_MOBILE_LIB ? 128 * 1024 * 1024 : 384 * 1024 * 1024;
+const MAX_DECODED_ZONE_BYTES = IS_MOBILE_LIB ? 96 * 1024 * 1024 : 512 * 1024 * 1024;
+const MAX_PREWARM_ZONES = IS_MOBILE_LIB ? 18 : 72;
+const MAX_PREWARM_BYTES = IS_MOBILE_LIB ? 32 * 1024 * 1024 : 220 * 1024 * 1024;
+const MAX_IDB_NPNO_BYTES = IS_MOBILE_LIB ? 64 * 1024 * 1024 : 384 * 1024 * 1024;
 
 export interface ChannelLibraryState {
   layerId: LayerId;
@@ -131,7 +131,7 @@ export class ChannelSampleLibrary {
       (a, b) => Math.abs(a.rootKey - 60) - Math.abs(b.rootKey - 60)
     );
     const limitedZones = orderedZones.slice(0, MAX_PREWARM_ZONES);
-    const batchSize = IS_MOBILE_LIB ? 4 : 8;
+    const batchSize = IS_MOBILE_LIB ? 2 : 8;
     let warmedBytes = 0;
     for (let i = 0; i < limitedZones.length; i += batchSize) {
       if (warmedBytes >= MAX_PREWARM_BYTES) break;
@@ -139,6 +139,9 @@ export class ChannelSampleLibrary {
       const res = await Promise.all(slice.map((z) => this.resolveZoneBuffer(ctx, z)));
       for (const b of res) {
         if (b) warmedBytes += b.length * b.numberOfChannels * 4;
+      }
+      if (IS_MOBILE_LIB && i + batchSize < limitedZones.length) {
+        await new Promise((r) => setTimeout(r, 12));
       }
     }
   }
@@ -271,10 +274,17 @@ export class ChannelSampleLibrary {
     const warnings: string[] = [];
     const totalBatchBytes = files.reduce((sum, f) => sum + f.size, 0);
     if (totalBatchBytes > MAX_SAMPLE_LIBRARY_BYTES) {
-      const gb = (totalBatchBytes / (1024 * 1024 * 1024)).toFixed(2);
-      warnings.push(
-        `A seleção soma ${gb} GB; o limite máximo por biblioteca é de 1.5 GB (1536 MB). Carregue até 1.5 GB por vez.`
-      );
+      const mb = (totalBatchBytes / (1024 * 1024)).toFixed(1);
+      const prev = this.getChannelState(layerId);
+      const blockedState: ChannelLibraryState = {
+        ...prev,
+        warnings: [
+          `A seleção soma ${mb} MB; o limite máximo para importação é de 600 MB.`,
+        ],
+      };
+      this.channels.set(layerId, blockedState);
+      this.emit();
+      return blockedState;
     }
     const parsedPresets: ParsedInstrumentPreset[] = [];
     const hasSfzInBatch = files.some((f) => f.name.toLowerCase().endsWith('.sfz'));
@@ -286,6 +296,11 @@ export class ChannelSampleLibrary {
       const idPrefix = `${layerId}-${ts}-${i}`;
 
       try {
+        if (file.size > MAX_SAMPLE_LIBRARY_BYTES) {
+          const mb = (file.size / (1024 * 1024)).toFixed(1);
+          warnings.push(`${file.name}: arquivo de ${mb} MB excede o limite máximo de 600 MB.`);
+          continue;
+        }
         if (lower.endsWith('.sf2') || lower.endsWith('.sf3')) {
           const sfPresets = await parseSoundFontFile(file, idPrefix);
           if (sfPresets.length === 0) {

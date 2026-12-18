@@ -24,6 +24,7 @@ import {
   getCachedNpnoStroke,
   getOrDecodeNpnoStroke,
   getOrDecodeNpnoStrokeAsync,
+  markNpnoUserPlaying,
   pickNpnoStrokeForNote,
 } from './nordNpnoDecoder';
 import { isAsioSinkId, isDesktopOrLocalRuntime } from './asioBridge';
@@ -47,9 +48,22 @@ interface ActiveVoice {
 
 const IS_MOBILE_AUDIO =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 24 : 52;
-const MAX_RELEASING_VOICES = IS_MOBILE_AUDIO ? 10 : 28;
+const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 20 : 52;
+const MAX_RELEASING_VOICES = IS_MOBILE_AUDIO ? 8 : 28;
 const MAX_ZONES_PER_NOTE = IS_MOBILE_AUDIO ? 2 : 3;
+const FX_PARAM_TC = 0.008;
+const FX_SWITCH_RAMP_SEC = 0.004;
+
+function snapParam(param: AudioParam, target: number, now: number, rampSec = FX_SWITCH_RAMP_SEC) {
+  try {
+    param.cancelScheduledValues(now);
+    const cur = Number.isFinite(param.value) ? param.value : target;
+    param.setValueAtTime(cur, now);
+    param.linearRampToValueAtTime(target, now + rampSec);
+  } catch {
+    param.setTargetAtTime(target, now, FX_PARAM_TC);
+  }
+}
 
 function holdAndRampGainDown(param: AudioParam, now: number, relSec: number) {
   const withHold = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => void };
@@ -557,7 +571,10 @@ function buildLayerFxChain(
       if (sharedReverbSend) {
         revWet.connect(sharedReverbSend);
       } else if (convolver) {
-        convolver.connect(revWet);
+        if (wasRevOn !== false) {
+          convolver.connect(revWet);
+          convConnected = true;
+        }
         revWet.connect(destination);
       }
     } catch {
@@ -576,7 +593,10 @@ function buildLayerFxChain(
       if (sharedReverbSend) {
         revWet.disconnect(sharedReverbSend);
       } else if (convolver) {
-        convolver.disconnect(revWet);
+        if (convConnected) {
+          convolver.disconnect(revWet);
+          convConnected = false;
+        }
         revWet.disconnect(destination);
       }
     } catch {
@@ -586,7 +606,45 @@ function buildLayerFxChain(
 
   let lastRevSig = '';
   let lastUpdateSig = '';
-  let wasLayerEnabled: boolean | null = null;
+  let wasOutputEnabled: boolean | null = null;
+  let wasFxActive: boolean | null = null;
+  let wasMod1On: boolean | null = null;
+  let wasMod2On: boolean | null = null;
+  let wasAmpOn: boolean | null = null;
+  let wasDelayOn: boolean | null = null;
+  let wasRevOn: boolean | null = null;
+  let convConnected = Boolean(convolver);
+  let convIdleTimer: number | null = null;
+
+  const setConvolverConnected = (shouldConnect: boolean) => {
+    if (!convolver || sharedReverbSend) return;
+    if (shouldConnect) {
+      if (convIdleTimer !== null) {
+        window.clearTimeout(convIdleTimer);
+        convIdleTimer = null;
+      }
+      if (!convConnected && isOutputConnected) {
+        try {
+          convolver.connect(revWet);
+          convConnected = true;
+        } catch {
+          // ignore
+        }
+      }
+    } else if (convConnected && convIdleTimer === null) {
+      convIdleTimer = window.setTimeout(() => {
+        convIdleTimer = null;
+        if (wasRevOn === false && convConnected) {
+          try {
+            convolver.disconnect(revWet);
+            convConnected = false;
+          } catch {
+            // ignore
+          }
+        }
+      }, 220);
+    }
+  };
 
   const update = (fx: FxRackParams, bpm: number, layerEnabled = true, layer?: LayerConfig) => {
     const masterOn = fx.masterEnabled !== false;
@@ -595,16 +653,20 @@ function buildLayerFxChain(
     const pnoSig = pnoCfg
       ? `${pnoCfg.timbre}:${(pnoCfg.stringResonance ?? 0).toFixed(2)}:${pnoCfg.dynComp ?? 0}:${pnoCfg.softRelease ? 1 : 0}`
       : 'NP';
-    if (!active && wasLayerEnabled === false && lastUpdateSig === `BYPASS|${pnoSig}`) {
-      return;
-    }
+
+    // Track output routing purely by layerEnabled (never disconnect an active layer just because master FX is OFF)
+    wasOutputEnabled = layerEnabled;
     if (layerEnabled) {
       connectOutput();
     } else if (isOutputConnected && disconnectTimer === null) {
       disconnectTimer = window.setTimeout(() => {
         disconnectTimer = null;
-        if (wasLayerEnabled === false) disconnectOutput();
+        if (wasOutputEnabled === false) disconnectOutput();
       }, 1400);
+    }
+
+    if (!active && wasFxActive === false && lastUpdateSig === `BYPASS|${pnoSig}`) {
+      return;
     }
     const updateSig = active
       ? `${pnoSig}|${bpm}|${fx.mod1.enabled ? 1 : 0}:${fx.mod1.type}:${fx.mod1.rate.toFixed(2)}:${fx.mod1.amount.toFixed(2)}:${fx.mod1.variation ? 1 : 0}|${fx.mod2.enabled ? 1 : 0}:${fx.mod2.type}:${fx.mod2.rate.toFixed(2)}:${fx.mod2.depth.toFixed(2)}:${fx.mod2.mix.toFixed(2)}:${fx.mod2.variation ? 1 : 0}|${fx.ampEq.enabled ? 1 : 0}:${fx.ampEq.model}:${fx.ampEq.drive.toFixed(2)}:${fx.ampEq.bass.toFixed(2)}:${fx.ampEq.mid.toFixed(2)}:${fx.ampEq.treble.toFixed(2)}:${fx.ampEq.midFreq ?? 950}:${fx.ampEq.variation ? 1 : 0}|${fx.delay.enabled ? 1 : 0}:${fx.delay.timeMs}:${fx.delay.sync ? 1 : 0}:${fx.delay.division}:${fx.delay.pingPong ? 1 : 0}:${fx.delay.feedback.toFixed(2)}:${fx.delay.mix.toFixed(2)}:${fx.delay.lpFilter}:${fx.delay.filterMode ?? 'LP'}|${fx.reverb.enabled ? 1 : 0}:${fx.reverb.type}:${fx.reverb.size.toFixed(2)}:${fx.reverb.damp.toFixed(2)}:${fx.reverb.mix.toFixed(2)}:${fx.reverb.tone ?? 'Normal'}:${fx.reverb.variation ? 1 : 0}`
@@ -613,7 +675,7 @@ function buildLayerFxChain(
       return;
     }
     lastUpdateSig = updateSig;
-    wasLayerEnabled = active;
+    wasFxActive = active;
 
     const now = ctx.currentTime;
 
@@ -626,93 +688,103 @@ function buildLayerFxChain(
       const lpFreq =
         pnoCfg.timbre === 'Soft' ? 3600 : pnoCfg.timbre === 'Bright' ? 18500 : 15500;
       const dynLift = 1 + (pnoCfg.dynComp ?? 0) * 0.04;
-      pianoBodyLow.gain.setTargetAtTime(bodyGain, now, 0.02);
-      pianoPresence.gain.setTargetAtTime(presenceGain, now, 0.02);
-      pianoWarmLp.frequency.setTargetAtTime(lpFreq, now, 0.02);
-      pianoVoicingGain.gain.setTargetAtTime(dynLift, now, 0.02);
+      pianoBodyLow.gain.setTargetAtTime(bodyGain, now, FX_PARAM_TC);
+      pianoPresence.gain.setTargetAtTime(presenceGain, now, FX_PARAM_TC);
+      pianoWarmLp.frequency.setTargetAtTime(lpFreq, now, FX_PARAM_TC);
+      pianoVoicingGain.gain.setTargetAtTime(dynLift, now, FX_PARAM_TC);
     } else {
-      pianoBodyLow.gain.setTargetAtTime(0, now, 0.02);
-      pianoPresence.gain.setTargetAtTime(0, now, 0.02);
-      pianoWarmLp.frequency.setTargetAtTime(18500, now, 0.02);
-      pianoVoicingGain.gain.setTargetAtTime(1.0, now, 0.02);
+      pianoBodyLow.gain.setTargetAtTime(0, now, FX_PARAM_TC);
+      pianoPresence.gain.setTargetAtTime(0, now, FX_PARAM_TC);
+      pianoWarmLp.frequency.setTargetAtTime(18500, now, FX_PARAM_TC);
+      pianoVoicingGain.gain.setTargetAtTime(1.0, now, FX_PARAM_TC);
     }
 
-    // Mod 1
+    // Mod 1 (instant 4ms switch on enable/disable)
+    const mod1On = active && fx.mod1.enabled;
+    const mod1Switched = mod1On !== wasMod1On;
+    wasMod1On = mod1On;
+    const setM1 = (p: AudioParam, v: number) =>
+      mod1Switched ? snapParam(p, v, now) : p.setTargetAtTime(v, now, FX_PARAM_TC);
     const mod1RateMul = fx.mod1.variation ? 1.5 : 1.0;
     const mod1Freq = fx.mod1.type === 'RingMod' ? 18 + fx.mod1.rate * 14 : fx.mod1.rate * mod1RateMul;
-    if (!active || !fx.mod1.enabled) {
-      mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1Gain.gain.setTargetAtTime(1, now, 0.02);
+    if (!mod1On) {
+      setM1(mod1PanDepth.gain, 0);
+      setM1(mod1TremDepth.gain, 0);
+      setM1(mod1WahDepth.gain, 0);
+      setM1(mod1Gain.gain, 1);
       mod1Filter.type = 'lowpass';
-      mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
-      mod1Filter.Q.setTargetAtTime(0.7, now, 0.02);
+      setM1(mod1Filter.frequency, 16000);
+      setM1(mod1Filter.Q, 0.7);
       stopMod1Lfo();
     } else if (fx.mod1.type === 'A-Pan') {
-      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
-      mod1PanDepth.gain.setTargetAtTime(fx.mod1.amount, now, 0.02);
-      mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1Gain.gain.setTargetAtTime(1, now, 0.02);
-      mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, FX_PARAM_TC);
+      setM1(mod1PanDepth.gain, fx.mod1.amount);
+      setM1(mod1TremDepth.gain, 0);
+      setM1(mod1WahDepth.gain, 0);
+      setM1(mod1Gain.gain, 1);
+      setM1(mod1Filter.frequency, 16000);
     } else if (fx.mod1.type === 'RingMod') {
-      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
-      mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1TremDepth.gain.setTargetAtTime(fx.mod1.amount * 0.9, now, 0.02);
-      mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1Gain.gain.setTargetAtTime(Math.max(0.05, 1 - fx.mod1.amount * 0.85), now, 0.02);
-      mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, FX_PARAM_TC);
+      setM1(mod1PanDepth.gain, 0);
+      setM1(mod1TremDepth.gain, fx.mod1.amount * 0.9);
+      setM1(mod1WahDepth.gain, 0);
+      setM1(mod1Gain.gain, Math.max(0.05, 1 - fx.mod1.amount * 0.85));
+      setM1(mod1Filter.frequency, 16000);
     } else if (fx.mod1.type === 'A-Wah' || fx.mod1.type === 'Wah') {
-      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
-      mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1TremDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1Gain.gain.setTargetAtTime(1, now, 0.02);
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, FX_PARAM_TC);
+      setM1(mod1PanDepth.gain, 0);
+      setM1(mod1TremDepth.gain, 0);
+      setM1(mod1Gain.gain, 1);
       mod1Filter.type = 'bandpass';
-      mod1Filter.frequency.setTargetAtTime(650 + fx.mod1.amount * 950, now, 0.02);
-      mod1Filter.Q.setTargetAtTime(fx.mod1.variation ? 4.8 : 3.2, now, 0.02);
-      mod1WahDepth.gain.setTargetAtTime(fx.mod1.amount * 900, now, 0.02);
+      setM1(mod1Filter.frequency, 650 + fx.mod1.amount * 950);
+      setM1(mod1Filter.Q, fx.mod1.variation ? 4.8 : 3.2);
+      setM1(mod1WahDepth.gain, fx.mod1.amount * 900);
     } else {
       // Tremolo or Pump
-      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, 0.02);
-      mod1PanDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1WahDepth.gain.setTargetAtTime(0, now, 0.02);
-      mod1Filter.frequency.setTargetAtTime(16000, now, 0.02);
+      ensureMod1Lfo().frequency.setTargetAtTime(mod1Freq, now, FX_PARAM_TC);
+      setM1(mod1PanDepth.gain, 0);
+      setM1(mod1WahDepth.gain, 0);
+      setM1(mod1Filter.frequency, 16000);
       const depth = fx.mod1.type === 'Pump' ? fx.mod1.amount * 0.65 : fx.mod1.amount * 0.45;
-      mod1TremDepth.gain.setTargetAtTime(depth, now, 0.02);
-      mod1Gain.gain.setTargetAtTime(1 - depth, now, 0.02);
+      setM1(mod1TremDepth.gain, depth);
+      setM1(mod1Gain.gain, 1 - depth);
     }
 
-    // Mod 2 (true Phaser allpass + Flanger feedback + lush Chorus/Ensemble/Vibe/Spin)
-    if (!active || !fx.mod2.enabled) {
-      mod2Dry.gain.setTargetAtTime(1, now, 0.02);
-      mod2Wet.gain.setTargetAtTime(0, now, 0.02);
-      mod2PhaserWet.gain.setTargetAtTime(0, now, 0.02);
-      mod2FbL.gain.setTargetAtTime(0, now, 0.02);
-      mod2FbR.gain.setTargetAtTime(0, now, 0.02);
-      mod2LfoGainL.gain.setTargetAtTime(0, now, 0.02);
-      mod2LfoGainR.gain.setTargetAtTime(0, now, 0.02);
-      mod2PhaserDepth.gain.setTargetAtTime(0, now, 0.02);
+    // Mod 2 (true Phaser allpass + Flanger feedback + lush Chorus/Ensemble/Vibe/Spin; instant 4ms switch)
+    const mod2On = active && fx.mod2.enabled;
+    const mod2Switched = mod2On !== wasMod2On;
+    wasMod2On = mod2On;
+    const setM2 = (p: AudioParam, v: number) =>
+      mod2Switched ? snapParam(p, v, now) : p.setTargetAtTime(v, now, FX_PARAM_TC);
+    if (!mod2On) {
+      setM2(mod2Dry.gain, 1);
+      setM2(mod2Wet.gain, 0);
+      setM2(mod2PhaserWet.gain, 0);
+      setM2(mod2FbL.gain, 0);
+      setM2(mod2FbR.gain, 0);
+      setM2(mod2LfoGainL.gain, 0);
+      setM2(mod2LfoGainR.gain, 0);
+      setM2(mod2PhaserDepth.gain, 0);
       stopMod2Lfo();
     } else {
       const m2Type = fx.mod2.type;
       const depthMul = fx.mod2.variation ? 1.4 : 1.0;
-      ensureMod2Lfo().frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, 0.02);
+      ensureMod2Lfo().frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, FX_PARAM_TC);
 
       if (m2Type === 'Phaser') {
-        mod2Wet.gain.setTargetAtTime(0, now, 0.02);
-        mod2FbL.gain.setTargetAtTime(0, now, 0.02);
-        mod2FbR.gain.setTargetAtTime(0, now, 0.02);
-        mod2LfoGainL.gain.setTargetAtTime(0, now, 0.02);
-        mod2LfoGainR.gain.setTargetAtTime(0, now, 0.02);
-        mod2Ap1.Q.setTargetAtTime(fx.mod2.variation ? 4.2 : 2.6, now, 0.02);
-        mod2Ap2.Q.setTargetAtTime(fx.mod2.variation ? 4.2 : 2.6, now, 0.02);
-        mod2PhaserDepth.gain.setTargetAtTime(650 * fx.mod2.depth * depthMul, now, 0.02);
-        mod2Dry.gain.setTargetAtTime(1 - fx.mod2.mix * 0.42, now, 0.02);
-        mod2PhaserWet.gain.setTargetAtTime(fx.mod2.mix * 0.92, now, 0.02);
+        setM2(mod2Wet.gain, 0);
+        setM2(mod2FbL.gain, 0);
+        setM2(mod2FbR.gain, 0);
+        setM2(mod2LfoGainL.gain, 0);
+        setM2(mod2LfoGainR.gain, 0);
+        setM2(mod2Ap1.Q, fx.mod2.variation ? 4.2 : 2.6);
+        setM2(mod2Ap2.Q, fx.mod2.variation ? 4.2 : 2.6);
+        setM2(mod2PhaserDepth.gain, 650 * fx.mod2.depth * depthMul);
+        setM2(mod2Dry.gain, 1 - fx.mod2.mix * 0.42);
+        setM2(mod2PhaserWet.gain, fx.mod2.mix * 0.92);
       } else {
-        mod2PhaserWet.gain.setTargetAtTime(0, now, 0.02);
-        mod2PhaserDepth.gain.setTargetAtTime(0, now, 0.02);
+        setM2(mod2PhaserWet.gain, 0);
+        setM2(mod2PhaserDepth.gain, 0);
         const baseDelay =
           m2Type === 'Flanger'
             ? 0.0026
@@ -732,25 +804,30 @@ function buildLayerFxChain(
               : m2Type === 'Ensemble'
                 ? 0.16
                 : 0.08;
-        mod2DelayL.delayTime.setTargetAtTime(baseDelay, now, 0.02);
+        mod2DelayL.delayTime.setTargetAtTime(baseDelay, now, FX_PARAM_TC);
         mod2DelayR.delayTime.setTargetAtTime(
           baseDelay + (m2Type === 'Vibe' ? 0 : m2Type === 'Spin' ? 0.006 : m2Type === 'Ensemble' ? 0.005 : 0.003),
           now,
-          0.02
+          FX_PARAM_TC
         );
-        mod2FbL.gain.setTargetAtTime(fbAmt, now, 0.02);
-        mod2FbR.gain.setTargetAtTime(fbAmt, now, 0.02);
-        mod2LfoGainL.gain.setTargetAtTime(depthSec, now, 0.02);
-        mod2LfoGainR.gain.setTargetAtTime(m2Type === 'Vibe' ? depthSec : -depthSec, now, 0.02);
+        setM2(mod2FbL.gain, fbAmt);
+        setM2(mod2FbR.gain, fbAmt);
+        setM2(mod2LfoGainL.gain, depthSec);
+        setM2(mod2LfoGainR.gain, m2Type === 'Vibe' ? depthSec : -depthSec);
         const dryAmt = m2Type === 'Vibe' ? 0 : 1 - fx.mod2.mix * 0.45;
-        mod2Dry.gain.setTargetAtTime(dryAmt, now, 0.02);
-        mod2Wet.gain.setTargetAtTime(m2Type === 'Vibe' ? 1 : fx.mod2.mix, now, 0.02);
+        setM2(mod2Dry.gain, dryAmt);
+        setM2(mod2Wet.gain, m2Type === 'Vibe' ? 1 : fx.mod2.mix);
       }
     }
 
-    // Amp & EQ (with drive makeup gain and true 24dB/oct cascaded LP24 / HP24 filters)
-    eqMid.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, 0.02);
-    if (active && fx.ampEq.enabled) {
+    // Amp & EQ (instant 4ms switch on enable/disable; true 24dB/oct cascaded LP24 / HP24)
+    const ampOn = active && fx.ampEq.enabled;
+    const ampSwitched = ampOn !== wasAmpOn;
+    wasAmpOn = ampOn;
+    const setAmp = (p: AudioParam, v: number) =>
+      ampSwitched ? snapParam(p, v, now) : p.setTargetAtTime(v, now, FX_PARAM_TC);
+    eqMid.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, FX_PARAM_TC);
+    if (ampOn) {
       const m = fx.ampEq.model;
       const isFilterModel = m === 'LP24' || m === 'HP24';
       const varBoost = fx.ampEq.variation ? 0.18 : 0;
@@ -762,48 +839,47 @@ function buildLayerFxChain(
       const driveActive = totalDrive > 0.01;
       shaper.oversample = !IS_MOBILE_AUDIO && driveActive ? '2x' : 'none';
       shaper.curve = makeDriveCurve(totalDrive);
-      shaperBypassGain.gain.setTargetAtTime(driveActive ? 0 : 1, now, 0.02);
-      shaperWetGain.gain.setTargetAtTime(driveActive ? 2.1 : 0, now, 0.02);
-      // Warm makeup gain keeps driven amps bold & punchy without overloading bus
-      ampMakeup.gain.setTargetAtTime(1 + totalDrive * 0.2, now, 0.02);
+      setAmp(shaperBypassGain.gain, driveActive ? 0 : 1);
+      setAmp(shaperWetGain.gain, driveActive ? 2.1 : 0);
+      setAmp(ampMakeup.gain, 1 + totalDrive * 0.2);
       if (isFilterModel) {
         const fType = m === 'HP24' ? 'highpass' : 'lowpass';
         const fFreq = fx.ampEq.midFreq ?? 950;
         const fQ = Math.max(0.7, 1.1 + Math.max(0, fx.ampEq.mid) * 0.65);
         ampToneFilter.type = fType;
         ampToneFilter2.type = fType;
-        ampToneFilter.frequency.setTargetAtTime(fFreq, now, 0.02);
-        ampToneFilter2.frequency.setTargetAtTime(fFreq, now, 0.02);
-        ampToneFilter.Q.setTargetAtTime(fQ, now, 0.02);
-        ampToneFilter2.Q.setTargetAtTime(Math.max(0.7, fQ * 0.85), now, 0.02);
-        eqMid.gain.setTargetAtTime(0, now, 0.02);
+        setAmp(ampToneFilter.frequency, fFreq);
+        setAmp(ampToneFilter2.frequency, fFreq);
+        setAmp(ampToneFilter.Q, fQ);
+        setAmp(ampToneFilter2.Q, Math.max(0.7, fQ * 0.85));
+        setAmp(eqMid.gain, 0);
       } else {
         const cabCutoff = m === 'Small' ? 3800 : m === 'ToRotary' ? 5200 : 18500;
         ampToneFilter.type = 'lowpass';
         ampToneFilter2.type = 'lowpass';
-        ampToneFilter.frequency.setTargetAtTime(cabCutoff, now, 0.02);
-        ampToneFilter2.frequency.setTargetAtTime(18500, now, 0.02);
-        ampToneFilter.Q.setTargetAtTime(0.75, now, 0.02);
-        ampToneFilter2.Q.setTargetAtTime(0.5, now, 0.02);
-        eqMid.gain.setTargetAtTime(fx.ampEq.mid + modelMid, now, 0.02);
+        setAmp(ampToneFilter.frequency, cabCutoff);
+        setAmp(ampToneFilter2.frequency, 18500);
+        setAmp(ampToneFilter.Q, 0.75);
+        setAmp(ampToneFilter2.Q, 0.5);
+        setAmp(eqMid.gain, fx.ampEq.mid + modelMid);
       }
-      eqBass.gain.setTargetAtTime(fx.ampEq.bass + modelBass, now, 0.02);
-      eqTreble.gain.setTargetAtTime(fx.ampEq.treble + modelTreb, now, 0.02);
+      setAmp(eqBass.gain, fx.ampEq.bass + modelBass);
+      setAmp(eqTreble.gain, fx.ampEq.treble + modelTreb);
     } else {
       shaper.oversample = 'none';
-      shaperBypassGain.gain.setTargetAtTime(1, now, 0.02);
-      shaperWetGain.gain.setTargetAtTime(0, now, 0.02);
-      ampMakeup.gain.setTargetAtTime(1.0, now, 0.02);
+      setAmp(shaperBypassGain.gain, 1);
+      setAmp(shaperWetGain.gain, 0);
+      setAmp(ampMakeup.gain, 1.0);
       ampToneFilter.type = 'lowpass';
       ampToneFilter2.type = 'lowpass';
-      ampToneFilter.frequency.setTargetAtTime(18500, now, 0.02);
-      ampToneFilter2.frequency.setTargetAtTime(18500, now, 0.02);
-      eqBass.gain.setTargetAtTime(0, now, 0.02);
-      eqMid.gain.setTargetAtTime(0, now, 0.02);
-      eqTreble.gain.setTargetAtTime(0, now, 0.02);
+      setAmp(ampToneFilter.frequency, 18500);
+      setAmp(ampToneFilter2.frequency, 18500);
+      setAmp(eqBass.gain, 0);
+      setAmp(eqMid.gain, 0);
+      setAmp(eqTreble.gain, 0);
     }
 
-    // Delay (true L->R->L cross-fed ping-pong when pingPong is enabled)
+    // Delay (true L->R->L cross-fed ping-pong; instant 4ms switch on enable/disable)
     let delaySec = fx.delay.timeMs / 1000;
     if (fx.delay.sync) {
       const beatSec = 60 / Math.max(40, bpm);
@@ -818,58 +894,64 @@ function buildLayerFxChain(
       delaySec = beatSec * mult;
     }
     delaySec = Math.max(0.02, Math.min(1.8, delaySec));
-    delayL.delayTime.setTargetAtTime(delaySec, now, 0.02);
-    delayR.delayTime.setTargetAtTime(fx.delay.pingPong ? delaySec * 0.75 : delaySec, now, 0.02);
-    delayInL.gain.setTargetAtTime(1, now, 0.02);
-    delayInR.gain.setTargetAtTime(fx.delay.pingPong ? 0 : 1, now, 0.02);
+    delayL.delayTime.setTargetAtTime(delaySec, now, FX_PARAM_TC);
+    delayR.delayTime.setTargetAtTime(fx.delay.pingPong ? delaySec * 0.75 : delaySec, now, FX_PARAM_TC);
+    delayInL.gain.setTargetAtTime(1, now, FX_PARAM_TC);
+    delayInR.gain.setTargetAtTime(fx.delay.pingPong ? 0 : 1, now, FX_PARAM_TC);
     const fMode = fx.delay.filterMode ?? 'LP';
     delayLpL.type = fMode === 'HP' ? 'highpass' : fMode === 'BP' ? 'bandpass' : 'lowpass';
     delayLpR.type = delayLpL.type;
-    delayLpL.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, 0.02);
-    delayLpR.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, 0.02);
-    delayLpL.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, 0.02);
-    delayLpR.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, 0.02);
+    delayLpL.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, FX_PARAM_TC);
+    delayLpR.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, FX_PARAM_TC);
+    delayLpL.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, FX_PARAM_TC);
+    delayLpR.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, FX_PARAM_TC);
 
-    if (active && fx.delay.enabled && fx.delay.mix > 0.001) {
+    const delayOn = active && fx.delay.enabled && fx.delay.mix > 0.001;
+    const delaySwitched = delayOn !== wasDelayOn;
+    wasDelayOn = delayOn;
+    const setDly = (p: AudioParam, v: number) =>
+      delaySwitched ? snapParam(p, v, now) : p.setTargetAtTime(v, now, FX_PARAM_TC);
+    if (delayOn) {
       const safeFb = Math.min(0.84, fx.delay.feedback);
-      delayFbL.gain.setTargetAtTime(safeFb, now, 0.02);
-      delayFbR.gain.setTargetAtTime(safeFb, now, 0.02);
-      delayDry.gain.setTargetAtTime(1, now, 0.02);
-      delayWet.gain.setTargetAtTime(fx.delay.mix, now, 0.02);
+      setDly(delayFbL.gain, safeFb);
+      setDly(delayFbR.gain, safeFb);
+      setDly(delayDry.gain, 1);
+      setDly(delayWet.gain, fx.delay.mix);
     } else {
-      delayFbL.gain.setTargetAtTime(0, now, 0.02);
-      delayFbR.gain.setTargetAtTime(0, now, 0.02);
-      delayDry.gain.setTargetAtTime(1, now, 0.02);
-      delayWet.gain.setTargetAtTime(0, now, 0.02);
+      setDly(delayFbL.gain, 0);
+      setDly(delayFbR.gain, 0);
+      setDly(delayDry.gain, 1);
+      setDly(delayWet.gain, 0);
     }
 
-    // Reverb (detach Convolver buffer when bypassed/inactive so FFT convolution uses 0 CPU)
-    if (active && fx.reverb.enabled && fx.reverb.mix > 0.001) {
+    // Reverb (KEEP ConvolverNode IR buffer cached when bypassed so OFF->ON is instantaneous with ZERO FFT rebuild stall!)
+    const revOn = active && fx.reverb.enabled && fx.reverb.mix > 0.001;
+    const revSwitched = revOn !== wasRevOn;
+    wasRevOn = revOn;
+    if (revOn) {
       if (convolver) {
         const revTone = fx.reverb.tone ?? 'Normal';
         const effSize = fx.reverb.variation ? Math.min(1, fx.reverb.size + 0.25) : fx.reverb.size;
         const effDamp = fx.reverb.variation ? Math.max(0.08, fx.reverb.damp - 0.15) : fx.reverb.damp;
         const revSig = `${fx.reverb.type}:${effSize.toFixed(2)}:${effDamp.toFixed(2)}:${revTone}`;
-        if (revSig !== lastRevSig) {
+        if (revSig !== lastRevSig || !convolver.buffer) {
           lastRevSig = revSig;
           convolver.buffer = getOrCreateReverbImpulse(ctx, revSig, fx.reverb.type, effSize, effDamp, revTone);
         }
+        setConvolverConnected(true);
       }
-      revDry.gain.cancelScheduledValues(now);
-      revDry.gain.setTargetAtTime(1 - fx.reverb.mix * 0.3, now, 0.015);
-      revWet.gain.cancelScheduledValues(now);
-      revWet.gain.setTargetAtTime(fx.reverb.mix, now, 0.015);
+      if (revSwitched) {
+        snapParam(revDry.gain, 1 - fx.reverb.mix * 0.3, now, FX_SWITCH_RAMP_SEC);
+        snapParam(revWet.gain, fx.reverb.mix, now, FX_SWITCH_RAMP_SEC);
+      } else {
+        revDry.gain.setTargetAtTime(1 - fx.reverb.mix * 0.3, now, FX_PARAM_TC);
+        revWet.gain.setTargetAtTime(fx.reverb.mix, now, FX_PARAM_TC);
+      }
     } else {
-      if (convolver && lastRevSig !== '') {
-        lastRevSig = '';
-        convolver.buffer = null;
-      }
-      revDry.gain.cancelScheduledValues(now);
-      revDry.gain.setValueAtTime(revDry.gain.value, now);
-      revDry.gain.linearRampToValueAtTime(1, now + 0.015);
-      revWet.gain.cancelScheduledValues(now);
-      revWet.gain.setValueAtTime(revWet.gain.value, now);
-      revWet.gain.linearRampToValueAtTime(0, now + 0.015);
+      // Mute immediately with 4ms click-free ramp; keep convolver.buffer cached & disconnect idle FFT after 220ms
+      snapParam(revDry.gain, 1, now, FX_SWITCH_RAMP_SEC);
+      snapParam(revWet.gain, 0, now, FX_SWITCH_RAMP_SEC);
+      setConvolverConnected(false);
     }
   };
 
@@ -883,10 +965,15 @@ function buildLayerFxChain(
         window.clearTimeout(disconnectTimer);
         disconnectTimer = null;
       }
+      if (convIdleTimer !== null) {
+        window.clearTimeout(convIdleTimer);
+        convIdleTimer = null;
+      }
       try {
         stopMod1Lfo();
         stopMod2Lfo();
         disconnectOutput();
+        if (convolver) convolver.buffer = null;
         inputNode.disconnect();
       } catch {
         // Ignore cleanup errors
@@ -956,11 +1043,42 @@ function buildFxGraph(
     IS_MOBILE_AUDIO && (typeof OfflineAudioContext === 'undefined' || !(ctx instanceof OfflineAudioContext));
   const sharedRevSend = useSharedMobileReverb ? ctx.createGain() : undefined;
   const sharedRevConvolver = useSharedMobileReverb ? ctx.createConvolver() : undefined;
+  let sharedRevConnected = false;
+  let sharedRevIdleTimer: number | null = null;
+  let sharedRevActive = false;
   if (sharedRevSend && sharedRevConvolver) {
-    sharedRevSend.gain.value = 1.0;
+    sharedRevSend.gain.value = 0;
     sharedRevSend.connect(sharedRevConvolver);
-    sharedRevConvolver.connect(compressor);
   }
+  const setSharedRevConnected = (on: boolean) => {
+    if (!sharedRevConvolver) return;
+    if (on) {
+      if (sharedRevIdleTimer !== null) {
+        window.clearTimeout(sharedRevIdleTimer);
+        sharedRevIdleTimer = null;
+      }
+      if (!sharedRevConnected) {
+        try {
+          sharedRevConvolver.connect(compressor);
+          sharedRevConnected = true;
+        } catch {
+          // ignore
+        }
+      }
+    } else if (sharedRevConnected && sharedRevIdleTimer === null) {
+      sharedRevIdleTimer = window.setTimeout(() => {
+        sharedRevIdleTimer = null;
+        if (!sharedRevActive && sharedRevConnected) {
+          try {
+            sharedRevConvolver.disconnect(compressor);
+            sharedRevConnected = false;
+          } catch {
+            // ignore
+          }
+        }
+      }, 220);
+    }
+  };
   let lastSharedRevSig = '';
 
   const layerChains = {} as Record<LayerId, LayerFxNodes>;
@@ -989,7 +1107,7 @@ function buildFxGraph(
         p.layers[id]
       );
     }
-    if (sharedRevConvolver) {
+    if (sharedRevConvolver && sharedRevSend) {
       let chosenRev: FxRackParams['reverb'] | null = null;
       for (const id of ALL_LAYER_IDS) {
         const layerEnabled = p.layers[id]?.enabled !== false;
@@ -1004,7 +1122,7 @@ function buildFxGraph(
         const effSize = chosenRev.variation ? Math.min(1, chosenRev.size + 0.25) : chosenRev.size;
         const effDamp = chosenRev.variation ? Math.max(0.08, chosenRev.damp - 0.15) : chosenRev.damp;
         const revSig = `${chosenRev.type}:${effSize.toFixed(2)}:${effDamp.toFixed(2)}:${revTone}`;
-        if (revSig !== lastSharedRevSig) {
+        if (revSig !== lastSharedRevSig || !sharedRevConvolver.buffer) {
           lastSharedRevSig = revSig;
           sharedRevConvolver.buffer = getOrCreateReverbImpulse(
             ctx,
@@ -1015,28 +1133,34 @@ function buildFxGraph(
             revTone
           );
         }
-      } else if (lastSharedRevSig !== '') {
-        lastSharedRevSig = '';
-        sharedRevConvolver.buffer = null;
+        if (!sharedRevActive) {
+          sharedRevActive = true;
+          setSharedRevConnected(true);
+          snapParam(sharedRevSend.gain, 1.0, now, FX_SWITCH_RAMP_SEC);
+        }
+      } else if (sharedRevActive) {
+        // Keep sharedRevConvolver.buffer cached so re-enabling Reverb is instantaneous with zero FFT stall!
+        sharedRevActive = false;
+        snapParam(sharedRevSend.gain, 0, now, FX_SWITCH_RAMP_SEC);
+        setSharedRevConnected(false);
       }
     }
     const anyCompFast = ALL_LAYER_IDS.some((id) => Boolean(getLayerFx(p, id).comp?.fast));
-    compressor.attack.setTargetAtTime(anyCompFast ? 0.002 : 0.015, now, 0.02);
-    compressor.threshold.setTargetAtTime(p.masterCompThreshold, now, 0.02);
-    compressor.ratio.setTargetAtTime(p.masterCompRatio, now, 0.02);
-    // Calibrated makeup gain adds studio focus without saturating mobile AudioTrack
+    compressor.attack.setTargetAtTime(anyCompFast ? 0.002 : 0.015, now, FX_PARAM_TC);
+    compressor.threshold.setTargetAtTime(p.masterCompThreshold, now, FX_PARAM_TC);
+    compressor.ratio.setTargetAtTime(p.masterCompRatio, now, FX_PARAM_TC);
     const compOn = p.masterCompRatio > 1.2;
     const makeupDb = compOn
       ? Math.min(1.8, Math.max(0.2, (-p.masterCompThreshold - 4) * 0.08 + (p.masterCompRatio - 1) * 0.14))
       : 0;
-    compMakeup.gain.setTargetAtTime(Math.pow(10, makeupDb / 20), now, 0.02);
-    masterGain.gain.setTargetAtTime(p.masterLevel * 0.58, now, 0.02);
+    compMakeup.gain.setTargetAtTime(Math.pow(10, makeupDb / 20), now, FX_PARAM_TC);
+    masterGain.gain.setTargetAtTime(p.masterLevel * 0.58, now, FX_PARAM_TC);
 
     const trimLinear = Math.pow(10, currentSettings.masterTrimDb / 20);
-    trimGain.gain.setTargetAtTime(trimLinear, now, 0.02);
+    trimGain.gain.setTargetAtTime(trimLinear, now, FX_PARAM_TC);
     stereoToMono.channelCount = currentSettings.stereoMode === 'Mono' ? 1 : 2;
-    safetyLimiter.ratio.setTargetAtTime(currentSettings.limiterEnabled ? 20 : 1, now, 0.02);
-    safetyLimiter.threshold.setTargetAtTime(currentSettings.limiterEnabled ? -5.5 : 0, now, 0.02);
+    safetyLimiter.ratio.setTargetAtTime(currentSettings.limiterEnabled ? 20 : 1, now, FX_PARAM_TC);
+    safetyLimiter.threshold.setTargetAtTime(currentSettings.limiterEnabled ? -5.5 : 0, now, FX_PARAM_TC);
   };
 
   updateFx(program, initialAudioSettings);
@@ -1049,10 +1173,17 @@ function buildFxGraph(
     tapNode: safetyLimiter,
     updateFx,
     dispose: () => {
+      if (sharedRevIdleTimer !== null) {
+        window.clearTimeout(sharedRevIdleTimer);
+        sharedRevIdleTimer = null;
+      }
       for (const id of ALL_LAYER_IDS) {
         layerChains[id].dispose();
       }
       try {
+        if (sharedRevConvolver) sharedRevConvolver.buffer = null;
+        sharedRevSend?.disconnect();
+        sharedRevConvolver?.disconnect();
         masterGain.disconnect();
         trimGain.disconnect();
         stereoToMono.disconnect();
@@ -1295,7 +1426,8 @@ function triggerLayerVoice(
 
         if (chosenRegion?.buffer) {
           startNpnoFromBuffer(chosenRegion.buffer, t0);
-        } else if (bank.isStreamed) {
+        } else if (bank.isStreamed || IS_MOBILE_AUDIO) {
+          // Off-main-thread Worker decode avoids UI freezes & audio underruns during rapid glissandos
           const requestedAt = typeof performance !== 'undefined' ? performance.now() : 0;
           void getOrDecodeNpnoStrokeAsync(bank, pick.stroke.strokeIndex, ctx)
             .then((asyncReg) => {
@@ -1303,8 +1435,9 @@ function triggerLayerVoice(
               if (!stoppedNpno && !cancelledStream) {
                 startNpnoFromBuffer(asyncReg.buffer, Math.max(t0, ctx.currentTime));
               } else if (
+                !isRapidGlissando &&
                 typeof performance !== 'undefined' &&
-                performance.now() - requestedAt < 200
+                performance.now() - requestedAt < 140
               ) {
                 startNpnoFromBuffer(asyncReg.buffer, ctx.currentTime, true);
               }
@@ -1314,24 +1447,6 @@ function triggerLayerVoice(
                 err instanceof Error ? `Erro .NPNO: ${err.message}` : `Falha ao carregar stroke.`
               );
             });
-        } else if (IS_MOBILE_AUDIO) {
-          const requestedAt = typeof performance !== 'undefined' ? performance.now() : 0;
-          window.setTimeout(() => {
-            if (stoppedNpno && typeof performance !== 'undefined' && performance.now() - requestedAt > 200) {
-              return;
-            }
-            try {
-              const dec = getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
-              if (!dec?.buffer) return;
-              if (!stoppedNpno && !cancelledStream) {
-                startNpnoFromBuffer(dec.buffer, Math.max(t0, ctx.currentTime));
-              } else if (typeof performance !== 'undefined' && performance.now() - requestedAt < 200) {
-                startNpnoFromBuffer(dec.buffer, ctx.currentTime, true);
-              }
-            } catch {
-              // ignore non-blocking decode failure
-            }
-          }, 0);
         }
 
         if (chosenRegion?.buffer || bank.isStreamed || IS_MOBILE_AUDIO) {
@@ -1398,7 +1513,10 @@ function triggerLayerVoice(
       if (z0.sustainLevel < 0.99) {
         voiceGain.gain.exponentialRampToValueAtTime(sust, t0 + att + dec);
       }
-      releaseSec = Math.max(0.04, z0.releaseSec);
+      releaseSec =
+        IS_MOBILE_AUDIO && isRapidGlissando
+          ? Math.min(0.14, Math.max(0.04, z0.releaseSec))
+          : Math.max(0.04, z0.releaseSec);
 
       let cancelled = false;
       let stoppedSample = false;
@@ -1497,9 +1615,10 @@ function triggerLayerVoice(
               return;
             }
             if (
+              !isRapidGlissando &&
               zone.loopMode === 'none' &&
               typeof performance !== 'undefined' &&
-              performance.now() - requestedAt < 250
+              performance.now() - requestedAt < 180
             ) {
               cancelled = false;
               startZoneSource(zone, buf);
@@ -2052,7 +2171,7 @@ export class StageAudioEngine {
         const opts: AudioContextOptions = {
           latencyHint:
             isAndroid && this.audioSettings.latencyMode === 'interactive'
-              ? 0.045
+              ? 0.024
               : this.audioSettings.latencyMode,
         };
         if (this.audioSettings.sampleRate > 0) {
@@ -2268,6 +2387,7 @@ export class StageAudioEngine {
   private dispatchNoteOn(midiNote: number, curvedVel: number, midiChannel: number) {
     if (!this.ctx || !this.graph) return;
     this.heldNotes.add(midiNote);
+    markNpnoUserPlaying();
 
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const dtMs = nowMs - this.lastNoteOnMs;
