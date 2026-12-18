@@ -70,6 +70,8 @@ public class AudioRouterPlugin extends Plugin {
     private AudioManager audioManager;
     private AudioDeviceCallback deviceCallback;
     private AudioFocusRequest focusRequest;
+    private int lastPrimedDeviceId = -1;
+    private boolean hasAudioFocus = false;
 
     private static boolean isUsbType(int type) {
         return type == AudioDeviceInfo.TYPE_USB_DEVICE
@@ -198,16 +200,22 @@ public class AudioRouterPlugin extends Plugin {
                         .setWillPauseWhenDucked(false)
                         .build();
                 }
-                audioManager.requestAudioFocus(focusRequest);
-            } else {
-                audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                if (!hasAudioFocus) {
+                    int granted = audioManager.requestAudioFocus(focusRequest);
+                    hasAudioFocus = (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+                }
+            } else if (!hasAudioFocus) {
+                int granted = audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                hasAudioFocus = (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private void primeUsbMediaRoute(AudioDeviceInfo target) {
+    private void primeUsbMediaRoute(AudioDeviceInfo target, boolean force) {
         if (target == null) return;
+        if (!force && target.getId() == lastPrimedDeviceId) return;
+        lastPrimedDeviceId = target.getId();
         AudioTrack track = null;
         try {
             int sampleRate = 48000;
@@ -272,13 +280,14 @@ public class AudioRouterPlugin extends Plugin {
                     }
                     requestMediaFocusAndMode();
                     if (addedUsb != null) {
-                        primeUsbMediaRoute(addedUsb);
+                        primeUsbMediaRoute(addedUsb, true);
                     }
                     notifyListeners("audioDevicesChanged", buildDevicesPayload());
                 }
 
                 @Override
                 public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    lastPrimedDeviceId = -1;
                     requestMediaFocusAndMode();
                     notifyListeners("audioDevicesChanged", buildDevicesPayload());
                 }
@@ -331,7 +340,7 @@ public class AudioRouterPlugin extends Plugin {
             target = firstUsb;
         }
         if (target != null) {
-            primeUsbMediaRoute(target);
+            primeUsbMediaRoute(target, false);
         }
 
         JSObject ret = new JSObject();
