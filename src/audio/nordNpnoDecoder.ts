@@ -100,6 +100,8 @@ export interface NpnoRuntimeBank {
   warmScheduled?: boolean;
   prefetchQueue?: number[];
   prefetchRunning?: boolean;
+  priorityQueue?: number[];
+  priorityRunning?: boolean;
 }
 
 function readAsciiRange(bytes: Uint8Array, start: number, end: number): string {
@@ -710,6 +712,106 @@ export async function getOrDecodeNpnoStrokeAsync(
   return task;
 }
 
+export function findNearestCachedNpnoStroke(
+  bank: NpnoRuntimeBank,
+  midiNote: number,
+  velocity: number,
+  ctx?: BaseAudioContext | null
+): { region: CachedRegion; rootMidi: number; fineTuneCents: number } | null {
+  if (bank.decodedStrokes.size === 0) return null;
+  const clampedMidi = Math.max(0, Math.min(127, Math.round(midiNote)));
+  const vel = Math.max(1, Math.min(127, Math.round(velocity)));
+  const exactRoot = resolveNpnoRootForMidi(bank.index, clampedMidi);
+
+  const tryRoot = (rootMidi: number) => {
+    const list = bank.index.strokesByRoot.get(rootMidi);
+    if (!list || list.length === 0) return null;
+    let bestReg: CachedRegion | null = null;
+    let bestDiff = Infinity;
+    for (const s of list) {
+      const reg = bank.decodedStrokes.get(s.strokeIndex);
+      if (!reg || (!reg.buffer && !reg.pcm)) continue;
+      const midVel = (s.velMin + s.velMax) * 0.5;
+      const diff = vel >= s.velMin && vel <= s.velMax ? 0 : Math.abs(vel - midVel);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestReg = getCachedNpnoStroke(bank, s.strokeIndex, ctx);
+        if (diff === 0) break;
+      }
+    }
+    if (!bestReg) return null;
+    return {
+      region: bestReg,
+      rootMidi,
+      fineTuneCents: bank.index.fineTuneCents[clampedMidi] ?? 0,
+    };
+  };
+
+  if (exactRoot !== null) {
+    const sameRoot = tryRoot(exactRoot);
+    if (sameRoot) return sameRoot;
+  }
+
+  // Search nearby covered roots within +/- 5 semitones so fast touch glissandos never stall or go silent
+  let bestNearbyRoot: number | null = null;
+  let bestRootDist = Infinity;
+  for (const r of bank.index.coveredRoots) {
+    const d = Math.abs(r - clampedMidi);
+    if (d <= 5 && d < bestRootDist) {
+      const candidate = tryRoot(r);
+      if (candidate) {
+        bestRootDist = d;
+        bestNearbyRoot = r;
+        if (d <= 1) return candidate;
+      }
+    }
+  }
+  if (bestNearbyRoot !== null) {
+    return tryRoot(bestNearbyRoot);
+  }
+  return null;
+}
+
+export function enqueuePriorityNpnoDecode(
+  bank: NpnoRuntimeBank,
+  strokeIndex: number,
+  ctx?: BaseAudioContext | null
+): void {
+  if (bank.decodedStrokes.has(strokeIndex) || bank.pendingDecodes?.has(strokeIndex)) return;
+  if (!bank.fileBytes && (!bank.isStreamed || !bank.sourceFile)) return;
+  if (!bank.priorityQueue) bank.priorityQueue = [];
+  if (bank.priorityQueue.includes(strokeIndex)) return;
+  if (bank.priorityQueue.length >= 6) {
+    bank.priorityQueue.shift();
+  }
+  bank.priorityQueue.push(strokeIndex);
+  if (bank.priorityRunning) return;
+
+  bank.priorityRunning = true;
+  const step = () => {
+    const nextIdx = bank.priorityQueue?.shift();
+    if (nextIdx === undefined) {
+      bank.priorityRunning = false;
+      return;
+    }
+    if (bank.fileBytes) {
+      try {
+        getOrDecodeNpnoStroke(bank, nextIdx, ctx);
+      } catch {
+        // ignore decode error
+      }
+      setTimeout(step, 4);
+    } else {
+      void getOrDecodeNpnoStrokeAsync(bank, nextIdx, ctx)
+        .catch(() => null)
+        .finally(() => {
+          setTimeout(step, 8);
+        });
+    }
+  };
+  setTimeout(step, 0);
+}
+
 export function enqueueNpnoPrefetch(
   bank: NpnoRuntimeBank,
   strokeIndex: number,
@@ -750,21 +852,29 @@ export function scheduleNpnoBackgroundWarm(
 
   const seen = new Set<number>();
   const queue: number[] = [];
-  const startMidi = bank.isStreamed ? 48 : 36;
-  const endMidi = bank.isStreamed ? 76 : 96;
-  const vels = bank.isStreamed ? [96] : [96, 127];
 
-  for (const vel of vels) {
-    for (let midi = startMidi; midi <= endMidi; midi += bank.isStreamed ? 2 : 1) {
-      const pick = pickNpnoStrokeForNote(bank.index, midi, vel);
+  // Warm one mid-velocity stroke per sampled root across the full 88-key range first
+  for (const rootMidi of bank.index.coveredRoots) {
+    const pick = pickNpnoStrokeForNote(bank.index, rootMidi, 88);
+    if (!pick) continue;
+    const idx = pick.stroke.strokeIndex;
+    if (seen.has(idx) || bank.decodedStrokes.has(idx)) continue;
+    seen.add(idx);
+    queue.push(idx);
+    if (queue.length >= (bank.isStreamed ? 30 : 44)) break;
+  }
+
+  // On desktop in-memory banks, also prewarm forte velocity strokes
+  if (!bank.isStreamed && !IS_MOBILE_NPNO) {
+    for (let midi = 36; midi <= 96; midi++) {
+      const pick = pickNpnoStrokeForNote(bank.index, midi, 127);
       if (!pick) continue;
       const idx = pick.stroke.strokeIndex;
       if (seen.has(idx) || bank.decodedStrokes.has(idx)) continue;
       seen.add(idx);
       queue.push(idx);
-      if (queue.length >= (bank.isStreamed ? 18 : 88)) break;
+      if (queue.length >= 88) break;
     }
-    if (queue.length >= (bank.isStreamed ? 18 : 88)) break;
   }
 
   if (queue.length === 0) return;
@@ -779,16 +889,16 @@ export function scheduleNpnoBackgroundWarm(
       } catch {
         // ignore background warm failure
       }
-      setTimeout(tick, 18);
+      setTimeout(tick, IS_MOBILE_NPNO ? 16 : 12);
     } else if (bank.sourceFile) {
       void getOrDecodeNpnoStrokeAsync(bank, strokeIndex, ctx)
         .catch(() => null)
         .finally(() => {
-          setTimeout(tick, 36);
+          setTimeout(tick, 32);
         });
     }
   };
-  setTimeout(tick, 90);
+  setTimeout(tick, 60);
 }
 
 export function prewarmNpnoAnchorStrokes(
@@ -800,9 +910,10 @@ export function prewarmNpnoAnchorStrokes(
     return 0;
   }
   const seen = new Set<number>();
-  const velocities = IS_MOBILE_NPNO ? [88, 127] : [64, 100, 127];
+  const anchors = IS_MOBILE_NPNO ? [60, 72] : NPNO_ANCHOR_MIDI_NOTES;
+  const velocities = IS_MOBILE_NPNO ? [88] : [64, 100, 127];
   let count = 0;
-  for (const anchorMidi of NPNO_ANCHOR_MIDI_NOTES) {
+  for (const anchorMidi of anchors) {
     for (const vel of velocities) {
       const pick = pickNpnoStrokeForNote(bank.index, anchorMidi, vel);
       if (!pick) continue;
@@ -821,9 +932,10 @@ export async function prewarmNpnoAnchorStrokesAsync(
   ctx?: BaseAudioContext | null
 ): Promise<number> {
   const seen = new Set<number>();
-  const velocities = IS_MOBILE_NPNO ? [96] : [64, 100, 127];
+  const anchors = IS_MOBILE_NPNO ? [60, 72] : NPNO_ANCHOR_MIDI_NOTES;
+  const velocities = IS_MOBILE_NPNO ? [88] : [64, 100, 127];
   const strokeIndices: number[] = [];
-  for (const anchorMidi of NPNO_ANCHOR_MIDI_NOTES) {
+  for (const anchorMidi of anchors) {
     for (const vel of velocities) {
       const pick = pickNpnoStrokeForNote(bank.index, anchorMidi, vel);
       if (!pick || seen.has(pick.stroke.strokeIndex)) continue;

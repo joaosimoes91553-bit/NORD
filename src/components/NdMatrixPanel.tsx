@@ -150,9 +150,14 @@ const SPRITES_SLATE_URL = `/assets/baked/panel_sprites_2x.png?v=${RUNTIME_ASSET_
 
 function detectLowMemOrTouchDevice(): boolean {
   if (typeof window === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+    return true;
+  }
   const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  // Use lossless 1x plate only on genuinely low-RAM devices (3-4 GB) so high-RAM phones (e.g. 8 GB S21+) and desktop keep crisp 2x PNG plates.
   if (typeof navMem === 'number' && navMem <= 4) return true;
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 1400) {
+    return true;
+  }
   return false;
 }
 
@@ -327,7 +332,8 @@ interface NdMatrixPanelProps {
   activeSynthLayer: 'synthA' | 'synthB' | 'synthC';
   fxFocusLayer: LayerId;
   transposeSemitones: number;
-  activeNotes: Set<number>;
+  activeNotes?: Set<number>;
+  subscribeActiveNotes?: (listener: (notes: Set<number>) => void) => () => void;
   sustainDown: boolean;
   onSelectOrganLayer: (id: 'organA' | 'organB') => void;
   onSelectPianoLayer: (id: 'pianoA' | 'pianoB') => void;
@@ -470,6 +476,199 @@ function filterCurvePath(cutoff: number, resonance: number): string {
   return `M 10 26 L ${Math.max(12, cx - 12)} 26 Q ${cx} ${peakY} ${Math.min(114, cx + 10)} 36 L 118 42`;
 }
 
+interface KeybedOverlaysLayerProps {
+  showKeysNow: boolean;
+  activeNotes?: Set<number>;
+  subscribeActiveNotes?: (listener: (notes: Set<number>) => void) => () => void;
+  midiLedRef: React.RefObject<HTMLDivElement | null>;
+  midiLedColorRef: React.MutableRefObject<string>;
+  mapRect: (nx: number, ny: number, nw: number, nh: number, s: number) => MappedBox;
+  scale: number;
+  keyPlateW: number;
+  keyPlateH: number;
+  activePlateUrl: string;
+  accentHex: string;
+  isLowMemOrTouch: boolean;
+}
+
+const EMPTY_NOTES = new Set<number>();
+
+const KeybedOverlaysLayer = React.memo<KeybedOverlaysLayerProps>(
+  ({
+    showKeysNow,
+    activeNotes,
+    subscribeActiveNotes,
+    midiLedRef,
+    midiLedColorRef,
+    mapRect,
+    scale,
+    keyPlateW,
+    keyPlateH,
+    activePlateUrl,
+    accentHex,
+    isLowMemOrTouch,
+  }) => {
+    const [liveNotes, setLiveNotes] = useState<Set<number>>(() => activeNotes ?? EMPTY_NOTES);
+
+    useEffect(() => {
+      if (activeNotes) {
+        setLiveNotes(activeNotes);
+      }
+    }, [activeNotes]);
+
+    useEffect(() => {
+      if (!subscribeActiveNotes) return;
+      return subscribeActiveNotes((notes) => {
+        setLiveNotes(notes);
+        const ledEl = midiLedRef.current;
+        if (ledEl) {
+          const on = notes.size > 0;
+          const col = midiLedColorRef.current || accentHex;
+          ledEl.style.background = on
+            ? `radial-gradient(circle at 35% 35%, #ffffff 0%, ${col} 42%, ${col} 100%)`
+            : '#2B2226';
+          ledEl.style.boxShadow = on && !isLowMemOrTouch
+            ? `0 0 6px ${col}, 0 0 2px ${col}`
+            : '';
+        }
+      });
+    }, [subscribeActiveNotes, midiLedRef, midiLedColorRef, accentHex, isLowMemOrTouch]);
+
+    const pressedWhiteKeys = useMemo(
+      () => (showKeysNow && liveNotes.size > 0 ? LAYOUT.keys.filter((k) => !k.black && liveNotes.has(k.midi)) : []),
+      [showKeysNow, liveNotes]
+    );
+
+    const overlappingBlackKeys = useMemo(() => {
+      if (!showKeysNow || liveNotes.size === 0) return [];
+      return LAYOUT.keys.filter((k) => {
+        if (!k.black) return false;
+        if (liveNotes.has(k.midi)) return true;
+        return pressedWhiteKeys.some(
+          (w) => k.x < w.x + w.w && k.x + k.w > w.x && k.y < w.y + w.h && k.y + k.h > w.y
+        );
+      });
+    }, [showKeysNow, liveNotes, pressedWhiteKeys]);
+
+    if (!showKeysNow || (pressedWhiteKeys.length === 0 && overlappingBlackKeys.length === 0)) {
+      return null;
+    }
+
+    const shiftY = Math.max(1.5, 2 * scale);
+    return (
+      <>
+        {pressedWhiteKeys.map((k) => {
+          const box = mapRect(k.x, k.y, k.w, k.h, scale);
+          return (
+            <React.Fragment key={`pw-${k.midi}`}>
+              <div
+                style={{
+                  position: 'absolute',
+                  left: box.left,
+                  top: box.top,
+                  width: box.width,
+                  height: shiftY + 1,
+                  background: '#587A7C',
+                  pointerEvents: 'none',
+                }}
+              />
+              <div
+                style={{
+                  position: 'absolute',
+                  left: box.left,
+                  top: box.top + shiftY,
+                  width: box.width,
+                  height: box.height,
+                  background:
+                    'linear-gradient(180deg, #a9d6d6 0%, #c5e8e5 20%, #d3efe9 88%, #acd3d1 100%)',
+                  borderRight: '1px solid #9d957f',
+                  borderBottom: '1px solid #8fb4b2',
+                  boxShadow: isLowMemOrTouch
+                    ? undefined
+                    : 'inset 0 3px 3px rgba(0,0,0,0.16), inset 1.5px 0 2px rgba(0,0,0,0.12)',
+                  pointerEvents: 'none',
+                }}
+              />
+            </React.Fragment>
+          );
+        })}
+
+        {overlappingBlackKeys.map((k) => {
+          const box = mapRect(k.x, k.y, k.w, k.h, scale);
+          const isPressed = liveNotes.has(k.midi);
+          const bgOffsetX = -k.x * keyPlateW;
+          const bgOffsetY = -k.y * keyPlateH;
+
+          return (
+            <React.Fragment key={`bk-${k.midi}`}>
+              {isPressed ? (
+                <>
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: box.left,
+                      top: box.top,
+                      width: box.width,
+                      height: shiftY + 1,
+                      background: '#070A10',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: box.left,
+                      top: box.top + shiftY,
+                      width: box.width,
+                      height: box.height,
+                      ...(isLowMemOrTouch
+                        ? {
+                            background: 'linear-gradient(180deg, #1E242E 0%, #10141C 65%, #07090D 100%)',
+                            boxShadow: `0 0 0 1px ${accentHex}`,
+                          }
+                        : {
+                            backgroundImage: `url(${activePlateUrl})`,
+                            backgroundRepeat: 'no-repeat',
+                            backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
+                            backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
+                            boxShadow: `inset 0 3.5px 4px rgba(0,0,0,0.6), 0 0 0 1px ${accentHex}88`,
+                          }),
+                      pointerEvents: 'none',
+                    }}
+                  />
+                </>
+              ) : (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: box.left,
+                    top: box.top,
+                    width: box.width,
+                    height: box.height,
+                    ...(isLowMemOrTouch
+                      ? {
+                          background: 'linear-gradient(180deg, #272B35 0%, #14171D 60%, #090B0F 100%)',
+                        }
+                      : {
+                          backgroundImage: `url(${activePlateUrl})`,
+                          backgroundRepeat: 'no-repeat',
+                          backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
+                          backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
+                          boxShadow: '2px 2px 3px rgba(0,0,0,0.45)',
+                        }),
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+            </React.Fragment>
+          );
+        })}
+      </>
+    );
+  }
+);
+KeybedOverlaysLayer.displayName = 'KeybedOverlaysLayer';
+
 const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   program,
   programs,
@@ -525,6 +724,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   onRemoveMidiMapping,
   onRegisterMidiExecutor,
   activeNotes,
+  subscribeActiveNotes,
 }) => {
   const [contextMenu, setContextMenu] = useState<{
     controlId: string;
@@ -565,11 +765,15 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const meterLineRef = useRef<SVGPolylineElement | null>(null);
+  const midiLedRef = useRef<HTMLDivElement | null>(null);
+  const midiLedColorRef = useRef<string>('#FF2D38');
+  const keybedRectRef = useRef<DOMRect | null>(null);
 
   const [stageSize, setStageSize] = useState({ width: 1360, height: 680 });
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
-  const [pointerHeldNote, setPointerHeldNote] = useState<number | null>(null);
-  const pointerHeldNotesRef = useRef<Map<number, { rawMidi: number; triggeredMidi: number }>>(new Map());
+  const pointerHeldNotesRef = useRef<
+    Map<number, { rawMidi: number; triggeredMidi: number; lastX: number; lastMs: number }>
+  >(new Map());
   const [pressedBtn, setPressedBtn] = useState<number | null>(null);
   const [hoveredBay, setHoveredBay] = useState<Exclude<BayFocusMode, 'fit'> | null>(null);
   const [pitchBend, setPitchBend] = useState(0);
@@ -931,10 +1135,11 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     return () => obs.disconnect();
   }, []);
 
-  // Reset drag pan offset whenever view preset or bay focus resets
+  // Reset drag pan offset & cached keybed rect whenever view preset, scale, or bay focus resets
   useEffect(() => {
     setPanOffset({ x: 0, y: 0 });
-  }, [viewPreset, bayFocus, zoomScale, showKeybed]);
+    keybedRectRef.current = null;
+  }, [viewPreset, bayFocus, zoomScale, showKeybed, stageSize]);
 
   // Unified Camera + Framing Math (guarantees centered individual bays without leakage)
   const camera = useMemo(() => {
@@ -1293,8 +1498,6 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     [program.layers]
   );
 
-  const hasActiveNotes = activeNotes.size > 0;
-
   const computedLeds = useMemo(() => {
     const m: Record<number, boolean> = { ...ledMap };
     const setById = (id: string, on: boolean) => {
@@ -1455,7 +1658,6 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     setById('fxf-syn-c', fxFocusLayer === 'synthC');
 
     setById('scene2-led', program.scene === 2);
-    setById('midi-led', hasActiveNotes);
 
     const progIdx = programs.findIndex((p) => p.id === selectedProgramId);
     PROG_SLOT_LEDS.forEach((li, i) => {
@@ -1505,7 +1707,6 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
     activeOrganLayer,
     activePianoLayer,
     activeSynthLayer,
-    hasActiveNotes,
     programs,
     selectedProgramId,
     splitOn,
@@ -3276,9 +3477,6 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
         map.clear();
         entries.forEach(releaseEntry);
       }
-
-      const lastEntry = Array.from(map.values()).pop() ?? null;
-      setPointerHeldNote(lastEntry ? lastEntry.triggeredMidi : null);
     },
     [kbHold, arpOn, onNoteOff]
   );
@@ -3300,23 +3498,39 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           return;
         }
       }
-      const rect = e.currentTarget.getBoundingClientRect();
-      const nx = keysNormBounds.minX + ((e.clientX - rect.left) / Math.max(1, rect.width)) * keysNormBounds.normW;
-      const ny = keysNormBounds.minY + ((e.clientY - rect.top) / Math.max(1, rect.height)) * keysNormBounds.normH;
-      const hit = hitTestKey(nx, ny);
+      if (isDown || !keybedRectRef.current) {
+        keybedRectRef.current = e.currentTarget.getBoundingClientRect();
+      }
+      const rect = keybedRectRef.current;
       const prev = pointerHeldNotesRef.current.get(e.pointerId);
+      const nx = keysNormBounds.minX + ((e.clientX - rect.left) / Math.max(1, rect.width)) * keysNormBounds.normW;
+      let ny = keysNormBounds.minY + ((e.clientY - rect.top) / Math.max(1, rect.height)) * keysNormBounds.normH;
+      if (!isDown && prev) {
+        // Keep glissando latched even if finger drifts slightly above/below keybed while sliding horizontally
+        ny = clamp(ny, keysNormBounds.minY + 0.002, keysNormBounds.minY + keysNormBounds.normH - 0.002);
+      }
+      const hit = hitTestKey(nx, ny);
 
       if (hit && (!prev || prev.rawMidi !== hit.midi)) {
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        // Anti-jitter hysteresis on narrow mobile touch keys so sliding along a black/white seam doesn't machine-gun retrigger
+        if (!isDown && prev && nowMs - prev.lastMs < 11 && Math.abs(e.clientX - prev.lastX) < 5) {
+          return;
+        }
         if (prev) {
           releasePointerKey(e.pointerId);
         }
         const t = clamp((ny - hit.y) / Math.max(0.001, hit.h), 0, 1);
-        const vel = Math.round(20 + t * 107);
+        const vel = Math.round(28 + t * 99);
         const triggeredMidi = clamp(hit.midi + transposeSemitones, 0, 127);
-        pointerHeldNotesRef.current.set(e.pointerId, { rawMidi: hit.midi, triggeredMidi });
-        const lit = triggerNoteWithPerformance(hit.midi, vel);
-        setPointerHeldNote(lit ? triggeredMidi : null);
-      } else if (!hit && prev) {
+        pointerHeldNotesRef.current.set(e.pointerId, {
+          rawMidi: hit.midi,
+          triggeredMidi,
+          lastX: e.clientX,
+          lastMs: nowMs,
+        });
+        triggerNoteWithPerformance(hit.midi, vel);
+      } else if (!hit && prev && isDown) {
         releasePointerKey(e.pointerId);
       }
     },
@@ -3386,29 +3600,6 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   ];
   const faderLayers: LayerId[] = ['organA', 'organB', 'pianoA', 'pianoB', 'synthA', 'synthB', 'synthC'];
   const drawbarValues = orgLayer.organ?.drawbars ?? [8, 8, 8, 4, 0, 0, 0, 0, 3];
-
-  const pressedKeys = useMemo(() => {
-    const s = new Set(activeNotes);
-    if (pointerHeldNote !== null) s.add(pointerHeldNote);
-    return s;
-  }, [activeNotes, pointerHeldNote]);
-
-  const pressedWhiteKeys = useMemo(
-    () => LAYOUT.keys.filter((k) => !k.black && pressedKeys.has(k.midi)),
-    [pressedKeys]
-  );
-
-  const overlappingBlackKeys = useMemo(
-    () =>
-      LAYOUT.keys.filter((k) => {
-        if (!k.black) return false;
-        if (pressedKeys.has(k.midi)) return true;
-        return pressedWhiteKeys.some(
-          (w) => k.x < w.x + w.w && k.x + k.w > w.x && k.y < w.y + w.h && k.y + k.h > w.y
-        );
-      }),
-    [pressedKeys, pressedWhiteKeys]
-  );
 
   const mainOled = LAYOUT.oleds.main;
   const synthOled = LAYOUT.oleds.synth;
@@ -3719,12 +3910,16 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               : led.color === 'amber'
                 ? '#FFB020'
                 : accentHex;
+        if (led.id === 'midi-led') {
+          midiLedColorRef.current = col;
+        }
         const cx = box.left + box.width * 0.5;
         const cy = box.top + box.height * 0.5;
 
         return (
           <div
             key={led.index}
+            ref={led.id === 'midi-led' ? midiLedRef : undefined}
             style={{
               position: 'absolute',
               left: cx - radius,
@@ -3735,15 +3930,16 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
               background: on
                 ? `radial-gradient(circle at 35% 35%, #ffffff 0%, ${col} 42%, ${col} 100%)`
                 : '#2B2226',
-              boxShadow: on
-                ? `0 0 ${radius * 2.5}px ${col}, 0 0 ${radius * 0.9}px ${col}`
-                : undefined,
+              boxShadow:
+                on && !isLowMemOrTouch
+                  ? `0 0 ${radius * 2.5}px ${col}, 0 0 ${radius * 0.9}px ${col}`
+                  : undefined,
               pointerEvents: 'none',
             }}
           />
         );
       }),
-    [isControlVisible, mapRect, scale, computedLeds, fxFocusLayer, greenHex, isNordStyle, accentHex]
+    [isControlVisible, mapRect, scale, computedLeds, fxFocusLayer, greenHex, isNordStyle, accentHex, isLowMemOrTouch]
   );
 
   const trisLayer = useMemo(
@@ -3777,125 +3973,13 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             <polygon
               points={pts}
               fill={on ? accentHex : '#2D2428'}
-              style={on ? { filter: `drop-shadow(0 0 ${2.5 * scale}px ${accentHex})` } : undefined}
+              style={on && !isLowMemOrTouch ? { filter: `drop-shadow(0 0 ${2.5 * scale}px ${accentHex})` } : undefined}
             />
           </svg>
         );
       }),
-    [isControlVisible, mapRect, scale, triMap, accentHex]
+    [isControlVisible, mapRect, scale, triMap, accentHex, isLowMemOrTouch]
   );
-
-  const keybedOverlaysLayer = useMemo(() => {
-    if (!showKeysNow) return null;
-    return (
-      <>
-        {pressedWhiteKeys.map((k) => {
-          const box = mapRect(k.x, k.y, k.w, k.h, scale);
-          const shiftY = Math.max(1.5, 2 * scale);
-          return (
-            <React.Fragment key={`pw-${k.midi}`}>
-              <div
-                style={{
-                  position: 'absolute',
-                  left: box.left,
-                  top: box.top,
-                  width: box.width,
-                  height: shiftY + 1,
-                  background: '#587A7C',
-                  pointerEvents: 'none',
-                }}
-              />
-              <div
-                style={{
-                  position: 'absolute',
-                  left: box.left,
-                  top: box.top + shiftY,
-                  width: box.width,
-                  height: box.height,
-                  background:
-                    'linear-gradient(180deg, #a9d6d6 0%, #c5e8e5 20%, #d3efe9 88%, #acd3d1 100%)',
-                  borderRight: '1px solid #9d957f',
-                  borderBottom: '1px solid #8fb4b2',
-                  boxShadow: 'inset 0 3px 3px rgba(0,0,0,0.16), inset 1.5px 0 2px rgba(0,0,0,0.12)',
-                  pointerEvents: 'none',
-                }}
-              />
-            </React.Fragment>
-          );
-        })}
-
-        {overlappingBlackKeys.map((k) => {
-          const box = mapRect(k.x, k.y, k.w, k.h, scale);
-          const isPressed = pressedKeys.has(k.midi);
-          const shiftY = Math.max(1.5, 2 * scale);
-          const bgOffsetX = -k.x * keyPlateW;
-          const bgOffsetY = -k.y * keyPlateH;
-
-          return (
-            <React.Fragment key={`bk-${k.midi}`}>
-              {isPressed ? (
-                <>
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: box.left,
-                      top: box.top,
-                      width: box.width,
-                      height: shiftY + 1,
-                      background: '#070A10',
-                      pointerEvents: 'none',
-                    }}
-                  />
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: box.left,
-                      top: box.top + shiftY,
-                      width: box.width,
-                      height: box.height,
-                      backgroundImage: `url(${activePlateUrl})`,
-                      backgroundRepeat: 'no-repeat',
-                      backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
-                      backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
-                      boxShadow: `inset 0 3.5px 4px rgba(0,0,0,0.6), 0 0 0 1px ${accentHex}88`,
-                      pointerEvents: 'none',
-                    }}
-                  />
-                </>
-              ) : (
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: box.left,
-                    top: box.top,
-                    width: box.width,
-                    height: box.height,
-                    backgroundImage: `url(${activePlateUrl})`,
-                    backgroundRepeat: 'no-repeat',
-                    backgroundSize: `${keyPlateW}px ${keyPlateH}px`,
-                    backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
-                    boxShadow: '2px 2px 3px rgba(0,0,0,0.45)',
-                    pointerEvents: 'none',
-                  }}
-                />
-              )}
-            </React.Fragment>
-          );
-        })}
-      </>
-    );
-  }, [
-    showKeysNow,
-    pressedWhiteKeys,
-    overlappingBlackKeys,
-    pressedKeys,
-    mapRect,
-    scale,
-    keyPlateW,
-    keyPlateH,
-    activePlateUrl,
-    accentHex,
-  ]);
 
   return (
     <div
@@ -5129,14 +5213,28 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
             );
           })()}
 
-          {/* 11 & 12. Pressed White Key Overlays + Overlapping Black Keys */}
-          {keybedOverlaysLayer}
+          {/* 11 & 12. Pressed White Key Overlays + Overlapping Black Keys (Isolated from main panel tree) */}
+          <KeybedOverlaysLayer
+            showKeysNow={showKeysNow}
+            activeNotes={activeNotes}
+            subscribeActiveNotes={subscribeActiveNotes}
+            midiLedRef={midiLedRef}
+            midiLedColorRef={midiLedColorRef}
+            mapRect={mapRect}
+            scale={scale}
+            keyPlateW={keyPlateW}
+            keyPlateH={keyPlateH}
+            activePlateUrl={activePlateUrl}
+            accentHex={accentHex}
+            isLowMemOrTouch={isLowMemOrTouch}
+          />
 
           {/* 13. Interactive 88-Key Keybed Hit Surface */}
           {showKeysNow && (
             <div
               aria-label="88-Key Interactive Keybed"
               onPointerDown={(e) => {
+                e.preventDefault();
                 e.stopPropagation();
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
                 try {
@@ -5147,10 +5245,14 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 handleKeybedPointer(e, true);
               }}
               onPointerMove={(e) => {
+                e.stopPropagation();
                 if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
                   if (pointerHeldNotesRef.current.has(e.pointerId)) {
                     releasePointerKey(e.pointerId);
                   }
+                  return;
+                }
+                if (!pointerHeldNotesRef.current.has(e.pointerId) && e.pointerType === 'touch') {
                   return;
                 }
                 handleKeybedPointer(e, false);
@@ -5180,6 +5282,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
                 height: keysBbox.height,
                 cursor: 'pointer',
                 touchAction: 'none',
+                zIndex: 12,
               }}
             />
           )}

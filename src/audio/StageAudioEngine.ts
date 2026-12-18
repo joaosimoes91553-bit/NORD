@@ -19,6 +19,9 @@ import { SampleZoneSpec } from './sampleFormats';
 import {
   NORD_SAMPLE_RATE,
   enqueueNpnoPrefetch,
+  enqueuePriorityNpnoDecode,
+  findNearestCachedNpnoStroke,
+  getCachedNpnoStroke,
   getOrDecodeNpnoStroke,
   getOrDecodeNpnoStrokeAsync,
   pickNpnoStrokeForNote,
@@ -44,7 +47,8 @@ interface ActiveVoice {
 
 const IS_MOBILE_AUDIO =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 40 : 56;
+const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 24 : 52;
+const MAX_RELEASING_VOICES = IS_MOBILE_AUDIO ? 10 : 28;
 const MAX_ZONES_PER_NOTE = IS_MOBILE_AUDIO ? 2 : 3;
 
 function holdAndRampGainDown(param: AudioParam, now: number, relSec: number) {
@@ -539,7 +543,46 @@ function buildLayerFxChain(
     revWet.connect(destination);
   }
 
-  revDry.connect(destination);
+  let isOutputConnected = false;
+  let disconnectTimer: number | null = null;
+  const connectOutput = () => {
+    if (disconnectTimer !== null) {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+    if (isOutputConnected) return;
+    isOutputConnected = true;
+    try {
+      revDry.connect(destination);
+      if (sharedReverbSend) {
+        revWet.connect(sharedReverbSend);
+      } else if (convolver) {
+        convolver.connect(revWet);
+        revWet.connect(destination);
+      }
+    } catch {
+      // ignore
+    }
+  };
+  const disconnectOutput = () => {
+    if (!isOutputConnected) return;
+    isOutputConnected = false;
+    try {
+      revDry.disconnect(destination);
+    } catch {
+      // ignore
+    }
+    try {
+      if (sharedReverbSend) {
+        revWet.disconnect(sharedReverbSend);
+      } else if (convolver) {
+        convolver.disconnect(revWet);
+        revWet.disconnect(destination);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   let lastRevSig = '';
   let lastUpdateSig = '';
@@ -554,6 +597,14 @@ function buildLayerFxChain(
       : 'NP';
     if (!active && wasLayerEnabled === false && lastUpdateSig === `BYPASS|${pnoSig}`) {
       return;
+    }
+    if (layerEnabled) {
+      connectOutput();
+    } else if (isOutputConnected && disconnectTimer === null) {
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = null;
+        if (wasLayerEnabled === false) disconnectOutput();
+      }, 1400);
     }
     const updateSig = active
       ? `${pnoSig}|${bpm}|${fx.mod1.enabled ? 1 : 0}:${fx.mod1.type}:${fx.mod1.rate.toFixed(2)}:${fx.mod1.amount.toFixed(2)}:${fx.mod1.variation ? 1 : 0}|${fx.mod2.enabled ? 1 : 0}:${fx.mod2.type}:${fx.mod2.rate.toFixed(2)}:${fx.mod2.depth.toFixed(2)}:${fx.mod2.mix.toFixed(2)}:${fx.mod2.variation ? 1 : 0}|${fx.ampEq.enabled ? 1 : 0}:${fx.ampEq.model}:${fx.ampEq.drive.toFixed(2)}:${fx.ampEq.bass.toFixed(2)}:${fx.ampEq.mid.toFixed(2)}:${fx.ampEq.treble.toFixed(2)}:${fx.ampEq.midFreq ?? 950}:${fx.ampEq.variation ? 1 : 0}|${fx.delay.enabled ? 1 : 0}:${fx.delay.timeMs}:${fx.delay.sync ? 1 : 0}:${fx.delay.division}:${fx.delay.pingPong ? 1 : 0}:${fx.delay.feedback.toFixed(2)}:${fx.delay.mix.toFixed(2)}:${fx.delay.lpFilter}:${fx.delay.filterMode ?? 'LP'}|${fx.reverb.enabled ? 1 : 0}:${fx.reverb.type}:${fx.reverb.size.toFixed(2)}:${fx.reverb.damp.toFixed(2)}:${fx.reverb.mix.toFixed(2)}:${fx.reverb.tone ?? 'Normal'}:${fx.reverb.variation ? 1 : 0}`
@@ -828,9 +879,14 @@ function buildLayerFxChain(
     inputNode,
     update,
     dispose: () => {
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
       try {
         stopMod1Lfo();
         stopMod2Lfo();
+        disconnectOutput();
         inputNode.disconnect();
       } catch {
         // Ignore cleanup errors
@@ -1051,7 +1107,8 @@ function triggerLayerVoice(
   _prevLayerFreq?: number,
   sampleLibrary?: ChannelSampleLibrary,
   onDiagnostic?: (message: string) => void,
-  activeVoiceCount = 0
+  activeVoiceCount = 0,
+  isRapidGlissando = false
 ): ActiveVoice | null {
   const polyHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 1) * 0.22);
   const effectiveGain = layer.level * zoneGain * (0.35 + (velocity / 127) * 0.65) * polyHeadroom;
@@ -1085,7 +1142,25 @@ function triggerLayerVoice(
     const pick = pickNpnoStrokeForNote(bank.index, shiftedMidi, velocity);
     if (pick) {
       try {
-        const syncRegion = getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+        const exactCached = getCachedNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+        const syncRegion = exactCached
+          ? exactCached
+          : IS_MOBILE_AUDIO
+            ? null
+            : getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+        const fallbackHit =
+          !syncRegion?.buffer && IS_MOBILE_AUDIO
+            ? findNearestCachedNpnoStroke(bank, shiftedMidi, velocity, ctx)
+            : null;
+        if (!syncRegion?.buffer && IS_MOBILE_AUDIO) {
+          enqueuePriorityNpnoDecode(bank, pick.stroke.strokeIndex, ctx);
+        }
+
+        const chosenRegion = syncRegion?.buffer ? syncRegion : fallbackHit?.region ?? null;
+        const chosenRootMidi = fallbackHit && !syncRegion?.buffer ? fallbackHit.rootMidi : pick.rootMidi;
+        const chosenFineTune =
+          fallbackHit && !syncRegion?.buffer ? fallbackHit.fineTuneCents : pick.fineTuneCents;
+
         const pno = layer.piano;
         const vNorm = Math.max(0.01, Math.min(1, velocity / 127));
         const velocityGain =
@@ -1102,13 +1177,20 @@ function triggerLayerVoice(
           0.0001,
           velocityGain * layer.level * zoneGain * clampedStrokeGain * npnoMakeup * npnoHeadroom
         );
-        const initRate = Math.pow(2, (shiftedMidi - pick.rootMidi) / 12);
+        const initRate = Math.pow(2, (shiftedMidi - chosenRootMidi) / 12);
         const hasLoop = pick.stroke.loopLenFrames > 0;
         const loopStartSec = pick.stroke.loopStartFrame / NORD_SAMPLE_RATE;
         const loopEndSec =
           (pick.stroke.loopStartFrame + pick.stroke.loopLenFrames) / NORD_SAMPLE_RATE;
         const resTailBoost = 1 + (pno?.stringResonance ?? 0.3) * 0.55;
-        const npnoReleaseSec = pno?.softRelease ? 0.78 : 0.28;
+        const npnoReleaseSec =
+          IS_MOBILE_AUDIO && isRapidGlissando
+            ? 0.14
+            : pno?.softRelease
+              ? IS_MOBILE_AUDIO
+                ? 0.52
+                : 0.78
+              : 0.24;
 
         let stoppedNpno = false;
         let endedNaturally = false;
@@ -1121,7 +1203,7 @@ function triggerLayerVoice(
           const src = ctx.createBufferSource();
           src.buffer = buffer;
           src.playbackRate.setValueAtTime(initRate, when);
-          src.detune.value = pick.fineTuneCents;
+          src.detune.value = chosenFineTune;
 
           if (!shortGrace && hasLoop && loopEndSec > loopStartSec) {
             src.loop = true;
@@ -1133,7 +1215,7 @@ function triggerLayerVoice(
           voiceGain.gain.linearRampToValueAtTime(peakGain, when + 0.002);
 
           if (shortGrace) {
-            const shortDur = Math.min(0.24, npnoReleaseSec);
+            const shortDur = Math.min(0.2, npnoReleaseSec);
             voiceGain.gain.exponentialRampToValueAtTime(0.0001, when + shortDur);
             src.stop(when + shortDur + 0.03);
           } else {
@@ -1154,14 +1236,14 @@ function triggerLayerVoice(
               );
             }
 
-            // Studio Piano Unison stereo shimmer (capped at < 6 voices on mobile to prevent chord underruns)
+            // Studio Piano Unison stereo shimmer (skipped on mobile rapid glissando or >=4 active voices to prevent underruns)
             const unisonLvl = pno?.unison ?? 0;
-            if (unisonLvl > 0 && (!IS_MOBILE_AUDIO || activeVoiceCount < 6)) {
+            if (unisonLvl > 0 && !isRapidGlissando && (!IS_MOBILE_AUDIO || activeVoiceCount < 4)) {
               const uniSrc = ctx.createBufferSource();
               uniSrc.buffer = buffer;
               uniSrc.playbackRate.setValueAtTime(initRate, when);
               const detuneSpread = unisonLvl === 1 ? 5.5 : unisonLvl === 2 ? 9.5 : 14;
-              uniSrc.detune.value = pick.fineTuneCents + (midiNote % 2 === 0 ? detuneSpread : -detuneSpread);
+              uniSrc.detune.value = chosenFineTune + (midiNote % 2 === 0 ? detuneSpread : -detuneSpread);
               if (hasLoop && loopEndSec > loopStartSec) {
                 uniSrc.loop = true;
                 uniSrc.loopStart = loopStartSec;
@@ -1202,8 +1284,8 @@ function triggerLayerVoice(
           src.start(when);
           activeSrc = src;
 
-          // Serialized 1-at-a-time prefetch of neighboring note (never floods main thread on chords)
-          if (bank.isStreamed && !shortGrace) {
+          // Serialized 1-at-a-time prefetch of neighboring note (skipped during rapid glissandos)
+          if (bank.isStreamed && !shortGrace && !isRapidGlissando) {
             const adj = pickNpnoStrokeForNote(bank.index, shiftedMidi + 1, velocity);
             if (adj && adj.stroke.strokeIndex !== pick.stroke.strokeIndex) {
               enqueueNpnoPrefetch(bank, adj.stroke.strokeIndex, ctx);
@@ -1211,8 +1293,8 @@ function triggerLayerVoice(
           }
         };
 
-        if (syncRegion?.buffer) {
-          startNpnoFromBuffer(syncRegion.buffer, t0);
+        if (chosenRegion?.buffer) {
+          startNpnoFromBuffer(chosenRegion.buffer, t0);
         } else if (bank.isStreamed) {
           const requestedAt = typeof performance !== 'undefined' ? performance.now() : 0;
           void getOrDecodeNpnoStrokeAsync(bank, pick.stroke.strokeIndex, ctx)
@@ -1222,7 +1304,7 @@ function triggerLayerVoice(
                 startNpnoFromBuffer(asyncReg.buffer, Math.max(t0, ctx.currentTime));
               } else if (
                 typeof performance !== 'undefined' &&
-                performance.now() - requestedAt < 240
+                performance.now() - requestedAt < 200
               ) {
                 startNpnoFromBuffer(asyncReg.buffer, ctx.currentTime, true);
               }
@@ -1232,9 +1314,27 @@ function triggerLayerVoice(
                 err instanceof Error ? `Erro .NPNO: ${err.message}` : `Falha ao carregar stroke.`
               );
             });
+        } else if (IS_MOBILE_AUDIO) {
+          const requestedAt = typeof performance !== 'undefined' ? performance.now() : 0;
+          window.setTimeout(() => {
+            if (stoppedNpno && typeof performance !== 'undefined' && performance.now() - requestedAt > 200) {
+              return;
+            }
+            try {
+              const dec = getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+              if (!dec?.buffer) return;
+              if (!stoppedNpno && !cancelledStream) {
+                startNpnoFromBuffer(dec.buffer, Math.max(t0, ctx.currentTime));
+              } else if (typeof performance !== 'undefined' && performance.now() - requestedAt < 200) {
+                startNpnoFromBuffer(dec.buffer, ctx.currentTime, true);
+              }
+            } catch {
+              // ignore non-blocking decode failure
+            }
+          }, 0);
         }
 
-        if (syncRegion?.buffer || bank.isStreamed) {
+        if (chosenRegion?.buffer || bank.isStreamed || IS_MOBILE_AUDIO) {
           return {
             note: midiNote,
             channel,
@@ -1244,7 +1344,7 @@ function triggerLayerVoice(
             setPitchBend: (cents: number) => {
               if (stoppedNpno || endedNaturally) return;
               const now = ctx.currentTime;
-              const rate = Math.pow(2, (shiftedMidi - pick.rootMidi + cents / 100) / 12);
+              const rate = Math.pow(2, (shiftedMidi - chosenRootMidi + cents / 100) / 12);
               try {
                 activeSrc?.playbackRate.setTargetAtTime(rate, now, 0.012);
                 activeUniSrc?.playbackRate.setTargetAtTime(rate, now, 0.012);
@@ -1254,11 +1354,11 @@ function triggerLayerVoice(
             },
             setModWheel: () => {},
             stop: (immediate = false, atTime?: number) => {
-              if (stoppedNpno) return;
+              if (stoppedNpno && !immediate) return;
               stoppedNpno = true;
               cancelledStream = true;
               const now = atTime ?? ctx.currentTime;
-              const rel = immediate ? 0.045 : npnoReleaseSec;
+              const rel = immediate ? 0.025 : npnoReleaseSec;
               try {
                 if (atTime === undefined) {
                   holdAndRampGainDown(voiceGain.gain, now, rel);
@@ -1266,8 +1366,8 @@ function triggerLayerVoice(
                   voiceGain.gain.cancelScheduledValues(now);
                   voiceGain.gain.setTargetAtTime(0.0001, now, Math.max(0.01, rel / 4));
                 }
-                activeSrc?.stop(now + rel + 0.04);
-                activeUniSrc?.stop(now + rel + 0.04);
+                activeSrc?.stop(now + rel + 0.03);
+                activeUniSrc?.stop(now + rel + 0.03);
               } catch {
                 // ignore
               }
@@ -1697,6 +1797,14 @@ export class StageAudioEngine {
   private program: StageProgram;
   private audioSettings: AudioSettings = DEFAULT_AUDIO_SETTINGS;
   private activeVoices: ActiveVoice[] = [];
+  private releasingVoices: Array<{
+    voice: ActiveVoice;
+    expiresAtMs: number;
+    note: number;
+    layerId: LayerId;
+  }> = [];
+  private lastNoteOnMs = 0;
+  private rapidSweepCount = 0;
   private sustainPedal = false;
   private heldNotes = new Set<number>();
   private pitchBendCents = 0;
@@ -2096,6 +2204,13 @@ export class StageAudioEngine {
     this.splitEnabled = enabled;
   }
 
+  private pruneReleasingVoices(nowMs: number) {
+    if (this.releasingVoices.length === 0) return;
+    this.releasingVoices = this.releasingVoices.filter(
+      (rv) => nowMs < rv.expiresAtMs && !rv.voice.isStopped?.()
+    );
+  }
+
   public setSustain(down: boolean) {
     this.sustainPedal = down;
     if (this.pedMorphEnabled) {
@@ -2103,13 +2218,25 @@ export class StageAudioEngine {
       this.activeVoices.forEach((v) => v.setModWheel?.(Math.min(1, amt)));
     }
     if (!down) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.pruneReleasingVoices(nowMs);
       this.activeVoices = this.activeVoices.filter((v) => {
         if (v.sustained && !this.heldNotes.has(v.note)) {
           v.stop(false);
+          this.releasingVoices.push({
+            voice: v,
+            expiresAtMs: nowMs + 320,
+            note: v.note,
+            layerId: v.layerId,
+          });
           return false;
         }
         return true;
       });
+      while (this.releasingVoices.length > MAX_RELEASING_VOICES) {
+        const oldest = this.releasingVoices.shift();
+        oldest?.voice.stop(true);
+      }
     }
   }
 
@@ -2142,16 +2269,51 @@ export class StageAudioEngine {
     if (!this.ctx || !this.graph) return;
     this.heldNotes.add(midiNote);
 
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dtMs = nowMs - this.lastNoteOnMs;
+    this.lastNoteOnMs = nowMs;
+    if (dtMs > 0 && dtMs < 50) {
+      this.rapidSweepCount = Math.min(20, this.rapidSweepCount + 1);
+    } else if (dtMs >= 95) {
+      this.rapidSweepCount = 0;
+    }
+    const isRapidGlissando = this.rapidSweepCount >= 2;
+
     if (this.activeVoices.length > 0) {
       this.activeVoices = this.activeVoices.filter((v) => !v.isStopped?.());
     }
-    while (this.activeVoices.length >= MAX_ACTIVE_VOICES) {
+    this.pruneReleasingVoices(nowMs);
+
+    // Stop duplicate releasing voices for the exact same note to keep glissando & trills crystal-clear
+    if (this.releasingVoices.length > 0) {
+      this.releasingVoices = this.releasingVoices.filter((rv) => {
+        if (rv.note === midiNote) {
+          rv.voice.stop(true);
+          return false;
+        }
+        return true;
+      });
+    }
+
+    while (this.releasingVoices.length > MAX_RELEASING_VOICES) {
+      const oldestRel = this.releasingVoices.shift();
+      oldestRel?.voice.stop(true);
+    }
+
+    while (this.activeVoices.length + this.releasingVoices.length >= MAX_ACTIVE_VOICES) {
+      if (this.releasingVoices.length > 0) {
+        const oldestRel = this.releasingVoices.shift();
+        oldestRel?.voice.stop(true);
+        continue;
+      }
       let stealIdx = this.activeVoices.findIndex((v) => v.note === midiNote && v.sustained);
       if (stealIdx < 0) stealIdx = this.activeVoices.findIndex((v) => v.sustained);
       if (stealIdx < 0) stealIdx = 0;
       const [stolen] = this.activeVoices.splice(stealIdx, 1);
       stolen?.stop(true);
     }
+
+    const totalPolyLoad = this.activeVoices.length + Math.round(this.releasingVoices.length * 0.65);
 
     const targetLayers = this.resolveLayersForNote(midiNote, midiChannel);
     const baseWheelAmt = this.modWheelMorphEnabled ? this.modWheelValue : 0;
@@ -2193,7 +2355,8 @@ export class StageAudioEngine {
         prevFreq,
         this.sampleLibrary,
         (msg) => this.emitDiagnostic(msg),
-        this.activeVoices.length
+        totalPolyLoad,
+        isRapidGlissando
       );
       if (voice) {
         spawnedVoices++;
@@ -2355,6 +2518,8 @@ export class StageAudioEngine {
 
   public noteOff(midiNote: number, midiChannel?: number) {
     this.heldNotes.delete(midiNote);
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.pruneReleasingVoices(nowMs);
     const nextVoices: ActiveVoice[] = [];
     for (const v of this.activeVoices) {
       const chMatch = midiChannel === undefined || v.channel === midiChannel;
@@ -2366,10 +2531,21 @@ export class StageAudioEngine {
           nextVoices.push(v);
         } else {
           v.stop(false);
+          const estRelMs = layerCfg?.piano?.softRelease ? (IS_MOBILE_AUDIO ? 540 : 800) : 280;
+          this.releasingVoices.push({
+            voice: v,
+            expiresAtMs: nowMs + estRelMs,
+            note: v.note,
+            layerId: v.layerId,
+          });
         }
       } else {
         nextVoices.push(v);
       }
+    }
+    while (this.releasingVoices.length > MAX_RELEASING_VOICES) {
+      const oldestRel = this.releasingVoices.shift();
+      oldestRel?.voice.stop(true);
     }
     this.activeVoices = nextVoices;
   }
@@ -2377,8 +2553,11 @@ export class StageAudioEngine {
   public panic() {
     this.heldNotes.clear();
     this.sustainPedal = false;
+    this.rapidSweepCount = 0;
     this.activeVoices.forEach((v) => v.stop(true));
     this.activeVoices = [];
+    this.releasingVoices.forEach((rv) => rv.voice.stop(true));
+    this.releasingVoices = [];
   }
 
   private resolveLayersForNote(

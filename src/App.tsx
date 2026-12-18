@@ -172,7 +172,6 @@ export default function App() {
   const [paramHint, setParamHint] = useState<string | null>(null);
 
   const [audioActive, setAudioActive] = useState(false);
-  const [activeNotes, setActiveNotes] = useState<Set<number>>(() => new Set());
   const [sustainDown, setSustainDown] = useState(false);
 
   const [midiSupported, setMidiSupported] = useState(false);
@@ -233,6 +232,7 @@ export default function App() {
   const midiLogBufRef = useRef<MidiEventLog[]>([]);
   const activeNotesRef = useRef<Set<number>>(new Set());
   const activeNotesRafRef = useRef<number | null>(null);
+  const activeNoteListenersRef = useRef<Set<(notes: Set<number>) => void>>(new Set());
   const prevCcValRef = useRef<Record<string, number>>({});
   const prevViewTrigTimeRef = useRef<Record<string, number>>({});
   const singleShotLearnRef = useRef(false);
@@ -628,11 +628,20 @@ export default function App() {
     };
   }, [audioActive, ensureAudio]);
 
+  const subscribeActiveNotes = useCallback((listener: (notes: Set<number>) => void) => {
+    activeNoteListenersRef.current.add(listener);
+    listener(new Set(activeNotesRef.current));
+    return () => {
+      activeNoteListenersRef.current.delete(listener);
+    };
+  }, []);
+
   const scheduleActiveNotesFlush = useCallback(() => {
     if (activeNotesRafRef.current !== null) return;
     activeNotesRafRef.current = window.requestAnimationFrame(() => {
       activeNotesRafRef.current = null;
-      setActiveNotes(new Set(activeNotesRef.current));
+      const snap = new Set(activeNotesRef.current);
+      activeNoteListenersRef.current.forEach((listener) => listener(snap));
     });
   }, []);
 
@@ -687,7 +696,8 @@ export default function App() {
       window.cancelAnimationFrame(activeNotesRafRef.current);
       activeNotesRafRef.current = null;
     }
-    setActiveNotes(new Set());
+    const empty = new Set<number>();
+    activeNoteListenersRef.current.forEach((listener) => listener(empty));
     setSustainDown(false);
   }, []);
 
@@ -1738,7 +1748,7 @@ export default function App() {
           activeSynthLayer={activeSynthLayer}
           fxFocusLayer={fxFocusLayer}
           transposeSemitones={transposeSemitones}
-          activeNotes={activeNotes}
+          subscribeActiveNotes={subscribeActiveNotes}
           sustainDown={sustainDown}
           onSelectOrganLayer={setActiveOrganLayer}
           onSelectPianoLayer={setActivePianoLayer}
