@@ -19,9 +19,16 @@ import { SampleZoneSpec } from './sampleFormats';
 import {
   NORD_SAMPLE_RATE,
   getOrDecodeNpnoStroke,
+  getOrDecodeNpnoStrokeAsync,
   pickNpnoStrokeForNote,
 } from './nordNpnoDecoder';
 import { isAsioSinkId, isDesktopOrLocalRuntime } from './asioBridge';
+import {
+  ensureNativeAndroidMediaRouting,
+  isAndroidRuntime,
+  isAndroidSinkId,
+  parseAndroidSinkDeviceId,
+} from './androidAudioBridge';
 
 interface ActiveVoice {
   note: number;
@@ -36,7 +43,7 @@ interface ActiveVoice {
 
 const IS_MOBILE_AUDIO =
   typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 24 : 36;
+const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 28 : 36;
 const MAX_ZONES_PER_NOTE = IS_MOBILE_AUDIO ? 2 : 3;
 
 const DRAWBAR_HARMONICS = [1, 3, 2, 4, 6, 8, 10, 12, 16];
@@ -138,6 +145,30 @@ function makeDriveCurve(amount: number): Float32Array<ArrayBuffer> {
   return curve;
 }
 
+let MASTER_TAPE_CURVE: Float32Array<ArrayBuffer> | null = null;
+
+function getMasterTapeCurve(): Float32Array<ArrayBuffer> {
+  if (MASTER_TAPE_CURVE) return MASTER_TAPE_CURVE;
+  const samples = 2048;
+  const buf = new ArrayBuffer(samples * 4);
+  const curve = new Float32Array(buf);
+  const knee = 0.72;
+  const headroom = 1 - knee;
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    const ax = Math.abs(x);
+    if (ax <= knee) {
+      curve[i] = x;
+    } else {
+      const sign = x < 0 ? -1 : 1;
+      const excess = (ax - knee) / headroom;
+      curve[i] = sign * (knee + headroom * Math.tanh(excess * 0.92));
+    }
+  }
+  MASTER_TAPE_CURVE = curve;
+  return curve;
+}
+
 const REVERB_IMPULSE_CACHE = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 
 function getOrCreateReverbImpulse(
@@ -162,33 +193,71 @@ function getOrCreateReverbImpulse(
 
   const baseDuration =
     type === 'Spring'
-      ? 1.15
+      ? 1.25
       : type === 'Booth'
-        ? 0.72
+        ? 0.78
         : type === 'Room'
-          ? 1.05
+          ? 1.18
           : type === 'Stage'
-            ? 1.55
+            ? 1.75
             : type === 'Hall'
-              ? 2.4
-              : 3.8;
-  const duration = Math.max(0.35, baseDuration * (0.45 + size * 0.85));
+              ? 2.7
+              : 4.2;
+  const preDelayMs =
+    type === 'Booth'
+      ? 6
+      : type === 'Spring'
+        ? 8
+        : type === 'Room'
+          ? 12
+          : type === 'Stage'
+            ? 18
+            : type === 'Hall'
+              ? 24
+              : 32;
+  const rawDuration = Math.max(0.4, baseDuration * (0.48 + size * 0.88));
+  const duration = IS_MOBILE_AUDIO ? Math.min(1.85, rawDuration) : rawDuration;
   const length = Math.floor(ctx.sampleRate * duration);
+  const preDelaySamples = Math.min(length - 1, Math.floor((ctx.sampleRate * preDelayMs) / 1000));
   const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
   const toneDampOffset = tone === 'Dark' ? 0.28 : tone === 'Bright' ? -0.22 : 0;
   const effDamp = Math.max(0.05, Math.min(0.95, damp + toneDampOffset));
-  const decayExp = 2.0 + effDamp * 2.8;
+  const decayExp = 2.0 + effDamp * 2.4;
+
+  // Deterministic pseudo-random helper so stereo IRs stay musical & balanced
+  let seed = 0x13579bdf ^ (type.charCodeAt(0) * 997);
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
 
   for (let ch = 0; ch < 2; ch++) {
     const data = impulse.getChannelData(ch);
-    let lp = 0;
-    const lpCoeff = Math.max(0.08, 1 - effDamp * 0.82);
-    for (let i = 0; i < length; i++) {
-      const t = i / length;
-      const white = Math.random() * 2 - 1;
-      lp = lp + lpCoeff * (white - lp);
-      const env = Math.pow(1 - t, decayExp);
-      data[i] = lp * env * 0.42;
+    let lp1 = 0;
+    let lp2 = 0;
+    const lpCoeff = Math.max(0.06, 1 - effDamp * 0.78);
+    // Smooth decorrelated stereo early reflections for studio width & clarity
+    const tapCount = type === 'Spring' ? 5 : 9;
+    for (let k = 0; k < tapCount; k++) {
+      const frac = 0.008 + (k / tapCount) * (type === 'Booth' ? 0.032 : 0.055);
+      const jitter = (ch === 0 ? 1 : -1) * (k % 2 === 0 ? 0.0021 : 0.0033);
+      const tapPos = Math.floor(preDelaySamples + (frac + jitter) * ctx.sampleRate);
+      if (tapPos > 0 && tapPos < length) {
+        const tapAmp = (0.36 / Math.pow(1 + k * 0.42, 1.05)) * (k % 2 === 0 ? 1 : -0.82);
+        data[tapPos] += tapAmp;
+      }
+    }
+    // Dual-stage damped diffuse stereo tail (eliminates boxy white-noise grain)
+    for (let i = preDelaySamples; i < length; i++) {
+      const t = (i - preDelaySamples) / Math.max(1, length - preDelaySamples);
+      const white = nextRand();
+      lp1 = lp1 + lpCoeff * (white - lp1);
+      lp2 = lp2 + Math.max(0.05, lpCoeff * (0.95 - t * 0.35)) * (lp1 - lp2);
+      const fadeIn = Math.min(1, (i - preDelaySamples) / Math.max(1, ctx.sampleRate * 0.014));
+      const env = fadeIn * Math.pow(1 - t, decayExp);
+      // Slight harmonic spring ripple for Spring mode
+      const springMod = type === 'Spring' ? 1 + 0.25 * Math.sin(i * 0.045 + ch * 1.4) : 1;
+      data[i] += lp2 * env * 0.48 * springMod;
     }
   }
 
@@ -204,7 +273,7 @@ const ORGAN_WAVE_CACHE = new WeakMap<BaseAudioContext, Map<string, PeriodicWave>
 
 interface LayerFxNodes {
   inputNode: GainNode;
-  update: (fx: FxRackParams, bpm: number, layerEnabled?: boolean) => void;
+  update: (fx: FxRackParams, bpm: number, layerEnabled?: boolean, layer?: LayerConfig) => void;
   dispose: () => void;
 }
 
@@ -213,10 +282,27 @@ function buildLayerFxChain(
   destination: AudioNode,
   initialFx: FxRackParams,
   initialBpm: number,
-  initialEnabled = true
+  initialEnabled = true,
+  initialLayer?: LayerConfig
 ): LayerFxNodes {
   const inputNode = ctx.createGain();
   inputNode.gain.value = 1.0;
+
+  // 0. Per-layer Piano Voicing Stage (soundboard body + presence/timbre + felt LP; bypassed on non-piano layers)
+  const pianoBodyLow = ctx.createBiquadFilter();
+  pianoBodyLow.type = 'lowshelf';
+  pianoBodyLow.frequency.value = 185;
+  pianoBodyLow.gain.value = 0;
+  const pianoPresence = ctx.createBiquadFilter();
+  pianoPresence.type = 'highshelf';
+  pianoPresence.frequency.value = 3100;
+  pianoPresence.gain.value = 0;
+  const pianoWarmLp = ctx.createBiquadFilter();
+  pianoWarmLp.type = 'lowpass';
+  pianoWarmLp.frequency.value = 18000;
+  pianoWarmLp.Q.value = 0.6;
+  const pianoVoicingGain = ctx.createGain();
+  pianoVoicingGain.gain.value = 1.0;
 
   // 1. Mod 1: Auto-Pan / Tremolo / RingMod / Wah / Pump (LFO created lazily only when enabled)
   const mod1Pan = ctx.createStereoPanner();
@@ -259,19 +345,38 @@ function buildLayerFxChain(
     mod1Lfo = null;
   };
 
-  // 2. Mod 2: Phaser / Flanger / Chorus / Vibe / Ensemble / Spin (LFO created lazily only when enabled)
+  // 2. Mod 2: Chorus / Flanger / Phaser (2-stage allpass) / Vibe / Ensemble / Spin
   const mod2Dry = ctx.createGain();
   const mod2Wet = ctx.createGain();
   const mod2DelayL = ctx.createDelay(0.08);
   const mod2DelayR = ctx.createDelay(0.08);
+  const mod2FbL = ctx.createGain();
+  const mod2FbR = ctx.createGain();
+  mod2FbL.gain.value = 0;
+  mod2FbR.gain.value = 0;
   const mod2Merger = ctx.createChannelMerger(2);
+  const mod2PhaserWet = ctx.createGain();
+  mod2PhaserWet.gain.value = 0;
+  const mod2Ap1 = ctx.createBiquadFilter();
+  mod2Ap1.type = 'allpass';
+  mod2Ap1.frequency.value = 720;
+  mod2Ap1.Q.value = 2.6;
+  const mod2Ap2 = ctx.createBiquadFilter();
+  mod2Ap2.type = 'allpass';
+  mod2Ap2.frequency.value = 1650;
+  mod2Ap2.Q.value = 2.6;
+
   let mod2Lfo: OscillatorNode | null = null;
   const mod2LfoGainL = ctx.createGain();
   const mod2LfoGainR = ctx.createGain();
+  const mod2PhaserDepth = ctx.createGain();
   mod2LfoGainL.gain.value = 0;
   mod2LfoGainR.gain.value = 0;
+  mod2PhaserDepth.gain.value = 0;
   mod2LfoGainL.connect(mod2DelayL.delayTime);
   mod2LfoGainR.connect(mod2DelayR.delayTime);
+  mod2PhaserDepth.connect(mod2Ap1.frequency);
+  mod2PhaserDepth.connect(mod2Ap2.frequency);
 
   const ensureMod2Lfo = () => {
     if (mod2Lfo) return mod2Lfo;
@@ -279,6 +384,7 @@ function buildLayerFxChain(
     osc.type = 'sine';
     osc.connect(mod2LfoGainL);
     osc.connect(mod2LfoGainR);
+    osc.connect(mod2PhaserDepth);
     osc.start();
     mod2Lfo = osc;
     return osc;
@@ -294,26 +400,33 @@ function buildLayerFxChain(
     mod2Lfo = null;
   };
 
-  // 3. Amp Sim & 3-Band EQ (incl. LP24 / HP24 filter models)
+  // 3. Amp Sim & 3-Band EQ (incl. true 24dB/oct cascaded LP24 / HP24 filter models)
   const shaper = ctx.createWaveShaper();
   shaper.oversample = 'none';
+  const ampMakeup = ctx.createGain();
+  ampMakeup.gain.value = 1.0;
   const ampToneFilter = ctx.createBiquadFilter();
   ampToneFilter.type = 'lowpass';
   ampToneFilter.frequency.value = 18000;
+  const ampToneFilter2 = ctx.createBiquadFilter();
+  ampToneFilter2.type = 'lowpass';
+  ampToneFilter2.frequency.value = 18000;
   const eqBass = ctx.createBiquadFilter();
   eqBass.type = 'lowshelf';
-  eqBass.frequency.value = 100;
+  eqBass.frequency.value = 120;
   const eqMid = ctx.createBiquadFilter();
   eqMid.type = 'peaking';
   eqMid.frequency.value = 950;
   eqMid.Q.value = 0.9;
   const eqTreble = ctx.createBiquadFilter();
   eqTreble.type = 'highshelf';
-  eqTreble.frequency.value = 4000;
+  eqTreble.frequency.value = 3600;
 
-  // 4. Tempo Ping-Pong Delay
+  // 4. Tempo Ping-Pong Delay (true cross-fed L -> R -> L)
   const delayDry = ctx.createGain();
   const delayWet = ctx.createGain();
+  const delayInL = ctx.createGain();
+  const delayInR = ctx.createGain();
   const delayL = ctx.createDelay(2.0);
   const delayR = ctx.createDelay(2.0);
   const delayFbL = ctx.createGain();
@@ -328,30 +441,48 @@ function buildLayerFxChain(
   const revWet = ctx.createGain();
   const convolver = ctx.createConvolver();
 
-  // Wire serial layer chain: input -> mod1Filter -> mod1Gain -> mod1Pan -> mod2 -> shaper/eq -> delay -> reverb -> out
-  inputNode.connect(mod1Filter);
+  // Wire serial layer chain: input -> pianoVoicing -> mod1 -> mod2 -> shaper/makeup/eq -> delay -> reverb -> out
+  inputNode.connect(pianoBodyLow);
+  pianoBodyLow.connect(pianoPresence);
+  pianoPresence.connect(pianoWarmLp);
+  pianoWarmLp.connect(pianoVoicingGain);
+  pianoVoicingGain.connect(mod1Filter);
   mod1Filter.connect(mod1Gain);
   mod1Gain.connect(mod1Pan);
 
   mod1Pan.connect(mod2Dry);
   mod1Pan.connect(mod2DelayL);
   mod1Pan.connect(mod2DelayR);
+  mod2DelayL.connect(mod2FbL);
+  mod2FbL.connect(mod2DelayL);
+  mod2DelayR.connect(mod2FbR);
+  mod2FbR.connect(mod2DelayR);
   mod2DelayL.connect(mod2Merger, 0, 0);
   mod2DelayR.connect(mod2Merger, 0, 1);
   mod2Merger.connect(mod2Wet);
 
+  // True 2-stage allpass Phaser path
+  mod1Pan.connect(mod2Ap1);
+  mod2Ap1.connect(mod2Ap2);
+  mod2Ap2.connect(mod2PhaserWet);
+
   mod2Dry.connect(shaper);
   mod2Wet.connect(shaper);
+  mod2PhaserWet.connect(shaper);
 
-  shaper.connect(ampToneFilter);
-  ampToneFilter.connect(eqBass);
+  shaper.connect(ampMakeup);
+  ampMakeup.connect(ampToneFilter);
+  ampToneFilter.connect(ampToneFilter2);
+  ampToneFilter2.connect(eqBass);
   eqBass.connect(eqMid);
   eqMid.connect(eqTreble);
 
   eqTreble.connect(delayDry);
   eqTreble.connect(delaySplitter);
-  delaySplitter.connect(delayL, 0);
-  delaySplitter.connect(delayR, 1);
+  delaySplitter.connect(delayInL, 0);
+  delaySplitter.connect(delayInR, 1);
+  delayInL.connect(delayL);
+  delayInR.connect(delayR);
   delayL.connect(delayLpL);
   delayR.connect(delayLpR);
   delayLpL.connect(delayFbL);
@@ -375,15 +506,19 @@ function buildLayerFxChain(
   let lastUpdateSig = '';
   let wasLayerEnabled: boolean | null = null;
 
-  const update = (fx: FxRackParams, bpm: number, layerEnabled = true) => {
+  const update = (fx: FxRackParams, bpm: number, layerEnabled = true, layer?: LayerConfig) => {
     const masterOn = fx.masterEnabled !== false;
     const active = layerEnabled && masterOn;
-    if (!active && wasLayerEnabled === false) {
+    const pnoCfg = layer?.engine === 'piano' ? layer.piano : undefined;
+    const pnoSig = pnoCfg
+      ? `${pnoCfg.timbre}:${(pnoCfg.stringResonance ?? 0).toFixed(2)}:${pnoCfg.dynComp ?? 0}:${pnoCfg.softRelease ? 1 : 0}`
+      : 'NP';
+    if (!active && wasLayerEnabled === false && lastUpdateSig === `BYPASS|${pnoSig}`) {
       return;
     }
     const updateSig = active
-      ? `${bpm}|${fx.mod1.enabled ? 1 : 0}:${fx.mod1.type}:${fx.mod1.rate.toFixed(2)}:${fx.mod1.amount.toFixed(2)}:${fx.mod1.variation ? 1 : 0}|${fx.mod2.enabled ? 1 : 0}:${fx.mod2.type}:${fx.mod2.rate.toFixed(2)}:${fx.mod2.depth.toFixed(2)}:${fx.mod2.mix.toFixed(2)}:${fx.mod2.variation ? 1 : 0}|${fx.ampEq.enabled ? 1 : 0}:${fx.ampEq.model}:${fx.ampEq.drive.toFixed(2)}:${fx.ampEq.bass.toFixed(2)}:${fx.ampEq.mid.toFixed(2)}:${fx.ampEq.treble.toFixed(2)}:${fx.ampEq.midFreq ?? 950}:${fx.ampEq.variation ? 1 : 0}|${fx.delay.enabled ? 1 : 0}:${fx.delay.timeMs}:${fx.delay.sync ? 1 : 0}:${fx.delay.division}:${fx.delay.pingPong ? 1 : 0}:${fx.delay.feedback.toFixed(2)}:${fx.delay.mix.toFixed(2)}:${fx.delay.lpFilter}:${fx.delay.filterMode ?? 'LP'}|${fx.reverb.enabled ? 1 : 0}:${fx.reverb.type}:${fx.reverb.size.toFixed(2)}:${fx.reverb.damp.toFixed(2)}:${fx.reverb.mix.toFixed(2)}:${fx.reverb.tone ?? 'Normal'}:${fx.reverb.variation ? 1 : 0}`
-      : 'BYPASS';
+      ? `${pnoSig}|${bpm}|${fx.mod1.enabled ? 1 : 0}:${fx.mod1.type}:${fx.mod1.rate.toFixed(2)}:${fx.mod1.amount.toFixed(2)}:${fx.mod1.variation ? 1 : 0}|${fx.mod2.enabled ? 1 : 0}:${fx.mod2.type}:${fx.mod2.rate.toFixed(2)}:${fx.mod2.depth.toFixed(2)}:${fx.mod2.mix.toFixed(2)}:${fx.mod2.variation ? 1 : 0}|${fx.ampEq.enabled ? 1 : 0}:${fx.ampEq.model}:${fx.ampEq.drive.toFixed(2)}:${fx.ampEq.bass.toFixed(2)}:${fx.ampEq.mid.toFixed(2)}:${fx.ampEq.treble.toFixed(2)}:${fx.ampEq.midFreq ?? 950}:${fx.ampEq.variation ? 1 : 0}|${fx.delay.enabled ? 1 : 0}:${fx.delay.timeMs}:${fx.delay.sync ? 1 : 0}:${fx.delay.division}:${fx.delay.pingPong ? 1 : 0}:${fx.delay.feedback.toFixed(2)}:${fx.delay.mix.toFixed(2)}:${fx.delay.lpFilter}:${fx.delay.filterMode ?? 'LP'}|${fx.reverb.enabled ? 1 : 0}:${fx.reverb.type}:${fx.reverb.size.toFixed(2)}:${fx.reverb.damp.toFixed(2)}:${fx.reverb.mix.toFixed(2)}:${fx.reverb.tone ?? 'Normal'}:${fx.reverb.variation ? 1 : 0}`
+      : `BYPASS|${pnoSig}`;
     if (updateSig === lastUpdateSig) {
       return;
     }
@@ -391,6 +526,26 @@ function buildLayerFxChain(
     wasLayerEnabled = active;
 
     const now = ctx.currentTime;
+
+    // 0. Piano voicing stage (gives .npno real soundboard warmth, clarity, and zero low-mid mud)
+    if (pnoCfg) {
+      const resBoost = (pnoCfg.stringResonance ?? 0.3) * 1.6;
+      const bodyGain = 1.6 + resBoost + (pnoCfg.timbre === 'Soft' ? 0.5 : 0);
+      const presenceGain =
+        pnoCfg.timbre === 'Bright' ? 3.2 : pnoCfg.timbre === 'Soft' ? -3.6 : 1.4;
+      const lpFreq =
+        pnoCfg.timbre === 'Soft' ? 3600 : pnoCfg.timbre === 'Bright' ? 18500 : 15500;
+      const dynLift = 1 + (pnoCfg.dynComp ?? 0) * 0.08;
+      pianoBodyLow.gain.setTargetAtTime(bodyGain, now, 0.02);
+      pianoPresence.gain.setTargetAtTime(presenceGain, now, 0.02);
+      pianoWarmLp.frequency.setTargetAtTime(lpFreq, now, 0.02);
+      pianoVoicingGain.gain.setTargetAtTime(dynLift, now, 0.02);
+    } else {
+      pianoBodyLow.gain.setTargetAtTime(0, now, 0.02);
+      pianoPresence.gain.setTargetAtTime(0, now, 0.02);
+      pianoWarmLp.frequency.setTargetAtTime(18500, now, 0.02);
+      pianoVoicingGain.gain.setTargetAtTime(1.0, now, 0.02);
+    }
 
     // Mod 1
     const mod1RateMul = fx.mod1.variation ? 1.5 : 1.0;
@@ -438,68 +593,105 @@ function buildLayerFxChain(
       mod1Gain.gain.setTargetAtTime(1 - depth, now, 0.02);
     }
 
-    // Mod 2
+    // Mod 2 (true Phaser allpass + Flanger feedback + lush Chorus/Ensemble/Vibe/Spin)
     if (!active || !fx.mod2.enabled) {
       mod2Dry.gain.setTargetAtTime(1, now, 0.02);
       mod2Wet.gain.setTargetAtTime(0, now, 0.02);
+      mod2PhaserWet.gain.setTargetAtTime(0, now, 0.02);
+      mod2FbL.gain.setTargetAtTime(0, now, 0.02);
+      mod2FbR.gain.setTargetAtTime(0, now, 0.02);
       mod2LfoGainL.gain.setTargetAtTime(0, now, 0.02);
       mod2LfoGainR.gain.setTargetAtTime(0, now, 0.02);
+      mod2PhaserDepth.gain.setTargetAtTime(0, now, 0.02);
       stopMod2Lfo();
     } else {
+      const m2Type = fx.mod2.type;
+      const depthMul = fx.mod2.variation ? 1.4 : 1.0;
       ensureMod2Lfo().frequency.setTargetAtTime(fx.mod2.rate * (fx.mod2.variation ? 1.35 : 1), now, 0.02);
-      const baseDelay =
-        fx.mod2.type === 'Flanger'
-          ? 0.004
-          : fx.mod2.type === 'Phaser'
-            ? 0.007
-            : fx.mod2.type === 'Vibe'
-              ? 0.009
-              : fx.mod2.type === 'Spin'
+
+      if (m2Type === 'Phaser') {
+        mod2Wet.gain.setTargetAtTime(0, now, 0.02);
+        mod2FbL.gain.setTargetAtTime(0, now, 0.02);
+        mod2FbR.gain.setTargetAtTime(0, now, 0.02);
+        mod2LfoGainL.gain.setTargetAtTime(0, now, 0.02);
+        mod2LfoGainR.gain.setTargetAtTime(0, now, 0.02);
+        mod2Ap1.Q.setTargetAtTime(fx.mod2.variation ? 4.2 : 2.6, now, 0.02);
+        mod2Ap2.Q.setTargetAtTime(fx.mod2.variation ? 4.2 : 2.6, now, 0.02);
+        mod2PhaserDepth.gain.setTargetAtTime(650 * fx.mod2.depth * depthMul, now, 0.02);
+        mod2Dry.gain.setTargetAtTime(1 - fx.mod2.mix * 0.42, now, 0.02);
+        mod2PhaserWet.gain.setTargetAtTime(fx.mod2.mix * 0.92, now, 0.02);
+      } else {
+        mod2PhaserWet.gain.setTargetAtTime(0, now, 0.02);
+        mod2PhaserDepth.gain.setTargetAtTime(0, now, 0.02);
+        const baseDelay =
+          m2Type === 'Flanger'
+            ? 0.0026
+            : m2Type === 'Vibe'
+              ? 0.0085
+              : m2Type === 'Spin'
                 ? 0.011
-                : fx.mod2.type === 'Ensemble'
-                  ? 0.017
-                  : 0.013;
-      const depthMul = fx.mod2.variation ? 1.35 : 1.0;
-      const depthSec = (fx.mod2.type === 'Flanger' ? 0.0025 : 0.005) * fx.mod2.depth * depthMul;
-      mod2DelayL.delayTime.setTargetAtTime(baseDelay, now, 0.02);
-      mod2DelayR.delayTime.setTargetAtTime(
-        baseDelay + (fx.mod2.type === 'Vibe' ? 0 : fx.mod2.type === 'Spin' ? 0.005 : 0.003),
-        now,
-        0.02
-      );
-      mod2LfoGainL.gain.setTargetAtTime(depthSec, now, 0.02);
-      mod2LfoGainR.gain.setTargetAtTime(fx.mod2.type === 'Vibe' ? depthSec : -depthSec, now, 0.02);
-      const dryAmt = fx.mod2.type === 'Vibe' ? 0 : 1 - fx.mod2.mix * 0.45;
-      mod2Dry.gain.setTargetAtTime(dryAmt, now, 0.02);
-      mod2Wet.gain.setTargetAtTime(fx.mod2.type === 'Vibe' ? 1 : fx.mod2.mix, now, 0.02);
+                : m2Type === 'Ensemble'
+                  ? 0.019
+                  : 0.0135;
+        const depthSec = (m2Type === 'Flanger' ? 0.002 : m2Type === 'Ensemble' ? 0.007 : 0.0052) * fx.mod2.depth * depthMul;
+        const fbAmt =
+          m2Type === 'Flanger'
+            ? Math.min(0.72, 0.48 + fx.mod2.depth * 0.22)
+            : m2Type === 'Spin'
+              ? 0.22
+              : m2Type === 'Ensemble'
+                ? 0.16
+                : 0.08;
+        mod2DelayL.delayTime.setTargetAtTime(baseDelay, now, 0.02);
+        mod2DelayR.delayTime.setTargetAtTime(
+          baseDelay + (m2Type === 'Vibe' ? 0 : m2Type === 'Spin' ? 0.006 : m2Type === 'Ensemble' ? 0.005 : 0.003),
+          now,
+          0.02
+        );
+        mod2FbL.gain.setTargetAtTime(fbAmt, now, 0.02);
+        mod2FbR.gain.setTargetAtTime(fbAmt, now, 0.02);
+        mod2LfoGainL.gain.setTargetAtTime(depthSec, now, 0.02);
+        mod2LfoGainR.gain.setTargetAtTime(m2Type === 'Vibe' ? depthSec : -depthSec, now, 0.02);
+        const dryAmt = m2Type === 'Vibe' ? 0 : 1 - fx.mod2.mix * 0.45;
+        mod2Dry.gain.setTargetAtTime(dryAmt, now, 0.02);
+        mod2Wet.gain.setTargetAtTime(m2Type === 'Vibe' ? 1 : fx.mod2.mix, now, 0.02);
+      }
     }
 
-    // Amp & EQ
+    // Amp & EQ (with drive makeup gain and true 24dB/oct cascaded LP24 / HP24 filters)
     eqMid.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, 0.02);
     if (active && fx.ampEq.enabled) {
       const m = fx.ampEq.model;
       const isFilterModel = m === 'LP24' || m === 'HP24';
-      const varBoost = fx.ampEq.variation ? 0.16 : 0;
-      const driveBoost = (m === 'Small' ? 0.14 : m === 'Twin' ? 0.06 : m === 'ToRotary' ? 0.1 : 0) + varBoost;
+      const varBoost = fx.ampEq.variation ? 0.18 : 0;
+      const driveBoost = (m === 'Small' ? 0.16 : m === 'Twin' ? 0.08 : m === 'ToRotary' ? 0.12 : 0) + varBoost;
       const totalDrive = Math.min(1, fx.ampEq.drive + driveBoost);
-      const modelBass = m === 'Twin' ? 2.5 : m === 'Small' ? -1.5 : m === 'ToRotary' ? 1.5 : 0;
-      const modelMid = m === 'Small' ? 3.5 : m === 'JC' ? -1.0 : m === 'ToRotary' ? 2.0 : 0;
-      const modelTreb = m === 'JC' ? 3.0 : m === 'Twin' ? 2.0 : m === 'Small' ? -1.0 : m === 'ToRotary' ? -1.5 : 0;
+      const modelBass = m === 'Twin' ? 3.0 : m === 'Small' ? -1.5 : m === 'ToRotary' ? 2.0 : 0;
+      const modelMid = m === 'Small' ? 3.8 : m === 'JC' ? -1.0 : m === 'ToRotary' ? 2.2 : 0;
+      const modelTreb = m === 'JC' ? 3.2 : m === 'Twin' ? 2.4 : m === 'Small' ? -0.8 : m === 'ToRotary' ? -1.2 : 0;
       shaper.oversample = !IS_MOBILE_AUDIO && totalDrive > 0.01 ? '2x' : 'none';
       shaper.curve = makeDriveCurve(totalDrive);
+      // Warm makeup gain keeps driven amps bold & punchy instead of thinning out
+      ampMakeup.gain.setTargetAtTime(1 + totalDrive * 0.35, now, 0.02);
       if (isFilterModel) {
-        ampToneFilter.type = m === 'HP24' ? 'highpass' : 'lowpass';
-        ampToneFilter.frequency.setTargetAtTime(fx.ampEq.midFreq ?? 950, now, 0.02);
-        ampToneFilter.Q.setTargetAtTime(Math.max(0.7, 1 + Math.max(0, fx.ampEq.mid) * 0.6), now, 0.02);
+        const fType = m === 'HP24' ? 'highpass' : 'lowpass';
+        const fFreq = fx.ampEq.midFreq ?? 950;
+        const fQ = Math.max(0.7, 1.1 + Math.max(0, fx.ampEq.mid) * 0.65);
+        ampToneFilter.type = fType;
+        ampToneFilter2.type = fType;
+        ampToneFilter.frequency.setTargetAtTime(fFreq, now, 0.02);
+        ampToneFilter2.frequency.setTargetAtTime(fFreq, now, 0.02);
+        ampToneFilter.Q.setTargetAtTime(fQ, now, 0.02);
+        ampToneFilter2.Q.setTargetAtTime(Math.max(0.7, fQ * 0.85), now, 0.02);
         eqMid.gain.setTargetAtTime(0, now, 0.02);
       } else {
+        const cabCutoff = m === 'Small' ? 3800 : m === 'ToRotary' ? 5200 : 18500;
         ampToneFilter.type = 'lowpass';
-        ampToneFilter.frequency.setTargetAtTime(
-          m === 'Small' ? 3400 : m === 'ToRotary' ? 4800 : 18000,
-          now,
-          0.02
-        );
-        ampToneFilter.Q.setTargetAtTime(0.7, now, 0.02);
+        ampToneFilter2.type = 'lowpass';
+        ampToneFilter.frequency.setTargetAtTime(cabCutoff, now, 0.02);
+        ampToneFilter2.frequency.setTargetAtTime(18500, now, 0.02);
+        ampToneFilter.Q.setTargetAtTime(0.75, now, 0.02);
+        ampToneFilter2.Q.setTargetAtTime(0.5, now, 0.02);
         eqMid.gain.setTargetAtTime(fx.ampEq.mid + modelMid, now, 0.02);
       }
       eqBass.gain.setTargetAtTime(fx.ampEq.bass + modelBass, now, 0.02);
@@ -507,14 +699,17 @@ function buildLayerFxChain(
     } else {
       shaper.oversample = 'none';
       shaper.curve = makeDriveCurve(0);
+      ampMakeup.gain.setTargetAtTime(1.0, now, 0.02);
       ampToneFilter.type = 'lowpass';
-      ampToneFilter.frequency.setTargetAtTime(18000, now, 0.02);
+      ampToneFilter2.type = 'lowpass';
+      ampToneFilter.frequency.setTargetAtTime(18500, now, 0.02);
+      ampToneFilter2.frequency.setTargetAtTime(18500, now, 0.02);
       eqBass.gain.setTargetAtTime(0, now, 0.02);
       eqMid.gain.setTargetAtTime(0, now, 0.02);
       eqTreble.gain.setTargetAtTime(0, now, 0.02);
     }
 
-    // Delay
+    // Delay (true L->R->L cross-fed ping-pong when pingPong is enabled)
     let delaySec = fx.delay.timeMs / 1000;
     if (fx.delay.sync) {
       const beatSec = 60 / Math.max(40, bpm);
@@ -531,15 +726,20 @@ function buildLayerFxChain(
     delaySec = Math.max(0.02, Math.min(1.8, delaySec));
     delayL.delayTime.setTargetAtTime(delaySec, now, 0.02);
     delayR.delayTime.setTargetAtTime(fx.delay.pingPong ? delaySec * 0.75 : delaySec, now, 0.02);
+    delayInL.gain.setTargetAtTime(1, now, 0.02);
+    delayInR.gain.setTargetAtTime(fx.delay.pingPong ? 0 : 1, now, 0.02);
     const fMode = fx.delay.filterMode ?? 'LP';
     delayLpL.type = fMode === 'HP' ? 'highpass' : fMode === 'BP' ? 'bandpass' : 'lowpass';
     delayLpR.type = delayLpL.type;
-    delayLpL.frequency.setTargetAtTime(fMode === 'Off' ? 16000 : fx.delay.lpFilter, now, 0.02);
-    delayLpR.frequency.setTargetAtTime(fMode === 'Off' ? 16000 : fx.delay.lpFilter, now, 0.02);
+    delayLpL.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, 0.02);
+    delayLpR.frequency.setTargetAtTime(fMode === 'Off' ? 16500 : fx.delay.lpFilter, now, 0.02);
+    delayLpL.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, 0.02);
+    delayLpR.Q.setTargetAtTime(fMode === 'BP' ? 1.8 : 0.75, now, 0.02);
 
     if (active && fx.delay.enabled && fx.delay.mix > 0.001) {
-      delayFbL.gain.setTargetAtTime(fx.delay.feedback, now, 0.02);
-      delayFbR.gain.setTargetAtTime(fx.delay.feedback, now, 0.02);
+      const safeFb = Math.min(0.84, fx.delay.feedback);
+      delayFbL.gain.setTargetAtTime(safeFb, now, 0.02);
+      delayFbR.gain.setTargetAtTime(safeFb, now, 0.02);
       delayDry.gain.setTargetAtTime(1, now, 0.02);
       delayWet.gain.setTargetAtTime(fx.delay.mix, now, 0.02);
     } else {
@@ -577,7 +777,7 @@ function buildLayerFxChain(
     }
   };
 
-  update(initialFx, initialBpm, initialEnabled);
+  update(initialFx, initialBpm, initialEnabled, initialLayer);
 
   return {
     inputNode,
@@ -616,12 +816,15 @@ function buildFxGraph(
   const stereoToMono = ctx.createGain();
   stereoToMono.channelCountMode = 'explicit';
   stereoToMono.channelInterpretation = 'speakers';
+  const masterTapeShaper = ctx.createWaveShaper();
+  masterTapeShaper.curve = getMasterTapeCurve();
+  masterTapeShaper.oversample = 'none';
   const safetyLimiter = ctx.createDynamicsCompressor();
-  safetyLimiter.threshold.value = -1.0;
-  safetyLimiter.knee.value = 2.0;
-  safetyLimiter.ratio.value = 20;
-  safetyLimiter.attack.value = 0.001;
-  safetyLimiter.release.value = 0.08;
+  safetyLimiter.threshold.value = -2.5;
+  safetyLimiter.knee.value = 4.0;
+  safetyLimiter.ratio.value = 16;
+  safetyLimiter.attack.value = 0.002;
+  safetyLimiter.release.value = 0.14;
 
   const outSplitter = ctx.createChannelSplitter(2);
   const analyserLeft = ctx.createAnalyser();
@@ -632,11 +835,16 @@ function buildFxGraph(
   const masterBusInput = ctx.createGain();
   masterBusInput.gain.value = 1.0;
 
-  compressor.connect(masterGain);
+  const compMakeup = ctx.createGain();
+  compMakeup.gain.value = 1.0;
+
+  compressor.connect(compMakeup);
+  compMakeup.connect(masterGain);
   masterBusInput.connect(trimGain);
   masterGain.connect(trimGain);
   trimGain.connect(stereoToMono);
-  stereoToMono.connect(safetyLimiter);
+  stereoToMono.connect(masterTapeShaper);
+  masterTapeShaper.connect(safetyLimiter);
   safetyLimiter.connect(destination);
   safetyLimiter.connect(outSplitter);
   outSplitter.connect(analyserLeft, 0);
@@ -649,7 +857,8 @@ function buildFxGraph(
       compressor,
       getLayerFx(program, id),
       program.bpm,
-      program.layers[id]?.enabled !== false
+      program.layers[id]?.enabled !== false,
+      program.layers[id]
     );
   }
 
@@ -659,19 +868,30 @@ function buildFxGraph(
     if (nextSettings) currentSettings = nextSettings;
     const now = ctx.currentTime;
     for (const id of ALL_LAYER_IDS) {
-      layerChains[id].update(getLayerFx(p, id), p.bpm, p.layers[id]?.enabled !== false);
+      layerChains[id].update(
+        getLayerFx(p, id),
+        p.bpm,
+        p.layers[id]?.enabled !== false,
+        p.layers[id]
+      );
     }
-    const focusCompFast = Boolean(getLayerFx(p, 'synthA').comp?.fast);
-    compressor.attack.setTargetAtTime(focusCompFast ? 0.002 : 0.015, now, 0.02);
+    const anyCompFast = ALL_LAYER_IDS.some((id) => Boolean(getLayerFx(p, id).comp?.fast));
+    compressor.attack.setTargetAtTime(anyCompFast ? 0.002 : 0.015, now, 0.02);
     compressor.threshold.setTargetAtTime(p.masterCompThreshold, now, 0.02);
     compressor.ratio.setTargetAtTime(p.masterCompRatio, now, 0.02);
+    // Calibrated makeup gain adds studio focus without saturating mobile AudioTrack
+    const compOn = p.masterCompRatio > 1.2;
+    const makeupDb = compOn
+      ? Math.min(3.2, Math.max(0.5, (-p.masterCompThreshold - 4) * 0.12 + (p.masterCompRatio - 1) * 0.22))
+      : 0;
+    compMakeup.gain.setTargetAtTime(Math.pow(10, makeupDb / 20), now, 0.02);
     masterGain.gain.setTargetAtTime(p.masterLevel, now, 0.02);
 
     const trimLinear = Math.pow(10, currentSettings.masterTrimDb / 20);
     trimGain.gain.setTargetAtTime(trimLinear, now, 0.02);
     stereoToMono.channelCount = currentSettings.stereoMode === 'Mono' ? 1 : 2;
-    safetyLimiter.ratio.setTargetAtTime(currentSettings.limiterEnabled ? 20 : 1, now, 0.02);
-    safetyLimiter.threshold.setTargetAtTime(currentSettings.limiterEnabled ? -1.0 : 0, now, 0.02);
+    safetyLimiter.ratio.setTargetAtTime(currentSettings.limiterEnabled ? 16 : 1, now, 0.02);
+    safetyLimiter.threshold.setTargetAtTime(currentSettings.limiterEnabled ? -2.5 : 0, now, 0.02);
   };
 
   updateFx(program, initialAudioSettings);
@@ -741,9 +961,11 @@ function triggerLayerVoice(
   _modWheelAmount = 0,
   _prevLayerFreq?: number,
   sampleLibrary?: ChannelSampleLibrary,
-  onDiagnostic?: (message: string) => void
+  onDiagnostic?: (message: string) => void,
+  activeVoiceCount = 0
 ): ActiveVoice | null {
-  const effectiveGain = layer.level * zoneGain * (0.35 + (velocity / 127) * 0.65);
+  const polyHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 4) * 0.08);
+  const effectiveGain = layer.level * zoneGain * (0.35 + (velocity / 127) * 0.65) * polyHeadroom;
   if (effectiveGain <= 0.001) return null;
 
   const t0 = startTime ?? ctx.currentTime;
@@ -774,44 +996,99 @@ function triggerLayerVoice(
     const pick = pickNpnoStrokeForNote(bank.index, shiftedMidi, velocity);
     if (pick) {
       try {
-        const region = getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
-        if (region.buffer) {
-          const src = ctx.createBufferSource();
-          src.buffer = region.buffer;
+        const syncRegion = getOrDecodeNpnoStroke(bank, pick.stroke.strokeIndex, ctx);
+        const pno = layer.piano;
+        const vNorm = Math.max(0.01, Math.min(1, velocity / 127));
+        const velocityGain =
+          pno?.touch === 'Light'
+            ? 0.68 + Math.pow(vNorm, 0.72) * 0.44
+            : pno?.touch === 'Heavy'
+              ? 0.44 + Math.pow(vNorm, 1.1) * 0.7
+              : 0.56 + Math.pow(vNorm, 0.85) * 0.58;
+        // Calibrated studio gain + polyphony headroom prevents Android AudioTrack clipping/distortion
+        const npnoMakeup = 1.48;
+        const npnoHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 4) * 0.09);
+        const peakGain = Math.max(
+          0.0001,
+          velocityGain * layer.level * zoneGain * pick.stroke.gainLinear * npnoMakeup * npnoHeadroom
+        );
+        const initRate = Math.pow(2, (shiftedMidi - pick.rootMidi) / 12);
+        const hasLoop = pick.stroke.loopLenFrames > 0;
+        const loopStartSec = pick.stroke.loopStartFrame / NORD_SAMPLE_RATE;
+        const loopEndSec =
+          (pick.stroke.loopStartFrame + pick.stroke.loopLenFrames) / NORD_SAMPLE_RATE;
+        const resTailBoost = 1 + (pno?.stringResonance ?? 0.3) * 0.55;
+        const npnoReleaseSec = pno?.softRelease ? 0.78 : 0.28;
 
-          const initRate = Math.pow(2, (shiftedMidi - pick.rootMidi) / 12);
-          src.playbackRate.setValueAtTime(initRate, t0);
+        let stoppedNpno = false;
+        let cancelledStream = false;
+        let activeSrc: AudioBufferSourceNode | null = null;
+        let activeUniSrc: AudioBufferSourceNode | null = null;
+
+        const startNpnoFromBuffer = (buffer: AudioBuffer, when: number) => {
+          if (stoppedNpno || cancelledStream) return;
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.playbackRate.setValueAtTime(initRate, when);
           src.detune.value = pick.fineTuneCents;
 
-          const hasLoop = pick.stroke.loopLenFrames > 0;
-          const loopStartSec = pick.stroke.loopStartFrame / NORD_SAMPLE_RATE;
-          const loopEndSec =
-            (pick.stroke.loopStartFrame + pick.stroke.loopLenFrames) / NORD_SAMPLE_RATE;
           if (hasLoop && loopEndSec > loopStartSec) {
             src.loop = true;
             src.loopStart = loopStartSec;
-            src.loopEnd = Math.min(region.buffer.duration, loopEndSec);
+            src.loopEnd = Math.min(buffer.duration, loopEndSec);
           }
 
-          const velocityGain = 0.25 + (velocity / 127) * 0.75;
-          const peakGain = Math.max(
-            0.0001,
-            velocityGain * layer.level * zoneGain * pick.stroke.gainLinear
-          );
-
-          voiceGain.gain.setValueAtTime(0.0001, t0);
-          voiceGain.gain.linearRampToValueAtTime(peakGain, t0 + 0.002);
-          voiceGain.gain.setValueAtTime(peakGain, t0 + 0.003);
+          voiceGain.gain.setValueAtTime(0.0001, when);
+          voiceGain.gain.linearRampToValueAtTime(peakGain, when + 0.0018);
+          voiceGain.gain.setValueAtTime(peakGain, when + 0.003);
 
           if (hasLoop && pick.stroke.decayDbPerSec > 0) {
             const loopStartAudioSec = Math.max(0.004, loopStartSec / initRate);
-            const decayStart = t0 + loopStartAudioSec;
-            const decayTime = Math.max(1.5, Math.min(24, 40 / pick.stroke.decayDbPerSec));
+            const decayStart = when + loopStartAudioSec;
+            const regFactor = Math.max(0.55, Math.min(1.65, 1.35 - ((shiftedMidi - 36) / 60) * 0.7));
+            const rawDecay = 42 / pick.stroke.decayDbPerSec;
+            const decayTime = Math.max(
+              2.2 * regFactor,
+              Math.min(28, rawDecay * regFactor * resTailBoost)
+            );
             voiceGain.gain.setValueAtTime(peakGain, decayStart);
             voiceGain.gain.exponentialRampToValueAtTime(
-              Math.max(0.00001, peakGain * 0.01),
+              Math.max(0.00001, peakGain * 0.008),
               decayStart + decayTime
             );
+          }
+
+          // Studio Piano Unison stereo shimmer (also enabled on Android when voices < 14)
+          const unisonLvl = pno?.unison ?? 0;
+          if (unisonLvl > 0 && (!IS_MOBILE_AUDIO || activeVoiceCount < 14)) {
+            const uniSrc = ctx.createBufferSource();
+            uniSrc.buffer = buffer;
+            uniSrc.playbackRate.setValueAtTime(initRate, when);
+            const detuneSpread = unisonLvl === 1 ? 5.5 : unisonLvl === 2 ? 9.5 : 14;
+            uniSrc.detune.value = pick.fineTuneCents + (midiNote % 2 === 0 ? detuneSpread : -detuneSpread);
+            if (hasLoop && loopEndSec > loopStartSec) {
+              uniSrc.loop = true;
+              uniSrc.loopStart = loopStartSec;
+              uniSrc.loopEnd = Math.min(buffer.duration, loopEndSec);
+            }
+            const uniGain = ctx.createGain();
+            uniGain.gain.value = 0.22 + unisonLvl * 0.08;
+            const uniPan = ctx.createStereoPanner();
+            uniPan.pan.value = midiNote % 2 === 0 ? 0.28 : -0.28;
+            uniSrc.connect(uniGain);
+            uniGain.connect(uniPan);
+            uniPan.connect(voiceGain);
+            uniSrc.onended = () => {
+              try {
+                uniSrc.disconnect();
+                uniGain.disconnect();
+                uniPan.disconnect();
+              } catch {
+                // ignore
+              }
+            };
+            uniSrc.start(when);
+            activeUniSrc = uniSrc;
           }
 
           src.onended = () => {
@@ -824,10 +1101,37 @@ function triggerLayerVoice(
             }
           };
           src.connect(voiceGain);
-          src.start(t0);
+          src.start(when);
+          activeSrc = src;
 
-          const npnoReleaseSec = layer.piano?.softRelease ? 0.38 : 0.22;
-          let stoppedNpno = false;
+          // Warm neighboring strokes in background for streamed >512MB banks so rapid playing never stalls
+          if (bank.isStreamed) {
+            for (const d of [-2, 2, -1, 1]) {
+              const adj = pickNpnoStrokeForNote(bank.index, shiftedMidi + d, velocity);
+              if (adj && adj.stroke.strokeIndex !== pick.stroke.strokeIndex) {
+                void getOrDecodeNpnoStrokeAsync(bank, adj.stroke.strokeIndex, ctx).catch(() => null);
+              }
+            }
+          }
+        };
+
+        if (syncRegion?.buffer) {
+          startNpnoFromBuffer(syncRegion.buffer, t0);
+        } else if (bank.isStreamed) {
+          void getOrDecodeNpnoStrokeAsync(bank, pick.stroke.strokeIndex, ctx)
+            .then((asyncReg) => {
+              if (asyncReg?.buffer && !stoppedNpno && !cancelledStream) {
+                startNpnoFromBuffer(asyncReg.buffer, Math.max(t0, ctx.currentTime));
+              }
+            })
+            .catch((err) => {
+              onDiagnostic?.(
+                err instanceof Error ? `Erro .NPNO: ${err.message}` : `Falha ao carregar stroke.`
+              );
+            });
+        }
+
+        if (syncRegion?.buffer || bank.isStreamed) {
           return {
             note: midiNote,
             channel,
@@ -839,7 +1143,8 @@ function triggerLayerVoice(
               const now = ctx.currentTime;
               const rate = Math.pow(2, (shiftedMidi - pick.rootMidi + cents / 100) / 12);
               try {
-                src.playbackRate.setTargetAtTime(rate, now, 0.012);
+                activeSrc?.playbackRate.setTargetAtTime(rate, now, 0.012);
+                activeUniSrc?.playbackRate.setTargetAtTime(rate, now, 0.012);
               } catch {
                 // ignore
               }
@@ -848,6 +1153,7 @@ function triggerLayerVoice(
             stop: (immediate = false, atTime?: number) => {
               if (stoppedNpno) return;
               stoppedNpno = true;
+              cancelledStream = true;
               const now = atTime ?? ctx.currentTime;
               const rel = immediate ? 0.02 : npnoReleaseSec;
               try {
@@ -858,7 +1164,8 @@ function triggerLayerVoice(
                 } else {
                   voiceGain.gain.setTargetAtTime(0.0001, now, Math.max(0.01, rel / 4));
                 }
-                src.stop(now + rel + 0.04);
+                activeSrc?.stop(now + rel + 0.04);
+                activeUniSrc?.stop(now + rel + 0.04);
               } catch {
                 // ignore
               }
@@ -879,7 +1186,7 @@ function triggerLayerVoice(
     const zones = pickMatchingZones(customPreset.zones, shiftedMidi, velocity);
     if (zones.length > 0) {
       const z0 = zones[0];
-      const peak = effectiveGain * 0.68;
+      const peak = effectiveGain * 0.64;
       const att = Math.max(0.003, z0.attackSec);
       const dec = Math.max(0.03, z0.decaySec);
       const sust = Math.max(0.001, peak * z0.sustainLevel);
@@ -1496,6 +1803,10 @@ export class StageAudioEngine {
   }
 
   private async applySinkId(deviceId: string) {
+    if (isAndroidSinkId(deviceId)) {
+      await ensureNativeAndroidMediaRouting(parseAndroidSinkDeviceId(deviceId));
+      return;
+    }
     if (!this.ctx || typeof this.ctx.setSinkId !== 'function') return;
     if (isAsioSinkId(deviceId)) {
       return;
@@ -1517,6 +1828,9 @@ export class StageAudioEngine {
 
   public async ensureStarted(): Promise<boolean> {
     if (this.ctx && this.ctx.state === 'running' && this.graph) {
+      if (isAndroidRuntime()) {
+        void ensureNativeAndroidMediaRouting(parseAndroidSinkDeviceId(this.audioSettings.outputDeviceId));
+      }
       return true;
     }
     if (this.startPromise) {
@@ -1524,16 +1838,15 @@ export class StageAudioEngine {
     }
 
     this.startPromise = (async () => {
+      const isAndroid = isAndroidRuntime();
       if (!this.ctx) {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const isAndroid =
-          typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
         const opts: AudioContextOptions = {
           latencyHint:
             isAndroid && this.audioSettings.latencyMode === 'interactive'
-              ? 0.025
+              ? 0.032
               : this.audioSettings.latencyMode,
         };
         if (this.audioSettings.sampleRate > 0) {
@@ -1555,7 +1868,9 @@ export class StageAudioEngine {
         this.ctx.state === 'suspended' ? this.ctx.resume().catch(() => undefined) : Promise.resolve();
       await resumePromise;
 
-      if (
+      if (isAndroid) {
+        await ensureNativeAndroidMediaRouting(parseAndroidSinkDeviceId(this.audioSettings.outputDeviceId));
+      } else if (
         this.audioSettings.outputDeviceId &&
         this.audioSettings.outputDeviceId !== 'default' &&
         !isAsioSinkId(this.audioSettings.outputDeviceId)
@@ -1776,7 +2091,8 @@ export class StageAudioEngine {
         wheelAmt,
         prevFreq,
         this.sampleLibrary,
-        (msg) => this.emitDiagnostic(msg)
+        (msg) => this.emitDiagnostic(msg),
+        this.activeVoices.length
       );
       if (voice) {
         spawnedVoices++;
@@ -1884,7 +2200,7 @@ export class StageAudioEngine {
       if (activePreset.npnoBank) {
         const pick = pickNpnoStrokeForNote(activePreset.npnoBank.index, shiftedMidi, 104);
         const region = pick
-          ? getOrDecodeNpnoStroke(activePreset.npnoBank, pick.stroke.strokeIndex, this.ctx)
+          ? await getOrDecodeNpnoStrokeAsync(activePreset.npnoBank, pick.stroke.strokeIndex, this.ctx)
           : null;
         if (!region?.buffer) {
           return {

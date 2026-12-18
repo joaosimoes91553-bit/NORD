@@ -58,7 +58,7 @@ function createBaseLayers(): Record<LayerId, LayerConfig> {
       shortLabel: 'ORG A',
       engine: 'organ',
       midiChannel: 1,
-      enabled: true,
+      enabled: false,
       level: 0.78,
       pan: -0.08,
       octave: 0,
@@ -330,15 +330,14 @@ function buildProgram(
     for (const key of Object.keys(partial.layerOverrides) as LayerId[]) {
       const ov = partial.layerOverrides[key];
       if (!ov) continue;
-      const isOrgan = key === 'organA' || key === 'organB';
       const nextSynth = ov.synth
         ? { ...layers[key].synth!, ...ov.synth, sampleName: undefined }
         : layers[key].synth;
       layers[key] = {
         ...layers[key],
         ...ov,
-        // Somente Organ permanece ativo por padrão; Piano e Synth aguardam timbres carregados em LOAD
-        enabled: isOrgan ? (ov.enabled ?? layers[key].enabled) : false,
+        // Organ, Piano e Synth iniciam desativados por padrão; o usuário ativa quando desejar
+        enabled: ov.enabled ?? false,
         organ: ov.organ ? { ...layers[key].organ!, ...ov.organ } : layers[key].organ,
         piano: ov.piano ? { ...layers[key].piano!, ...ov.piano } : layers[key].piano,
         synth: nextSynth,

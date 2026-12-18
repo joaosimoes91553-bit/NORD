@@ -1695,7 +1695,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           showPopup('MOD1 RATE', `${(0.1 + val * 11.9).toFixed(1)} Hz`);
           break;
         case 18:
-          onUpdateFx(fxFocusLayer, 'mod1', { amount: Number(val.toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'mod1', { amount: Number(val.toFixed(2)), enabled: val > 0.02 });
           showPopup('MOD1 AMT', `${Math.round(val * 100)}%`);
           break;
         case 19:
@@ -1703,11 +1703,15 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           showPopup('MOD2 RATE', `${(0.1 + val * 5.9).toFixed(1)} Hz`);
           break;
         case 20:
-          onUpdateFx(fxFocusLayer, 'mod2', { mix: Number(val.toFixed(2)), depth: Number(val.toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'mod2', {
+            mix: Number(val.toFixed(2)),
+            depth: Number(val.toFixed(2)),
+            enabled: val > 0.02,
+          });
           showPopup('MOD2 MIX', `${Math.round(val * 100)}%`);
           break;
         case 21:
-          onUpdateFx(fxFocusLayer, 'ampEq', { drive: Number(val.toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'ampEq', { drive: Number(val.toFixed(2)), enabled: true });
           showPopup('AMP DRIVE', `${Math.round(val * 100)}%`);
           break;
         case 22: {
@@ -1717,29 +1721,29 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           break;
         }
         case 23:
-          onUpdateFx(fxFocusLayer, 'ampEq', { bass: Number((-12 + val * 24).toFixed(1)) });
+          onUpdateFx(fxFocusLayer, 'ampEq', { bass: Number((-12 + val * 24).toFixed(1)), enabled: true });
           showPopup('EQ BASS', `${(-12 + val * 24).toFixed(1)} dB`);
           break;
         case 24:
-          onUpdateFx(fxFocusLayer, 'ampEq', { mid: Number((-12 + val * 24).toFixed(1)) });
+          onUpdateFx(fxFocusLayer, 'ampEq', { mid: Number((-12 + val * 24).toFixed(1)), enabled: true });
           showPopup('EQ MID', `${(-12 + val * 24).toFixed(1)} dB`);
           break;
         case 25:
-          onUpdateFx(fxFocusLayer, 'ampEq', { treble: Number((-12 + val * 24).toFixed(1)) });
+          onUpdateFx(fxFocusLayer, 'ampEq', { treble: Number((-12 + val * 24).toFixed(1)), enabled: true });
           showPopup('EQ TREBLE', `${(-12 + val * 24).toFixed(1)} dB`);
           break;
         case 26: {
           const ms = Math.round(40 + val * 1160);
-          onUpdateFx(fxFocusLayer, 'delay', { timeMs: ms, sync: false });
+          onUpdateFx(fxFocusLayer, 'delay', { timeMs: ms, sync: false, enabled: true });
           showPopup('DLY TIME', `${ms} ms`);
           break;
         }
         case 27:
-          onUpdateFx(fxFocusLayer, 'delay', { feedback: Number((val * 0.85).toFixed(2)) });
-          showPopup('DLY FDBK', `${Math.round(val * 85)}%`);
+          onUpdateFx(fxFocusLayer, 'delay', { feedback: Number((val * 0.84).toFixed(2)), enabled: true });
+          showPopup('DLY FDBK', `${Math.round(val * 84)}%`);
           break;
         case 28:
-          onUpdateFx(fxFocusLayer, 'delay', { mix: Number(val.toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'delay', { mix: Number(val.toFixed(2)), enabled: val > 0.02 });
           showPopup('DLY MIX', `${Math.round(val * 100)}%`);
           break;
         case 29: {
@@ -1753,7 +1757,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           break;
         }
         case 30:
-          onUpdateFx(fxFocusLayer, 'reverb', { mix: Number(val.toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'reverb', { mix: Number(val.toFixed(2)), enabled: val > 0.02 });
           showPopup('REV MIX', `${Math.round(val * 100)}%`);
           break;
       }

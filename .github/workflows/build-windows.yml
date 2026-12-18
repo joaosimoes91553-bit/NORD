@@ -1,4 +1,4 @@
-name: Build Windows Executable
+name: Build Windows 10+ Executable
 
 on:
   workflow_dispatch:
@@ -25,16 +25,16 @@ jobs:
       - name: Build web app
         run: npm run build
 
-      - name: Install Electron packager and native WinMM MIDI
-        run: npm install --no-save --legacy-peer-deps electron electron-builder @julusian/midi
+      - name: Install Electron (Windows 10+), Builder, and native WinMM MIDI
+        run: npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
 
-      - name: Build Windows .exe
+      - name: Build Windows 10+ .exe (Installer + Portable)
         run: npx electron-builder --config electron-builder.json --win --x64 --publish never
 
       - name: Upload Windows executables
         uses: actions/upload-artifact@v4
         with:
-          name: Nord-Stage-4-Windows-x64
+          name: Nord-Stage-4-Windows10+-x64
           path: |
             release/*.exe
             release/*.exe.blockmap

@@ -17,6 +17,15 @@ import {
   subscribeNativeAsioDeviceChanges,
 } from './audio/asioBridge';
 import {
+  discoverNativeAndroidAudioDevices,
+  ensureNativeAndroidMediaRouting,
+  isAndroidRuntime,
+  isAndroidSinkId,
+  makeAndroidSinkId,
+  parseAndroidSinkDeviceId,
+  subscribeNativeAndroidAudioChanges,
+} from './audio/androidAudioBridge';
+import {
   ALL_LAYER_IDS,
   FxRackParams,
   LayerConfig,
@@ -57,6 +66,7 @@ import {
 const PROGRAMS_STORAGE_KEY = 'nd_stage4_programs_v4';
 const FAVS_CLEARED_KEY = 'nd_stage4_favs_cleared_v1';
 const NATIVE_PROGRAMS_CLEARED_KEY = 'nd_stage4_native_cleared_v1';
+const ORGAN_DEFAULT_OFF_KEY = 'nd_stage4_organ_off_v1';
 const AUDIO_SETTINGS_KEY = 'nd_stage4_audio_settings_v1';
 const MIDI_MAP_STORAGE_KEY = 'nd_stage4_midi_map_v1';
 
@@ -72,6 +82,13 @@ export default function App() {
     const needsFavClear = (() => {
       try {
         return !localStorage.getItem(FAVS_CLEARED_KEY);
+      } catch {
+        return false;
+      }
+    })();
+    const needsOrganDefaultOff = (() => {
+      try {
+        return !localStorage.getItem(ORGAN_DEFAULT_OFF_KEY);
       } catch {
         return false;
       }
@@ -103,11 +120,24 @@ export default function App() {
       changed = true;
     }
 
+    if (needsOrganDefaultOff) {
+      baseList = baseList.map((p) => ({
+        ...p,
+        layers: {
+          ...p.layers,
+          organA: { ...p.layers.organA, enabled: false },
+          organB: { ...p.layers.organB, enabled: false },
+        },
+      }));
+      changed = true;
+    }
+
     if (changed) {
       try {
         localStorage.setItem(PROGRAMS_STORAGE_KEY, JSON.stringify(baseList));
         localStorage.setItem(NATIVE_PROGRAMS_CLEARED_KEY, '1');
         localStorage.setItem(FAVS_CLEARED_KEY, '1');
+        localStorage.setItem(ORGAN_DEFAULT_OFF_KEY, '1');
       } catch {
         // Ignore storage errors
       }
@@ -235,6 +265,7 @@ export default function App() {
     bridgeSource: null,
     streamingActive: false,
   });
+  const androidUsbNameRef = useRef<string | null>(null);
   const audioSettingsRef = useRef(audioSettings);
   audioSettingsRef.current = audioSettings;
 
@@ -246,6 +277,7 @@ export default function App() {
         asioDriverName: asioMetaRef.current.driverName,
         asioBridgeSource: asioMetaRef.current.bridgeSource,
         asioStreamingActive: Boolean(diag.asioStreamingActive || asioMetaRef.current.streamingActive),
+        androidUsbDeviceName: androidUsbNameRef.current,
       });
       setAudioActive(engineRef.current.isRunning());
     }
@@ -255,13 +287,21 @@ export default function App() {
     const md = navigator.mediaDevices as (MediaDevices & {
       selectAudioOutput?: (options?: { deviceId?: string }) => Promise<MediaDeviceInfo>;
     }) | undefined;
+    const isAndroid = isAndroidRuntime();
 
-    const asioPromise = discoverNativeAsioDevices();
+    const androidPromise = isAndroid
+      ? discoverNativeAndroidAudioDevices()
+      : Promise.resolve({ available: false, devices: [], activeUsb: null });
+    const asioPromise = !isAndroid
+      ? discoverNativeAsioDevices()
+      : Promise.resolve({ bridgeAvailable: false, bridgeSource: null, devices: [] });
+
     let webOuts: MediaAudioDevice[] = [];
 
     if (md?.enumerateDevices) {
       try {
-        if (requestPermission && md.getUserMedia) {
+        // NEVER invoke getUserMedia on Android: it puts AudioManager into MODE_IN_COMMUNICATION and mutes/distorts USB interfaces
+        if (requestPermission && !isAndroid && md.getUserMedia) {
           try {
             const stream = await md.getUserMedia({ audio: true });
             stream.getTracks().forEach((t) => t.stop());
@@ -283,7 +323,7 @@ export default function App() {
           webOuts.push({
             deviceId: d.deviceId,
             label: d.label || fallbackLabel,
-            driverType: 'WASAPI',
+            driverType: isAndroid ? 'ANDROID' : 'WASAPI',
           });
         }
       } catch {
@@ -291,7 +331,15 @@ export default function App() {
       }
     }
 
-    const asioRes = await asioPromise;
+    const [androidRes, asioRes] = await Promise.all([androidPromise, asioPromise]);
+
+    const androidOuts: MediaAudioDevice[] = androidRes.devices.map((d) => ({
+      deviceId: makeAndroidSinkId(d.id),
+      label: d.name,
+      driverType: d.isUsb ? 'USB_ANDROID' : 'ANDROID',
+      verified: true,
+    }));
+
     const asioOuts: MediaAudioDevice[] = asioRes.devices.map((d) => ({
       deviceId: makeAsioSinkId(d.id),
       label: d.name,
@@ -301,15 +349,62 @@ export default function App() {
       verified: d.verified,
     }));
 
-    const combined = [...asioOuts, ...webOuts];
+    const combined = [...androidOuts, ...asioOuts, ...webOuts];
     setAudioOutputs(combined);
 
     const curOutputId = audioSettingsRef.current.outputDeviceId;
+
+    // Android native USB Audio Interface auto-detection & automatic USAGE_MEDIA routing
+    if (isAndroid) {
+      const usbDev = androidRes.activeUsb ?? androidRes.devices.find((d) => d.isUsb) ?? null;
+      androidUsbNameRef.current = usbDev ? usbDev.name : null;
+
+      if (androidRes.available) {
+        const requestedId = parseAndroidSinkDeviceId(curOutputId);
+        const stillExists =
+          requestedId !== undefined && androidRes.devices.some((d) => d.id === requestedId);
+        const targetAndroidDev =
+          (stillExists ? androidRes.devices.find((d) => d.id === requestedId) : null) ??
+          usbDev ??
+          null;
+
+        const routing = await ensureNativeAndroidMediaRouting(targetAndroidDev?.id);
+        if (routing.isUsb && routing.activeDeviceName) {
+          androidUsbNameRef.current = routing.activeDeviceName;
+        }
+
+        if (usbDev && (curOutputId === 'default' || (isAndroidSinkId(curOutputId) && !stillExists))) {
+          const autoSinkId = makeAndroidSinkId(usbDev.id);
+          setAudioSettings((prev) => {
+            if (prev.outputDeviceId === autoSinkId) return prev;
+            const next = { ...prev, outputDeviceId: autoSinkId };
+            try {
+              localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+            } catch {
+              // Ignore
+            }
+            void engineRef.current?.updateAudioSettings(next);
+            return next;
+          });
+          setParamHint(`Placa de áudio USB ativa: ${usbDev.name}`);
+        } else if (!usbDev && isAndroidSinkId(curOutputId) && !stillExists) {
+          const next = { ...audioSettingsRef.current, outputDeviceId: 'default' };
+          try {
+            localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore
+          }
+          setAudioSettings(next);
+          void engineRef.current?.updateAudioSettings(next);
+        }
+      }
+    }
 
     // Reset stale WebAudio device IDs (disconnected headphones/interfaces) back to system speakers
     if (
       curOutputId !== 'default' &&
       !isAsioSinkId(curOutputId) &&
+      !isAndroidSinkId(curOutputId) &&
       webOuts.length > 0 &&
       !webOuts.some((d) => d.deviceId === curOutputId)
     ) {
@@ -328,7 +423,7 @@ export default function App() {
     let streamingActive = false;
 
     // Auto-recognize and select ASIO4ALL / ASIO automatically outside web sandbox
-    if (!activeAsio && preferredAsio && (curOutputId === 'default' || isAsioSinkId(curOutputId))) {
+    if (!isAndroid && !activeAsio && preferredAsio && (curOutputId === 'default' || isAsioSinkId(curOutputId))) {
       const autoSinkId = makeAsioSinkId(preferredAsio.id);
       activeAsio = preferredAsio;
       const selRes = await selectNativeAsioDevice(autoSinkId, {
@@ -350,7 +445,7 @@ export default function App() {
           return next;
         });
       }
-    } else if (activeAsio && isAsioSinkId(curOutputId)) {
+    } else if (!isAndroid && activeAsio && isAsioSinkId(curOutputId)) {
       const selRes = await selectNativeAsioDevice(curOutputId, {
         sampleRate: audioSettingsRef.current.sampleRate,
         latencyMode: audioSettingsRef.current.latencyMode,
@@ -380,11 +475,17 @@ export default function App() {
       md.addEventListener('devicechange', onDeviceChange);
     }
     const unsubNative = subscribeNativeAsioDeviceChanges(onDeviceChange);
+    const unsubAndroid = subscribeNativeAndroidAudioChanges(() => {
+      void refreshAudioDevices(false).then(() => {
+        void engineRef.current?.ensureStarted();
+      });
+    });
     return () => {
       if (md?.removeEventListener) {
         md.removeEventListener('devicechange', onDeviceChange);
       }
       unsubNative();
+      unsubAndroid();
     };
   }, [refreshAudioDevices, refreshDiagnostics]);
 
@@ -454,7 +555,19 @@ export default function App() {
       setAudioSettings((prev) => {
         const next = { ...prev, ...patch };
         persistAudioSettings(next);
-        if (isAsioSinkId(next.outputDeviceId)) {
+        if (isAndroidSinkId(next.outputDeviceId)) {
+          asioMetaRef.current.driverName = null;
+          asioMetaRef.current.streamingActive = false;
+          engineRef.current?.configureNativeAsioStream(false);
+          void ensureNativeAndroidMediaRouting(parseAndroidSinkDeviceId(next.outputDeviceId)).then(
+            (res) => {
+              if (res.isUsb && res.activeDeviceName) {
+                androidUsbNameRef.current = res.activeDeviceName;
+              }
+              refreshDiagnostics();
+            }
+          );
+        } else if (isAsioSinkId(next.outputDeviceId)) {
           void selectNativeAsioDevice(next.outputDeviceId, {
             sampleRate: next.sampleRate,
             latencyMode: next.latencyMode,
@@ -1324,14 +1437,38 @@ export default function App() {
           };
         }
 
+        if (section === 'comp') {
+          const currentComp = nextLayerFx[layerId].comp ?? { enabled: false, amount: 0, fast: false };
+          const updatedComp = {
+            ...currentComp,
+            ...(patch as Partial<NonNullable<FxRackParams['comp']>>),
+          };
+          ALL_LAYER_IDS.forEach((lid) => {
+            nextLayerFx[lid] = {
+              ...nextLayerFx[lid],
+              comp: { ...updatedComp },
+            };
+          });
+          return {
+            ...prev,
+            layerFx: nextLayerFx,
+            fx: {
+              ...cloneFxRack(nextLayerFx[fxFocusLayerRef.current]),
+              comp: { ...updatedComp },
+            },
+          };
+        }
+
         const targetRack = nextLayerFx[layerId];
         const currentSection = targetRack[section] as Record<string, unknown> | undefined;
+        const patchObj = patch as Record<string, unknown>;
         const updatedSection = {
           ...(currentSection ?? {}),
-          ...(patch as Record<string, unknown>),
+          ...patchObj,
         } as FxRackParams[K];
         nextLayerFx[layerId] = {
           ...targetRack,
+          masterEnabled: patchObj.enabled === true ? true : targetRack.masterEnabled,
           [section]: updatedSection,
         };
         return {

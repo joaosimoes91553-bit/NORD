@@ -1,17 +1,34 @@
 import { readFileSlice } from '../utils/ns4Inspector';
 import { OrganParams, PianoParams, SynthParams } from '../types/synth';
 import {
+  MAX_SAMPLE_LIBRARY_BYTES,
   NORD_SAMPLE_RATE,
   NpnoRuntimeBank,
   createNpnoRuntimeBank,
-  getOrDecodeNpnoStroke,
+  createStreamedNpnoRuntimeBank,
+  getOrDecodeNpnoStrokeAsync,
   prewarmNpnoAnchorStrokes,
+  prewarmNpnoAnchorStrokesAsync,
 } from './nordNpnoDecoder';
 import {
   NsmpRuntimeBank,
   createNsmpRuntimeBank,
   getOrDecodeNsmpStroke,
 } from './nordNsmpDecoder';
+
+const IS_MOBILE_FORMATS =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const NPNO_STREAM_THRESHOLD_BYTES = IS_MOBILE_FORMATS ? 192 * 1024 * 1024 : 512 * 1024 * 1024;
+const MAX_SF_DECODED_CACHE = IS_MOBILE_FORMATS ? 72 : 180;
+
+function assertUnderLibraryLimit(file: File): void {
+  if (file.size > MAX_SAMPLE_LIBRARY_BYTES) {
+    const gb = (file.size / (1024 * 1024 * 1024)).toFixed(2);
+    throw new Error(
+      `${file.name}: arquivo de ${gb} GB excede o limite de 1.5 GB (1536 MB) desta versão.`
+    );
+  }
+}
 
 export type SampleFormatType =
   | 'sf2'
@@ -120,6 +137,7 @@ export async function parseNsmpFile(
   idPrefix: string,
   ctx?: BaseAudioContext | null
 ): Promise<ParsedInstrumentPreset> {
+  assertUnderLibraryLimit(file);
   const buffer = await file.arrayBuffer();
   return createNsmpPresetFromBuffer(buffer, file.name, idPrefix, ctx);
 }
@@ -129,19 +147,21 @@ export async function parseNpnoFile(
   idPrefix: string,
   ctx?: BaseAudioContext | null
 ): Promise<ParsedInstrumentPreset> {
+  assertUnderLibraryLimit(file);
+  if (file.size > NPNO_STREAM_THRESHOLD_BYTES) {
+    const bank = await createStreamedNpnoRuntimeBank(file);
+    await prewarmNpnoAnchorStrokesAsync(bank, ctx);
+    return createNpnoPresetFromBank(bank, file.name, idPrefix);
+  }
   const buffer = await file.arrayBuffer();
   return createNpnoPresetFromBuffer(buffer, file.name, idPrefix, ctx);
 }
 
-export function createNpnoPresetFromBuffer(
-  buffer: ArrayBuffer,
+export function createNpnoPresetFromBank(
+  bank: NpnoRuntimeBank,
   fileName: string,
-  idPrefix: string,
-  ctx?: BaseAudioContext | null
+  idPrefix: string
 ): ParsedInstrumentPreset {
-  const bank = createNpnoRuntimeBank(buffer);
-  prewarmNpnoAnchorStrokes(bank, ctx);
-
   const format: SampleFormatType = 'npno';
   const cleanTitle =
     bank.index.longName ||
@@ -185,8 +205,8 @@ export function createNpnoPresetFromBuffer(
       sustainLevel: hasLoop && s.decayDbPerSec > 0 ? 0.01 : 0.95,
       releaseSec: 0.28,
       loadBuffer: async (audioCtx: BaseAudioContext) => {
-        const reg = getOrDecodeNpnoStroke(bank, s.strokeIndex, audioCtx);
-        return reg.buffer;
+        const reg = await getOrDecodeNpnoStrokeAsync(bank, s.strokeIndex, audioCtx);
+        return reg?.buffer ?? null;
       },
     };
   });
@@ -203,6 +223,17 @@ export function createNpnoPresetFromBuffer(
     zones,
     npnoBank: bank,
   };
+}
+
+export function createNpnoPresetFromBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  idPrefix: string,
+  ctx?: BaseAudioContext | null
+): ParsedInstrumentPreset {
+  const bank = createNpnoRuntimeBank(buffer);
+  prewarmNpnoAnchorStrokes(bank, ctx);
+  return createNpnoPresetFromBank(bank, fileName, idPrefix);
 }
 
 export async function parseNordLibraryFile(
@@ -410,6 +441,7 @@ export async function parseSoundFontFile(
   file: File,
   idPrefix: string
 ): Promise<ParsedInstrumentPreset[]> {
+  assertUnderLibraryLimit(file);
   if (file.size < 32) {
     throw new Error(`${file.name}: arquivo SoundFont inválido ou vazio.`);
   }
@@ -574,10 +606,11 @@ export async function parseSoundFontFile(
     });
   }
 
-  // If file <= 64 MB, preload smpl payload into RAM once so preset switching and playback never hit IPC latency
+  // Preload smpl payload into RAM only when small; larger SoundFonts (600MB-1.5GB) stream via File.slice
   let ramSmpl: Uint8Array | null = null;
   let ramSm24: Uint8Array | null = null;
-  if (file.size <= 64 * 1024 * 1024) {
+  const ramSmplLimit = IS_MOBILE_FORMATS ? 24 * 1024 * 1024 : 64 * 1024 * 1024;
+  if (file.size <= ramSmplLimit) {
     ramSmpl = await readFileSlice(file, smplOffset, smplOffset + smplSize);
     if (sm24Offset > 0 && sm24Size > 0) {
       ramSm24 = await readFileSlice(file, sm24Offset, sm24Offset + sm24Size);
@@ -588,7 +621,7 @@ export async function parseSoundFontFile(
   const format: SampleFormatType = isSf3Ext ? 'sf3' : 'sf2';
   const cleanFileName = file.name.replace(/\.(sf2|sf3)$/i, '').trim();
 
-  // Shared decoded sample cache per (sampleIndex, startOffset, endOffset) across all presets in this file
+  // LRU-bounded decoded sample cache across presets in this SoundFont file
   const decodedCache = new Map<string, Promise<AudioBuffer | null>>();
 
   const loadSfSampleBuffer = (
@@ -603,7 +636,11 @@ export async function parseSoundFontFile(
     const sEnd = Math.max(sStart, sh.end + (isCompressedSf3 ? 0 : endOffsetSamples));
     const cacheKey = `${sampleId}:${sStart}:${sEnd}`;
     const existing = decodedCache.get(cacheKey);
-    if (existing) return existing;
+    if (existing) {
+      decodedCache.delete(cacheKey);
+      decodedCache.set(cacheKey, existing);
+      return existing;
+    }
 
     const task = (async (): Promise<AudioBuffer | null> => {
       try {
@@ -682,6 +719,10 @@ export async function parseSoundFontFile(
     })();
 
     decodedCache.set(cacheKey, task);
+    if (decodedCache.size > MAX_SF_DECODED_CACHE) {
+      const oldestKey = decodedCache.keys().next().value;
+      if (oldestKey !== undefined) decodedCache.delete(oldestKey);
+    }
     return task;
   };
 
@@ -1057,6 +1098,13 @@ export async function parseSfzFile(
             .arrayBuffer()
             .then((ab) => ctx.decodeAudioData(ab))
             .catch(() => null);
+          bufferCache.set(sampleFile, p);
+          if (bufferCache.size > MAX_SF_DECODED_CACHE) {
+            const oldestFile = bufferCache.keys().next().value;
+            if (oldestFile !== undefined) bufferCache.delete(oldestFile);
+          }
+        } else {
+          bufferCache.delete(sampleFile);
           bufferCache.set(sampleFile, p);
         }
         return p;

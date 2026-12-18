@@ -180,6 +180,10 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
   padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
 }
 
+.ns4-topbar {
+  padding-top: max(0.375rem, env(safe-area-inset-top));
+}
+
 .touch-scroll-x {
   -webkit-overflow-scrolling: touch;
   touch-action: pan-x;
@@ -187,6 +191,19 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
 }
 
 @media (pointer: coarse) {
+  .ns4-topbar {
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-bottom: 6px;
+    gap: 6px;
+  }
+
+  .ns4-topbar-btn,
+  .ns4-topbar-select {
+    min-height: 34px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
   button,
   select {
     touch-action: manipulation;
@@ -202,9 +219,9 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
 /* Compact vertical spacing only on short landscape phones */
 @media (max-height: 500px) {
   .ns4-topbar {
-    padding-top: 2px;
-    padding-bottom: 2px;
-    gap: 2px;
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-bottom: 4px;
+    gap: 4px;
   }
   .ns4-bottombar {
     padding-top: 4px;

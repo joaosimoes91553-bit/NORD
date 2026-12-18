@@ -361,7 +361,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
                     )}
                     <span className="truncate">
                       {activePreset.npnoBank
-                        ? `Nord Piano v${activePreset.npnoBank.index.libraryVersion} (${activePreset.npnoBank.index.channels === 2 ? 'Estéreo' : 'Mono'} · 35002 Hz · ${activePreset.zones.length} strokes · IndexedDB)`
+                        ? `Nord Piano v${activePreset.npnoBank.index.libraryVersion} (${activePreset.npnoBank.index.channels === 2 ? 'Estéreo' : 'Mono'} · 35002 Hz · ${activePreset.zones.length} strokes · ${activePreset.npnoBank.isStreamed ? `${Math.round(activePreset.npnoBank.fileSizeBytes / (1024 * 1024))} MB Streaming` : 'IndexedDB'})`
                         : activePreset.isPlayableSample
                           ? `Áudio multi-sample ativo no módulo · ${activePreset.fileName} (${activePreset.zones.length} zonas)`
                           : meta.module === 'ORGAN'
@@ -433,7 +433,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
           <span className="font-mono text-violet-300">Synth A/B/C</span>) possui pasta, volume e navegação própria direto nos encoders e OLEDs do painel. Somente <span className="font-mono text-amber-300">Organ</span> mantém som nativo.
         </span>
         <span className="font-mono text-[10px] text-zinc-400">
-          Áudio PCM: .NPNO (v4/v5/v6) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC | Metadados: .NSMP3 · .NSMP4
+          Bibliotecas até 1.5 GB · Áudio PCM: .NPNO (v4/v5/v6) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC | Metadados: .NSMP3/.NSMP4
         </span>
       </div>
 

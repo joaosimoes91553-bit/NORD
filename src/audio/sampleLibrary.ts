@@ -11,12 +11,21 @@ import {
   parseSoundFontFile,
 } from './sampleFormats';
 import {
+  MAX_SAMPLE_LIBRARY_BYTES,
   deleteNpnoLayerFromIdb,
   loadAllNpnoFromIdb,
   prewarmNpnoAnchorStrokes,
+  prewarmNpnoAnchorStrokesAsync,
   saveNpnoChannelRecordsToIdb,
   updateActiveNpnoInIdb,
 } from './nordNpnoDecoder';
+
+const IS_MOBILE_LIB =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const MAX_DECODED_ZONE_BYTES = IS_MOBILE_LIB ? 192 * 1024 * 1024 : 512 * 1024 * 1024;
+const MAX_PREWARM_ZONES = IS_MOBILE_LIB ? 24 : 72;
+const MAX_PREWARM_BYTES = IS_MOBILE_LIB ? 48 * 1024 * 1024 : 220 * 1024 * 1024;
+const MAX_IDB_NPNO_BYTES = IS_MOBILE_LIB ? 128 * 1024 * 1024 : 384 * 1024 * 1024;
 
 export interface ChannelLibraryState {
   layerId: LayerId;
@@ -28,7 +37,8 @@ export interface ChannelLibraryState {
 
 export class ChannelSampleLibrary {
   private channels = new Map<LayerId, ChannelLibraryState>();
-  private decodedBuffers = new WeakMap<SampleZoneSpec, AudioBuffer>();
+  private decodedBuffers = new Map<SampleZoneSpec, { buffer: AudioBuffer; bytes: number }>();
+  private decodedBytesTotal = 0;
   private listeners = new Set<() => void>();
   private idbRestorePromise: Promise<Map<LayerId, ParsedInstrumentPreset>> | null = null;
 
@@ -62,18 +72,43 @@ export class ChannelSampleLibrary {
   }
 
   public getResolvedBuffer(zone: SampleZoneSpec): AudioBuffer | null {
-    return this.decodedBuffers.get(zone) ?? null;
+    const entry = this.decodedBuffers.get(zone);
+    if (!entry) return null;
+    // Refresh LRU order
+    this.decodedBuffers.delete(zone);
+    this.decodedBuffers.set(zone, entry);
+    return entry.buffer;
+  }
+
+  private storeZoneBuffer(zone: SampleZoneSpec, buffer: AudioBuffer) {
+    const prev = this.decodedBuffers.get(zone);
+    if (prev) {
+      this.decodedBytesTotal = Math.max(0, this.decodedBytesTotal - prev.bytes);
+      this.decodedBuffers.delete(zone);
+    }
+    const bytes = Math.max(4096, buffer.length * buffer.numberOfChannels * 4);
+    this.decodedBuffers.set(zone, { buffer, bytes });
+    this.decodedBytesTotal += bytes;
+    while (this.decodedBytesTotal > MAX_DECODED_ZONE_BYTES && this.decodedBuffers.size > 12) {
+      const oldestKey = this.decodedBuffers.keys().next().value;
+      if (!oldestKey) break;
+      const oldestVal = this.decodedBuffers.get(oldestKey);
+      this.decodedBuffers.delete(oldestKey);
+      if (oldestVal) {
+        this.decodedBytesTotal = Math.max(0, this.decodedBytesTotal - oldestVal.bytes);
+      }
+    }
   }
 
   public async resolveZoneBuffer(
     ctx: BaseAudioContext,
     zone: SampleZoneSpec
   ): Promise<AudioBuffer | null> {
-    const cached = this.decodedBuffers.get(zone);
+    const cached = this.getResolvedBuffer(zone);
     if (cached) return cached;
     const buf = await zone.loadBuffer(ctx);
     if (buf) {
-      this.decodedBuffers.set(zone, buf);
+      this.storeZoneBuffer(zone, buf);
     }
     return buf;
   }
@@ -84,17 +119,27 @@ export class ChannelSampleLibrary {
   ): Promise<void> {
     if (!preset.isPlayableSample) return;
     if (preset.npnoBank) {
-      prewarmNpnoAnchorStrokes(preset.npnoBank, ctx);
+      if (preset.npnoBank.isStreamed) {
+        await prewarmNpnoAnchorStrokesAsync(preset.npnoBank, ctx);
+      } else {
+        prewarmNpnoAnchorStrokes(preset.npnoBank, ctx);
+      }
       return;
     }
     if (preset.zones.length === 0) return;
     const orderedZones = [...preset.zones].sort(
       (a, b) => Math.abs(a.rootKey - 60) - Math.abs(b.rootKey - 60)
     );
-    const batchSize = 8;
-    for (let i = 0; i < orderedZones.length; i += batchSize) {
-      const slice = orderedZones.slice(i, i + batchSize);
-      await Promise.all(slice.map((z) => this.resolveZoneBuffer(ctx, z)));
+    const limitedZones = orderedZones.slice(0, MAX_PREWARM_ZONES);
+    const batchSize = IS_MOBILE_LIB ? 4 : 8;
+    let warmedBytes = 0;
+    for (let i = 0; i < limitedZones.length; i += batchSize) {
+      if (warmedBytes >= MAX_PREWARM_BYTES) break;
+      const slice = limitedZones.slice(i, i + batchSize);
+      const res = await Promise.all(slice.map((z) => this.resolveZoneBuffer(ctx, z)));
+      for (const b of res) {
+        if (b) warmedBytes += b.length * b.numberOfChannels * 4;
+      }
     }
   }
 
@@ -224,6 +269,13 @@ export class ChannelSampleLibrary {
     });
 
     const warnings: string[] = [];
+    const totalBatchBytes = files.reduce((sum, f) => sum + f.size, 0);
+    if (totalBatchBytes > MAX_SAMPLE_LIBRARY_BYTES) {
+      const gb = (totalBatchBytes / (1024 * 1024 * 1024)).toFixed(2);
+      warnings.push(
+        `A seleção soma ${gb} GB; o limite máximo por biblioteca é de 1.5 GB (1536 MB). Carregue até 1.5 GB por vez.`
+      );
+    }
     const parsedPresets: ParsedInstrumentPreset[] = [];
     const hasSfzInBatch = files.some((f) => f.name.toLowerCase().endsWith('.sfz'));
     const ts = Date.now().toString(36);
@@ -300,15 +352,19 @@ export class ChannelSampleLibrary {
 
     this.channels.set(layerId, nextState);
 
-    // Persist .npno binaries for this channel in IndexedDB so no re-upload is required
+    // Persist moderate-size .npno binaries in IndexedDB; stream oversized >128MB/384MB directly from disk without duplicating RAM
     const npnoToSave = mergedPresets
-      .filter((p) => p.npnoBank)
+      .filter(
+        (p) =>
+          p.npnoBank?.fileBytes &&
+          p.npnoBank.fileBytes.byteLength <= MAX_IDB_NPNO_BYTES
+      )
       .map((p) => ({
         presetId: p.id,
         fileName: p.fileName,
         folderName: effectiveFolder,
         active: p.id === nextState.activePresetId,
-        buffer: p.npnoBank!.fileBytes.buffer as ArrayBuffer,
+        buffer: p.npnoBank!.fileBytes!.buffer as ArrayBuffer,
       }));
     void saveNpnoChannelRecordsToIdb(layerId, npnoToSave);
 

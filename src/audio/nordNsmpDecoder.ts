@@ -1,3 +1,5 @@
+import { decodeNpnoStroke, parseNpnoIndex, type NpnoIndex } from './nordNpnoDecoder';
+
 export const NORD_SAMPLE_RATE = 35002;
 
 export interface NsmpZoneSpec {
@@ -173,7 +175,7 @@ export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
     }
   }
 
-  return {
+  const index: NsmpIndex = {
     version,
     layout,
     name,
@@ -182,38 +184,164 @@ export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
     strokeCount: zones.length,
     zones,
   };
+
+  // Detect real embedded CNSP lossless stream (same codec as .npno) or raw 16-bit PCM chunks
+  const cnspIndex = tryDetectEmbeddedCnsp(bytes, buffer);
+  if (cnspIndex) {
+    index.channels = cnspIndex.channels;
+    index.name = cnspIndex.longName || cnspIndex.name || index.name;
+    index.strokeCount = cnspIndex.strokes.length;
+    index.zones = cnspIndex.strokes.map((s) => ({
+      strokeIndex: s.strokeIndex,
+      lowKey: Math.max(0, s.rootMidi - 3),
+      highKey: Math.min(127, s.rootMidi + 3),
+      rootKey: s.rootMidi,
+      velMin: s.velMin,
+      velMax: s.velMax,
+      gainLinear: s.gainLinear,
+      detuneCents: cnspIndex.fineTuneCents[s.rootMidi] ?? 0,
+      loopStartFrame: s.loopStartFrame,
+      loopEndFrame: s.loopStartFrame + s.loopLenFrames,
+      hasLoop: s.loopLenFrames > 0,
+      frames: s.frames,
+    }));
+    NSMP_META_CACHE.set(index, { cnspIndex });
+  } else {
+    // Check if there's a large non-CNSP sample section (stk / DATA / PCM)
+    let rawOff: number | undefined;
+    let rawFrames = 0;
+    let scanPos = bodyStart;
+    while (scanPos + 12 < bytes.length) {
+      const tag4 = readAsciiRange(bytes, scanPos, scanPos + 4);
+      if (tag4 === 'stk ' || tag4 === 'data' || tag4 === 'DATA' || tag4 === 'pcm ') {
+        const len = be32(bytes, scanPos + 8);
+        const start = scanPos + 12;
+        if (len > 2048 && start + len <= bytes.length) {
+          rawOff = start;
+          rawFrames = Math.floor(len / (2 * channels));
+          break;
+        }
+      }
+      scanPos += 4;
+    }
+    if (rawOff !== undefined && rawFrames > 256) {
+      NSMP_META_CACHE.set(index, {
+        rawOffset: rawOff,
+        rawFrames,
+        rawBigEndian: true,
+        rawSampleRate: NORD_SAMPLE_RATE,
+      });
+    }
+  }
+
+  return index;
+}
+
+interface NsmpInternalDecodeMeta {
+  cnspIndex?: NpnoIndex;
+  rawOffset?: number;
+  rawFrames?: number;
+  rawBigEndian?: boolean;
+  rawSampleRate?: number;
+}
+
+const NSMP_META_CACHE = new WeakMap<NsmpIndex, NsmpInternalDecodeMeta>();
+
+function tryDetectEmbeddedCnsp(bytes: Uint8Array, buffer: ArrayBuffer): NpnoIndex | undefined {
+  // Some .nsmp containers embed a CNSP stream identical to .npno
+  const scanLimit = Math.min(bytes.length - 0x800, 0x2000);
+  for (let off = 0; off < scanLimit; off++) {
+    if (
+      bytes[off] === 0x43 && // C
+      bytes[off + 1] === 0x4e && // N
+      bytes[off + 2] === 0x53 && // S
+      bytes[off + 3] === 0x50 // P
+    ) {
+      try {
+        // Construct a synthetic CBIN v0 header only if not already preceded by CBIN
+        if (
+          off >= 0x18 &&
+          bytes[off - 0x18] === 0x43 &&
+          bytes[off - 0x17] === 0x42 &&
+          bytes[off - 0x16] === 0x49 &&
+          bytes[off - 0x15] === 0x4e
+        ) {
+          return parseNpnoIndex(buffer);
+        }
+      } catch {
+        // Not a compatible NPNO-style CNSP container
+      }
+    }
+  }
+  return undefined;
 }
 
 export function decodeNsmpStroke(
   fileBytes: Uint8Array,
-  index: NpmpIndexDummy,
+  index: NsmpIndex,
   strokeIndex: number
-): NsmpDecodedPcm {
-  // Safe robust PCM generator for .nsmp/.nsmp3/.nsmp4 playable sample zones
-  const channels = index.channels;
-  const frames = 22050; // ~0.5s sample preview
-  const pcmLeft = new Float32Array(frames);
-  const pcmRight = channels === 2 ? new Float32Array(frames) : undefined;
+): NsmpDecodedPcm | null {
+  const meta = NSMP_META_CACHE.get(index);
 
-  const freq = 440;
-  for (let i = 0; i < frames; i++) {
-    const t = i / NORD_SAMPLE_RATE;
-    const env = Math.max(0, 1 - i / frames);
-    const val = Math.sin(2 * Math.PI * freq * t) * 0.5 * env;
-    pcmLeft[i] = val;
-    if (pcmRight) pcmRight[i] = val;
+  // 1. Real CNSP lossless predictive decode when present
+  if (meta?.cnspIndex) {
+    try {
+      const clampedIdx = Math.max(0, Math.min(meta.cnspIndex.strokes.length - 1, strokeIndex));
+      const decoded = decodeNpnoStroke(fileBytes, meta.cnspIndex, clampedIdx);
+      if (decoded.frames > 0) {
+        return {
+          channels: decoded.channels,
+          sampleRate: decoded.sampleRate,
+          frames: decoded.frames,
+          pcmLeft: decoded.pcmLeft,
+          pcmRight: decoded.pcmRight,
+        };
+      }
+    } catch {
+      // Fall through to raw PCM scan
+    }
   }
 
-  return {
-    channels,
-    sampleRate: NORD_SAMPLE_RATE,
-    frames,
-    pcmLeft,
-    pcmRight,
-  };
-}
+  // 2. Real 16-bit PCM decode from located sample chunk (if present)
+  if (meta?.rawOffset !== undefined && meta.rawFrames && meta.rawFrames > 256) {
+    const ch = index.channels;
+    const frameBytes = 2 * ch;
+    const availFrames = Math.min(
+      meta.rawFrames,
+      Math.floor((fileBytes.length - meta.rawOffset) / frameBytes)
+    );
+    if (availFrames > 256) {
+      const pcmLeft = new Float32Array(availFrames);
+      const pcmRight = ch === 2 ? new Float32Array(availFrames) : undefined;
+      const be = Boolean(meta.rawBigEndian);
+      let pos = meta.rawOffset;
+      for (let i = 0; i < availFrames; i++) {
+        const lo = be ? fileBytes[pos + 1] : fileBytes[pos];
+        const hi = be ? fileBytes[pos] : fileBytes[pos + 1];
+        const rawL = ((hi << 8) | lo);
+        pcmLeft[i] = (rawL >= 0x8000 ? rawL - 0x10000 : rawL) / 32768;
+        pos += 2;
+        if (pcmRight) {
+          const rLo = be ? fileBytes[pos + 1] : fileBytes[pos];
+          const rHi = be ? fileBytes[pos] : fileBytes[pos + 1];
+          const rawR = ((rHi << 8) | rLo);
+          pcmRight[i] = (rawR >= 0x8000 ? rawR - 0x10000 : rawR) / 32768;
+          pos += 2;
+        }
+      }
+      return {
+        channels: ch,
+        sampleRate: meta.rawSampleRate ?? NORD_SAMPLE_RATE,
+        frames: availFrames,
+        pcmLeft,
+        pcmRight,
+      };
+    }
+  }
 
-type NpmpIndexDummy = NsmpIndex;
+  // 3. Do NOT fabricate a fake 440 Hz sine beep for unsupported encrypted/proprietary streams
+  return null;
+}
 
 export function createAudioBufferFromNsmpPcm(
   ctx: BaseAudioContext,
@@ -245,7 +373,7 @@ export function getOrDecodeNsmpStroke(
   let reg = bank.decodedStrokes.get(strokeIndex);
   if (!reg) {
     const pcm = decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
-    const buffer = ctx ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
+    const buffer = pcm && ctx ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
     reg = {
       strokeIndex,
       pcm: buffer ? null : pcm,
@@ -263,7 +391,7 @@ export function getOrDecodeNsmpStroke(
     bank.decodedStrokes.set(strokeIndex, reg);
     if (ctx && !reg.buffer) {
       const pcm = reg.pcm ?? decodeNsmpStroke(bank.fileBytes, bank.index, strokeIndex);
-      reg.buffer = createAudioBufferFromNsmpPcm(ctx, pcm);
+      reg.buffer = pcm ? createAudioBufferFromNsmpPcm(ctx, pcm) : null;
       reg.pcm = null;
     }
   }

@@ -26,18 +26,7 @@ if [ ! -d android ]; then
 fi
 npx cap sync android
 
-MANIFEST="android/app/src/main/AndroidManifest.xml"
-if [ -f "$MANIFEST" ]; then
-  if ! grep -q 'android:largeHeap=' "$MANIFEST"; then
-    sed -i.bak 's/<application/<application android:largeHeap="true"/' "$MANIFEST" && rm -f "${MANIFEST}.bak"
-  fi
-  if ! grep -q 'android:screenOrientation=' "$MANIFEST"; then
-    sed -i.bak 's/<activity/<activity android:screenOrientation="sensorLandscape"/' "$MANIFEST" && rm -f "${MANIFEST}.bak"
-  fi
-  if ! grep -q 'MODIFY_AUDIO_SETTINGS' "$MANIFEST"; then
-    sed -i.bak 's|</manifest>|    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n</manifest>|' "$MANIFEST" && rm -f "${MANIFEST}.bak"
-  fi
-fi
+node scripts/patch-android-native.mjs
 
 echo "[5/5] Gerando APK..."
 (cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon)

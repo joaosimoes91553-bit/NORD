@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Nord Stage 4 - Build Executavel Windows (.exe) com MIDI Nativo
+title Nord Stage 4 - Build Executavel Windows 10+ (.exe) com MIDI Nativo
 
 where node >nul 2>nul
 if errorlevel 1 (
@@ -17,18 +17,18 @@ echo [2/4] Compilando a interface (Vite)...
 call npm run build
 if errorlevel 1 goto :error
 
-echo [3/4] Instalando Electron Builder e MIDI nativo WinMM (@julusian/midi)...
-call npm install --no-save --legacy-peer-deps electron electron-builder @julusian/midi
+echo [3/4] Instalando Electron 37 (Windows 10+), Builder e MIDI nativo WinMM (@julusian/midi)...
+call npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
 if errorlevel 1 goto :error
 
-echo [4/4] Gerando executavel Windows (.exe)...
+echo [4/4] Gerando executavel Windows 10+ (.exe)...
 call npx electron-builder --config electron-builder.json --win --x64 --publish never
 if errorlevel 1 goto :error
 
 echo.
-echo [OK] Executaveis com MIDI Nativo (WinMM) e ASIO4ALL gerados em "release\":
-echo   - Instalador NSIS
-echo   - NordStage4-Portable-x64.exe
+echo [OK] Executaveis Windows 10+ com MIDI Nativo (WinMM) e ASIO4ALL gerados em "release\":
+echo   - NordStage4-Windows10+-Setup-x64.exe
+echo   - NordStage4-Windows10+-Portable-x64.exe
 echo.
 if exist release explorer release
 pause

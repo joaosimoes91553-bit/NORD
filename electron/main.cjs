@@ -160,12 +160,14 @@ function registerAppProtocol() {
 }
 
 function createWindow() {
+  const windowIconPath = path.join(DIST_DIR, 'icon.png');
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 820,
     minWidth: 1024,
     minHeight: 600,
     title: 'Nord Stage 4',
+    ...(fs.existsSync(windowIconPath) ? { icon: windowIconPath } : {}),
     backgroundColor: '#0D0F13',
     autoHideMenuBar: true,
     show: false,

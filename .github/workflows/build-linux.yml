@@ -1,0 +1,51 @@
+name: Build Linux AppImage & DEB
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install ALSA dev headers for native Linux MIDI
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Install Electron, Builder, and native ALSA MIDI
+        run: npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
+
+      - name: Keep Linux MIDI prebuilds
+        run: |
+          PREBUILDS="node_modules/@julusian/midi/prebuilds"
+          if [ -d "$PREBUILDS" ]; then
+            find "$PREBUILDS" -maxdepth 1 -mindepth 1 ! -name 'linux-*' -exec rm -rf {} + || true
+          fi
+
+      - name: Build Linux AppImage and .deb (x64)
+        run: npx electron-builder --config electron-builder.json --linux AppImage deb --x64 --publish never
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nord-Stage-4-Linux-x64
+          path: |
+            release/*.AppImage
+            release/*.deb
+          if-no-files-found: error

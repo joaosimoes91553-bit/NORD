@@ -49,6 +49,7 @@ export interface AudioDiagnostics {
   asioDriverName?: string | null;
   asioBridgeSource?: string | null;
   asioStreamingActive?: boolean;
+  androidUsbDeviceName?: string | null;
 }
 
 export type MidiMessageType = 'cc' | 'note' | 'pb' | 'pc';

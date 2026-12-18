@@ -89,36 +89,36 @@ const TopBarInner: React.FC<TopBarProps> = ({
   onPanic,
 }) => {
   const pillCls = (active = false) =>
-    `h-7 px-3 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border transition-colors whitespace-nowrap cursor-pointer ${
+    `ns4-topbar-btn h-7 px-3 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border transition-colors whitespace-nowrap cursor-pointer ${
       active
         ? 'bg-[#8F1922] text-white border-[#C82934]'
         : 'bg-[#14161B] text-[#DCE1EA] border-white/12 hover:bg-[#1E2129] hover:text-white hover:border-white/25'
     }`;
 
   const selectCls =
-    'h-6 px-2.5 bg-[#15171D] text-[#E6E9EF] text-[11px] font-sans font-medium rounded-[4px] border border-white/12 hover:border-white/25 focus:outline-none focus:border-[#9A2029] cursor-pointer';
+    'ns4-topbar-select h-6 px-2.5 bg-[#15171D] text-[#E6E9EF] text-[11px] font-sans font-medium rounded-[4px] border border-white/12 hover:border-white/25 focus:outline-none focus:border-[#9A2029] cursor-pointer';
 
   const row2BtnCls = (active = false) =>
-    `h-6 px-2.5 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border transition-colors whitespace-nowrap cursor-pointer ${
+    `ns4-topbar-btn h-6 px-2.5 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border transition-colors whitespace-nowrap cursor-pointer ${
       active
         ? 'bg-[#2A2022] text-[#FF8C94] border-[#8E2A32]'
         : 'bg-[#15171D] text-[#D0D5DE] border-white/12 hover:bg-[#1E2129] hover:text-white'
     }`;
 
   return (
-    <header className="ns4-topbar safe-px shrink-0 bg-[#0D0F13] border-b border-white/[0.08] px-4 py-1.5 flex flex-col gap-1.5 select-none">
-      {/* Row 1: nord stage 4 TECHSYNTHS v0.5.62 + Program Name + Primary Actions */}
+    <header className="ns4-topbar safe-px relative z-30 shrink-0 bg-[#0D0F13] border-b border-white/[0.08] px-4 py-1.5 flex flex-col gap-1.5 select-none">
+      {/* Row 1: nord stage 4 + Program Name + Primary Actions */}
       <div className="touch-scroll-x flex items-center justify-between gap-3 overflow-x-auto">
-        <div className="flex items-center gap-5 shrink-0 min-w-0">
-          <div className="flex flex-col leading-none">
-            <div className="text-[22px] tracking-tight text-white flex items-baseline gap-1 font-sans">
+        <div className="flex items-center gap-3 sm:gap-5 shrink-0 min-w-0">
+          <div className="flex flex-col leading-none shrink-0">
+            <div className="text-[19px] sm:text-[22px] tracking-tight text-white flex items-baseline gap-1 font-sans whitespace-nowrap">
               <span className="font-extrabold">nord</span>
               <span className="font-light text-zinc-200">stage 4</span>
             </div>
           </div>
 
           <div className="flex items-center gap-3 min-w-0">
-            <span className="text-[13px] font-sans font-semibold text-[#79BDF2] truncate max-w-[260px]">
+            <span className="text-[12px] sm:text-[13px] font-sans font-semibold text-[#79BDF2] truncate max-w-[140px] sm:max-w-[260px]">
               {program.name}
               {isDirty ? ' *' : ''}
             </span>
@@ -199,7 +199,7 @@ const TopBarInner: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={onPanic}
-            className="h-7 px-3 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border bg-[#14161B] text-[#F2B8BE] border-white/12 hover:bg-[#4B161C] hover:text-white hover:border-[#B82A34] transition-colors whitespace-nowrap cursor-pointer"
+            className="ns4-topbar-btn h-7 px-3 text-[10px] font-sans font-bold tracking-wider uppercase rounded-[4px] border bg-[#14161B] text-[#F2B8BE] border-white/12 hover:bg-[#4B161C] hover:text-white hover:border-[#B82A34] transition-colors whitespace-nowrap cursor-pointer"
           >
             PANIC
           </button>

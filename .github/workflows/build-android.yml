@@ -60,20 +60,8 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Enable largeHeap and fullscreen audio metadata in AndroidManifest
-        run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            if ! grep -q 'android:largeHeap=' "$MANIFEST"; then
-              sed -i 's/<application/<application android:largeHeap="true"/' "$MANIFEST"
-            fi
-            if ! grep -q 'android:screenOrientation=' "$MANIFEST"; then
-              sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' "$MANIFEST"
-            fi
-            if ! grep -q 'MODIFY_AUDIO_SETTINGS' "$MANIFEST"; then
-              sed -i 's|</manifest>|    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n</manifest>|' "$MANIFEST"
-            fi
-          fi
+      - name: Patch Android native USB audio routing, manifest and Activity
+        run: node scripts/patch-android-native.mjs
 
       - name: Build Android APK (Debug, installable directly)
         run: |

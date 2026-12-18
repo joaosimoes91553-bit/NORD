@@ -31,7 +31,7 @@ import { SplitRouterPanel } from './SplitRouterPanel';
 export interface MediaAudioDevice {
   deviceId: string;
   label: string;
-  driverType?: 'WASAPI' | 'ASIO';
+  driverType?: 'WASAPI' | 'ASIO' | 'USB_ANDROID' | 'ANDROID';
   isAsio4All?: boolean;
   dllPath?: string;
   verified?: boolean;
@@ -291,13 +291,15 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
               <label className="flex flex-col gap-1">
                 <span className="text-zinc-400">
                   Saída de Áudio (
-                  {audioDiagnostics.asioDriverName
-                    ? audioDiagnostics.asioStreamingActive
-                      ? `ASIO direto ativo: ${audioDiagnostics.asioDriverName}`
-                      : `ASIO detectado: ${audioDiagnostics.asioDriverName} · Alto-falantes WASAPI`
-                    : audioDiagnostics.sinkIdSupported
-                      ? 'setSinkId ativo'
-                      : 'Padrão do sistema'}
+                  {audioDiagnostics.androidUsbDeviceName
+                    ? `USB Áudio Android ativo: ${audioDiagnostics.androidUsbDeviceName}`
+                    : audioDiagnostics.asioDriverName
+                      ? audioDiagnostics.asioStreamingActive
+                        ? `ASIO direto ativo: ${audioDiagnostics.asioDriverName}`
+                        : `ASIO detectado: ${audioDiagnostics.asioDriverName} · Alto-falantes WASAPI`
+                      : audioDiagnostics.sinkIdSupported
+                        ? 'setSinkId ativo'
+                        : 'Padrão do sistema'}
                   )
                 </span>
                 <select
@@ -309,10 +311,18 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                   onChange={(e) => onUpdateAudioSettings({ outputDeviceId: e.target.value })}
                   className="h-8 px-2.5 bg-[#161820] border border-[#2F3340] rounded text-zinc-100 font-mono"
                 >
-                  <option value="default">Saída Padrão do Sistema (WASAPI / Alto-falantes)</option>
+                  <option value="default">
+                    {audioDiagnostics.androidUsbDeviceName
+                      ? `Padrão Automático Android (USB: ${audioDiagnostics.androidUsbDeviceName})`
+                      : 'Saída Padrão do Sistema (USB / Alto-falantes)'}
+                  </option>
                   {audioOutputs.map((dev) => (
                     <option key={dev.deviceId} value={dev.deviceId}>
-                      {dev.driverType === 'ASIO' ? `[ASIO] ${dev.label}` : dev.label}
+                      {dev.driverType === 'ASIO'
+                        ? `[ASIO] ${dev.label}`
+                        : dev.driverType === 'USB_ANDROID'
+                          ? `[USB ÁUDIO] ${dev.label}`
+                          : dev.label}
                     </option>
                   ))}
                 </select>
@@ -321,10 +331,16 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
               <div className="bg-[#151820] border border-[#252834] rounded px-3 py-2 text-[11px] text-zinc-300 leading-relaxed space-y-1">
                 {audioDiagnostics.state === 'suspended' && (
                   <p className="text-rose-300">
-                    AudioContext suspenso pelo sistema/navegador — clique em <strong className="text-white">Ativar Áudio</strong> acima para liberar o som nos alto-falantes.
+                    AudioContext suspenso pelo sistema/navegador — clique em <strong className="text-white">Ativar Áudio</strong> acima para liberar o som.
                   </p>
                 )}
-                {audioDiagnostics.asioDriverName ? (
+                {audioDiagnostics.androidUsbDeviceName ? (
+                  <p className="text-emerald-300">
+                    Placa de áudio USB reconhecida automaticamente:{' '}
+                    <strong className="text-white">{audioDiagnostics.androidUsbDeviceName}</strong>{' '}
+                    (roteamento nativo Android <span className="font-mono text-white">USAGE_MEDIA</span> ativo).
+                  </p>
+                ) : audioDiagnostics.asioDriverName ? (
                   audioDiagnostics.asioStreamingActive ? (
                     <p className="text-emerald-300">
                       Streaming PCM ASIO direto ativo para{' '}
@@ -343,11 +359,11 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                   <>
                     {audioOutputs.length === 0 && (
                       <p className="text-amber-300">
-                        Nenhuma placa adicional listada ainda — clique em <strong className="text-white">Detectar Placas</strong> para liberar os nomes dos dispositivos no navegador.
+                        Nenhuma placa adicional listada ainda — toque em <strong className="text-white">Detectar Placas</strong> para atualizar as saídas de áudio.
                       </p>
                     )}
                     <p className="text-zinc-400">
-                      <strong className="text-zinc-200">Sobre ASIO / ASIO4ALL:</strong> no navegador web, apenas saídas <span className="font-mono text-zinc-200">WASAPI / WDM</span> ficam acessíveis. Ao executar fora da web (Electron/Tauri/desktop ou com <span className="font-mono text-zinc-200">npm run asio:bridge</span> no Windows), o app detecta e seleciona o <span className="font-mono text-zinc-200">ASIO4ALL</span> automaticamente.
+                      <strong className="text-zinc-200">Placa USB / ASIO:</strong> no Android (APK), interfaces USB OTG são detectadas automaticamente assim que conectadas. No PC desktop, o <span className="font-mono text-zinc-200">ASIO4ALL</span> é reconhecido automaticamente.
                     </p>
                   </>
                 )}
