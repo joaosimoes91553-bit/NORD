@@ -165,16 +165,94 @@ interface NsmpInternalDecodeMeta {
 
 const NSMP_META_CACHE = new WeakMap<NsmpIndex, NsmpInternalDecodeMeta>();
 
+function hasAlnumTagBytes(bytes: Uint8Array, start: number, len: number, requireAllPrintable: boolean): boolean {
+  if (start < 0 || start + len > bytes.length || len <= 0) return false;
+  let alnum = 0;
+  for (let i = 0; i < len; i++) {
+    const b = bytes[start + i];
+    if (b < 0x20 || b > 0x7e) {
+      if (requireAllPrintable) return false;
+      continue;
+    }
+    if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)) {
+      alnum++;
+    }
+  }
+  return alnum >= 2;
+}
+
+function readAsciiDebug(bytes: Uint8Array, start: number, len: number): string {
+  let out = '';
+  const limit = Math.min(bytes.length, start + len);
+  for (let i = start; i < limit; i++) {
+    const b = bytes[i];
+    out += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+  }
+  return out;
+}
+
+function formatHexGroups(bytes: Uint8Array, start: number, len: number, groupSize = 8): string {
+  const limit = Math.min(bytes.length, start + len);
+  const parts: string[] = [];
+  for (let i = start; i < limit; i += groupSize) {
+    let g = '';
+    const gEnd = Math.min(limit, i + groupSize);
+    for (let j = i; j < gEnd; j++) {
+      g += bytes[j].toString(16).padStart(2, '0');
+    }
+    parts.push(g);
+  }
+  return parts.join(' ');
+}
+
+function scoreChunkList(chunks: NsmpChunk[], rangeStart: number, rangeEnd: number): number {
+  if (chunks.length === 0) return -1;
+  const span = Math.max(1, rangeEnd - rangeStart);
+  let covered = 0;
+  let alphaChunks = 0;
+  for (const c of chunks) {
+    const payloadLen = c.dataEnd - c.dataStart;
+    const hdrLen = c.isV34 ? 9 : 12;
+    covered += Math.max(0, payloadLen) + hdrLen;
+    let alnum = 0;
+    for (let i = 0; i < c.tag.length; i++) {
+      const code = c.tag.charCodeAt(i);
+      if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+        alnum++;
+      }
+    }
+    if (alnum >= 2) alphaChunks++;
+  }
+  const coverageRatio = Math.min(1, covered / span);
+  const lastEnd = chunks[chunks.length - 1].dataEnd;
+  const reachesEnd = rangeEnd - lastEnd <= 16 ? 1 : 0;
+  const multiBonus = chunks.length >= 2 ? 1000 : 0;
+  const multiAlphaBonus = alphaChunks >= 2 ? 2000 : 0;
+  return (
+    multiAlphaBonus +
+    multiBonus +
+    reachesEnd * 1500 +
+    Math.round(coverageRatio * 1000) +
+    alphaChunks * 40 +
+    Math.min(chunks.length, 64) * 5
+  );
+}
+
 /**
  * Exact translation of WX Stage-IV chunk walker at 0x180064250:
  * - V3/V4 (.nsmp3/.nsmp4): 9-byte header = 3-byte tag + BE16 chunkVer + BE32 payloadLen
  * - V1/V2 (.nsmp):        12-byte header = 4-byte tag + BE32 chunkVer + BE32 payloadLen
+ *
+ * Matches 0x1800642CA..0x180064332: strips non-printable tag bytes instead of aborting
+ * immediately when strictAsciiTag is false, and tolerates 1..3 zero-byte alignment padding
+ * between chunks.
  */
 function walkNsmpChunks(
   bytes: Uint8Array,
   startOffset: number,
   endOffset: number,
-  isV34: boolean
+  isV34: boolean,
+  strictAsciiTag = false
 ): NsmpChunk[] {
   const chunks: NsmpChunk[] = [];
   const tagLen = isV34 ? 3 : 4;
@@ -183,18 +261,99 @@ function walkNsmpChunks(
   let pos = startOffset;
 
   while (pos + headerLen <= endOffset) {
+    if (strictAsciiTag && !hasAlnumTagBytes(bytes, pos, tagLen, true)) {
+      break;
+    }
     const tag = readPrintableTag(bytes, pos, tagLen);
-    if (tag.length === 0) break;
     const payloadLen = be32(bytes, pos + sizeOffset);
+    if (tag.length === 0 && payloadLen === 0) {
+      // Allow skipping 1..3 zero alignment padding bytes if a real header follows
+      let skipped = false;
+      if (bytes[pos] === 0 && chunks.length > 0) {
+        for (let pad = 1; pad <= 3 && pos + pad + headerLen <= endOffset; pad++) {
+          if (hasAlnumTagBytes(bytes, pos + pad, tagLen, true)) {
+            const nextLen = be32(bytes, pos + pad + sizeOffset);
+            const nextEnd = pos + pad + headerLen + nextLen;
+            if (nextEnd >= pos + pad + headerLen && nextEnd <= endOffset) {
+              pos += pad;
+              skipped = true;
+              break;
+            }
+          }
+        }
+      }
+      if (skipped) continue;
+      break;
+    }
+
     const dataStart = pos + headerLen;
     const dataEnd = dataStart + payloadLen;
     if (dataEnd > endOffset || dataEnd < dataStart) break;
     const chunkVer = isV34 ? be16(bytes, pos + 3) : be32(bytes, pos + 4);
     chunks.push({ tag, chunkVer, dataStart, dataEnd, isV34 });
     pos = dataEnd;
+
+    // Optional 1..3 byte zero-padding alignment after chunk payload
+    if (pos + headerLen <= endOffset && bytes[pos] === 0 && !hasAlnumTagBytes(bytes, pos, tagLen, true)) {
+      for (let pad = 1; pad <= 3 && pos + pad + headerLen <= endOffset; pad++) {
+        if (bytes[pos + pad - 1] !== 0) break;
+        if (hasAlnumTagBytes(bytes, pos + pad, tagLen, true)) {
+          const nextLen = be32(bytes, pos + pad + sizeOffset);
+          const nextEnd = pos + pad + headerLen + nextLen;
+          if (nextEnd >= pos + pad + headerLen && nextEnd <= endOffset) {
+            pos += pad;
+            break;
+          }
+        }
+      }
+    }
   }
 
   return chunks;
+}
+
+function findFirstValidChunkChain(
+  bytes: Uint8Array,
+  scanStart: number,
+  scanEnd: number,
+  endOffset: number,
+  isV34: boolean
+): { offset: number; chunks: NsmpChunk[]; score: number } | null {
+  const tagLen = isV34 ? 3 : 4;
+  const headerLen = isV34 ? 9 : 12;
+  const maxStart = Math.min(endOffset - headerLen - 4, scanEnd);
+  let best: { offset: number; chunks: NsmpChunk[]; score: number } | null = null;
+
+  for (let off = Math.max(0, scanStart); off <= maxStart; off++) {
+    if (!hasAlnumTagBytes(bytes, off, tagLen, true)) continue;
+    const attempt = walkNsmpChunks(bytes, off, endOffset, isV34, true);
+    if (attempt.length === 0) continue;
+    const reachesEnd = endOffset - attempt[attempt.length - 1].dataEnd <= 16;
+    if (attempt.length < 2 && !reachesEnd) continue;
+    const score = scoreChunkList(attempt, off, endOffset);
+    if (!best || score > best.score) {
+      best = { offset: off, chunks: attempt, score };
+    }
+  }
+  return best;
+}
+
+function formatHeaderDiagnostics(
+  bytes: Uint8Array,
+  chunks: NsmpChunk[],
+  firstChunkOffset: number,
+  isV34: boolean,
+  fileVer: number
+): string {
+  const m0 = readAsciiDebug(bytes, 0x00, 4);
+  const m8 = readAsciiDebug(bytes, 0x08, 4);
+  const verBe = bytes.length >= 0x16 ? be16(bytes, 0x14) : 0;
+  const chunkSummary = chunks
+    .slice(0, 6)
+    .map((c) => `${c.tag || '?'}(${c.dataEnd - c.dataStart})`)
+    .join(', ');
+  const hexHead = formatHexGroups(bytes, 0x00, Math.min(0x40, bytes.length), 8);
+  return `Diag: magic="${m0}" tipo="${m8}" verLE=${fileVer}/BE=${verBe} off=0x${firstChunkOffset.toString(16)} hdr=${isV34 ? '9B' : '12B'} tam=${bytes.length}B seções=[${chunkSummary || 'nenhuma'}] hex=[${hexHead}]`;
 }
 
 /**
@@ -215,6 +374,7 @@ function findV34AudioStreamStart(
   const scanLimit = Math.min(dataEnd, dataStart + 0x260);
   for (const strict of [true, false]) {
     const minBlocks = strict ? 3 : 21;
+    const maxTrailing = strict ? 4 : 8;
     for (let start = dataStart + 0x31; start < scanLimit; start++) {
       if (start + 3 > dataEnd) break;
       const w24 = be24(bytes, start);
@@ -248,7 +408,7 @@ function findV34AudioStreamStart(
         lastRemaining = dataEnd - (pos + 3);
         blocks++;
       }
-      if (ok && blocks >= minBlocks && lastRemaining < 4) {
+      if (ok && blocks >= minBlocks && lastRemaining < maxTrailing) {
         return { streamStart: start, blockCount: blocks, headerWord: w24 };
       }
     }
@@ -827,30 +987,87 @@ export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
   }
 
   let chunks = walkNsmpChunks(bytes, firstChunkOffset, bytes.length, isV34);
+  let bestScore = scoreChunkList(chunks, firstChunkOffset, bytes.length);
+  const coveredBytes = (list: NsmpChunk[]): number =>
+    list.reduce((acc, c) => acc + Math.max(0, c.dataEnd - c.dataStart) + (c.isV34 ? 9 : 12), 0);
 
-  // If primary offset failed, retry alternate offsets/layouts without fabricating bogus chunks
-  if (chunks.length === 0) {
-    const candidates: Array<{ off: number; v34: boolean }> = [
-      { off: 0x2c, v34: true },
-      { off: 0x18, v34: true },
-      { off: 0x2c, v34: false },
-      { off: 0x18, v34: false },
+  // If primary offset failed, stopped at <= 1 chunk, or covered < 50% of the file,
+  // try alternate offsets and both 9-byte (V3/V4) & 12-byte (V1/V2) chunk layouts.
+  if (chunks.length <= 1 || coveredBytes(chunks) < bytes.length * 0.5) {
+    const candidateOffsets = [
+      0x2c, 0x18, 0x20, 0x24, 0x28, 0x30, 0x34, 0x35, 0x38, 0x3c, 0x40, 0x44, 0x48,
     ];
-    for (const c of candidates) {
-      const attempt = walkNsmpChunks(bytes, c.off, bytes.length, c.v34);
-      if (attempt.length > chunks.length) {
-        chunks = attempt;
-        isV34 = c.v34;
-        firstChunkOffset = c.off;
+    for (const off of candidateOffsets) {
+      for (const v34 of [true, false]) {
+        const attempt = walkNsmpChunks(bytes, off, bytes.length, v34);
+        const s = scoreChunkList(attempt, off, bytes.length);
+        if (s > bestScore) {
+          chunks = attempt;
+          bestScore = s;
+          isV34 = v34;
+          firstChunkOffset = off;
+        }
+      }
+    }
+
+    // Automatic chunk-chain scan across 0x18..0x100 if still weak (handles custom V4 headers)
+    if (chunks.length <= 1 || coveredBytes(chunks) < bytes.length * 0.5) {
+      const scanLimit = Math.min(bytes.length - 16, 0x100);
+      for (const v34 of [true, false]) {
+        const scanned = findFirstValidChunkChain(bytes, 0x18, scanLimit, bytes.length, v34);
+        if (scanned && scanned.score > bestScore) {
+          chunks = scanned.chunks;
+          bestScore = scanned.score;
+          isV34 = v34;
+          firstChunkOffset = scanned.offset;
+        }
       }
     }
   }
 
-  // Handle outer wrapper chunk (e.g. "NSM" enclosing metadata + audio sub-chunks)
+  // Handle outer wrapper chunk (e.g. "NSM" / "CLAV" / "CBIN" enclosing metadata + audio sub-chunks)
   if (chunks.length === 1 && chunks[0].dataEnd - chunks[0].dataStart > 64) {
-    const nested = walkNsmpChunks(bytes, chunks[0].dataStart, chunks[0].dataEnd, isV34);
-    if (nested.length >= 2) {
-      chunks = nested;
+    const outerStart = chunks[0].dataStart;
+    const outerEnd = chunks[0].dataEnd;
+    let bestNested: NsmpChunk[] | null = null;
+    let bestNestedScore = bestScore;
+    let bestNestedV34 = isV34;
+    let bestNestedOffset = firstChunkOffset;
+
+    const skips = [0, 1, 2, 3, 4, 6, 8, 12, 16];
+    for (const nestedV34 of [isV34, !isV34]) {
+      for (const skip of skips) {
+        const off = outerStart + skip;
+        if (off >= outerEnd) continue;
+        const attempt = walkNsmpChunks(bytes, off, outerEnd, nestedV34);
+        if (attempt.length < 2) continue;
+        const s = scoreChunkList(attempt, off, outerEnd);
+        if (s > bestNestedScore) {
+          bestNested = attempt;
+          bestNestedScore = s;
+          bestNestedV34 = nestedV34;
+          bestNestedOffset = off;
+        }
+      }
+      const scanned = findFirstValidChunkChain(
+        bytes,
+        outerStart,
+        Math.min(outerEnd - 16, outerStart + 0x100),
+        outerEnd,
+        nestedV34
+      );
+      if (scanned && scanned.chunks.length >= 2 && scanned.score > bestNestedScore) {
+        bestNested = scanned.chunks;
+        bestNestedScore = scanned.score;
+        bestNestedV34 = nestedV34;
+        bestNestedOffset = scanned.offset;
+      }
+    }
+
+    if (bestNested && bestNested.length >= 2) {
+      chunks = bestNested;
+      isV34 = bestNestedV34;
+      firstChunkOffset = bestNestedOffset;
     }
   }
 
@@ -927,7 +1144,12 @@ export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
         lowerTag === 'dat' ||
         lowerTag === 'data' ||
         lowerTag === 'smpl' ||
-        lowerTag === 'stk';
+        lowerTag === 'stk' ||
+        lowerTag === 'aud' ||
+        lowerTag === 'str' ||
+        lowerTag === 'sam' ||
+        lowerTag === 'wve' ||
+        lowerTag === 'wav';
 
       if (streamInfo || (looksLikeAudioTag && len >= 0x80)) {
         const sr = rawRate >= 8000 && rawRate <= 192000 ? rawRate : 44100;
@@ -1095,7 +1317,7 @@ export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
         ? `Container ${layout} válido (${audioChunks.length} amostras, ${totalCompressedBlocks} blocos comprimidos, ${dominantSampleRate} Hz). O decoder 0x18006B0D0 foi implementado, mas o teste de overflow falhou — envie os 224 bytes da tabela de coeficientes em VA 0x18BA39400 do WX Stage-IV.vst3 para calibrar o preditor.`
         : audioChunks.length > 0
           ? `Container ${layout} reconhecido (${audioChunks.length} blocos de amostra, ${dominantSampleRate} Hz). Não foi possível decodificar com a tabela binomial padrão — envie os 224 bytes de VA 0x18BA39400 do WX Stage-IV.vst3 para calibrar o preditor.`
-          : `Container ${layout} lido (${chunks.length} seções), sem stream de áudio decodificável.`;
+          : `Container ${layout} lido (${chunks.length} seções), sem stream de áudio decodificável. ${formatHeaderDiagnostics(bytes, chunks, firstChunkOffset, isV34, fileVer)}`;
 
   const index: NsmpIndex = {
     version,
