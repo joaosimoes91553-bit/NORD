@@ -861,8 +861,9 @@ export async function parseSoundFontFile(
               ? sh.originalKey
               : 60;
 
+        const safeCorrection = Math.max(-99, Math.min(99, sh.correction));
         const totalCoarse = pGlobal.coarseTune + pLocal.coarseTune + iz.coarseTune;
-        const totalFine = pGlobal.fineTune + pLocal.fineTune + iz.fineTune + sh.correction;
+        const totalFine = pGlobal.fineTune + pLocal.fineTune + iz.fineTune + safeCorrection;
         const tuneCents = totalCoarse * 100 + totalFine + ratePitchAdjustCents;
 
         const totalAttenCb = Math.max(
@@ -894,7 +895,7 @@ export async function parseSoundFontFile(
             const ls = sh.startLoop + iz.startloopAddrsOffset - sStart;
             const le = sh.endLoop + iz.endloopAddrsOffset - sStart;
             const totalFrames = sEnd - sStart;
-            if (ls >= 0 && le > ls && le <= totalFrames) {
+            if (ls >= 0 && le > ls && le <= totalFrames + 64) {
               loopStartSec = ls / effectiveBufRate;
               loopEndSec = Math.min((totalFrames - 1) / effectiveBufRate, le / effectiveBufRate);
             }

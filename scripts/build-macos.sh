@@ -46,6 +46,9 @@ if [ -d "$PREBUILDS" ]; then
   fi
 fi
 
+# Remove build-time native bindings (@rolldown, fsevents) after Vite build finishes
+rm -rf node_modules/@rolldown node_modules/fsevents
+
 echo "[4/4] Gerando app macOS Universal (Intel + Apple Silicon)..."
 CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --config electron-builder.json --mac --universal --publish never
 

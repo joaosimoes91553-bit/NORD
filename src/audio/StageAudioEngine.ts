@@ -75,6 +75,43 @@ function ensureCleanNonLoopedTail(buffer: AudioBuffer, hasLoop: boolean) {
   }
 }
 
+const SMOOTHED_LOOP_BUFFERS = new WeakMap<AudioBuffer, string>();
+
+/** Applies a short equal-power crossfade at the sustain loop seam once per buffer to eliminate audible cuts/clicks. */
+function ensureSmoothLoopSeam(buffer: AudioBuffer, loopStartSec: number, loopEndSec: number) {
+  const sr = buffer.sampleRate;
+  const len = buffer.length;
+  const startIdx = Math.max(0, Math.min(len - 1, Math.round(loopStartSec * sr)));
+  const endIdx = Math.max(startIdx + 1, Math.min(len, Math.round(loopEndSec * sr)));
+  const loopLen = endIdx - startIdx;
+  if (loopLen < 2048 || startIdx < 64) return;
+  const sig = `${startIdx}:${endIdx}`;
+  if (SMOOTHED_LOOP_BUFFERS.get(buffer) === sig) return;
+  SMOOTHED_LOOP_BUFFERS.set(buffer, sig);
+
+  let maxJump = 0;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    const jump = Math.abs(data[endIdx - 1] - data[startIdx]);
+    if (jump > maxJump) maxJump = jump;
+  }
+  if (maxJump <= 0.03) return;
+
+  const xfLen = Math.min(256, Math.floor(loopLen * 0.1), startIdx);
+  if (xfLen < 32) return;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < xfLen; i++) {
+      const t = (i + 1) / xfLen;
+      const wOut = Math.cos(t * Math.PI * 0.5);
+      const wIn = Math.sin(t * Math.PI * 0.5);
+      const tailPos = endIdx - xfLen + i;
+      const leadPos = startIdx - xfLen + i;
+      data[tailPos] = data[tailPos] * wOut + data[leadPos] * wIn;
+    }
+  }
+}
+
 function snapParam(param: AudioParam, target: number, now: number, rampSec = FX_SWITCH_RAMP_SEC) {
   try {
     param.cancelScheduledValues(now);
@@ -1861,7 +1898,8 @@ function triggerLayerVoice(
     const zones = pickMatchingZones(customPreset.zones, shiftedMidi, velocity);
     if (zones.length > 0) {
       const z0 = zones[0];
-      const peak = effectiveGain * 0.44;
+      // Match sample/synth loudness with .NPNO piano while polyHeadroom + master limiter prevent clipping
+      const peak = effectiveGain * 0.88;
       const att = Math.max(0.003, z0.attackSec);
       const dec = Math.max(0.03, z0.decaySec);
       const sust = Math.max(0.001, peak * z0.sustainLevel);
@@ -1888,29 +1926,43 @@ function triggerLayerVoice(
           src.playbackRate.setValueAtTime(Math.pow(2, semitones / 12), Math.max(t0, ctx.currentTime));
 
           if (zone.loopMode === 'continuous' || zone.loopMode === 'sustain') {
-            const loopStartSec =
+            const rawLoopStart =
               zone.loopStartSec ??
               (zone.loopStartFrames !== undefined ? zone.loopStartFrames / buf.sampleRate : undefined);
-            const loopEndSec =
+            const rawLoopEnd =
               zone.loopEndSec ??
               (zone.loopEndFrames !== undefined ? zone.loopEndFrames / buf.sampleRate : undefined);
+
             if (
-              loopStartSec !== undefined &&
-              loopEndSec !== undefined &&
-              loopEndSec > loopStartSec &&
-              loopEndSec <= buf.duration
+              rawLoopStart !== undefined &&
+              rawLoopEnd !== undefined &&
+              rawLoopStart >= 0 &&
+              rawLoopEnd > rawLoopStart &&
+              rawLoopStart < buf.duration - 0.005 &&
+              rawLoopEnd <= buf.duration + 0.15
             ) {
-              src.loop = true;
-              src.loopStart = loopStartSec;
-              src.loopEnd = loopEndSec;
-            } else if (zone.loopMode === 'continuous' && buf.duration > 0.05) {
+              const clampedStart = rawLoopStart;
+              const clampedEnd = Math.min(buf.duration, rawLoopEnd);
+              const isBrokenFullFileLoop =
+                clampedStart <= 0.005 &&
+                clampedEnd >= buf.duration - 0.02 &&
+                buf.duration > 0.5;
+              if (!isBrokenFullFileLoop && clampedEnd - clampedStart > 0.002) {
+                ensureSmoothLoopSeam(buf, clampedStart, clampedEnd);
+                src.loop = true;
+                src.loopStart = clampedStart;
+                src.loopEnd = clampedEnd;
+              }
+            } else if (zone.loopMode === 'continuous' && buf.duration > 0.002 && buf.duration <= 0.08) {
+              // Allow full-buffer looping only for tiny single-cycle wavetables (never normal instrument samples)
               src.loop = true;
               src.loopStart = 0;
               src.loopEnd = buf.duration;
             }
           }
 
-          const gainVal = zone.gain / zones.length;
+          // RMS scaling prevents stereo L+R SF2/SF3 zone pairs from dropping by -6 dB
+          const gainVal = zone.gain / Math.sqrt(Math.max(1, zones.length));
           const zGain = Math.abs(gainVal - 1) > 0.01 ? ctx.createGain() : null;
           if (zGain) zGain.gain.value = gainVal;
           const zPan = Math.abs(zone.pan) > 0.01 ? ctx.createStereoPanner() : null;
@@ -2769,8 +2821,12 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
   }
 
   public setPitchBend(normalized: number) {
-    const clamped = Math.max(-1, Math.min(1, normalized));
-    this.pitchBendCents = clamped * (this.audioSettings.pitchBendRange || 2) * 100;
+    const safe = Number.isFinite(normalized) ? normalized : 0;
+    const clamped = Math.max(-1, Math.min(1, safe));
+    const deadzoned = Math.abs(clamped) < 0.02 ? 0 : clamped;
+    this.pitchBendCents = this.audioSettings.disablePitchBend
+      ? 0
+      : deadzoned * (this.audioSettings.pitchBendRange || 2) * 100;
     this.activeVoices.forEach((v) => {
       const layerCfg = this.program.layers[v.layerId];
       const allowBend = layerCfg?.pitchStickEnabled ?? (layerCfg?.engine === 'synth');
@@ -2980,7 +3036,9 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
       );
       if (voice) {
         spawnedVoices++;
-        const allowBend = layer.pitchStickEnabled ?? (layer.engine === 'synth');
+        const allowBend =
+          !this.audioSettings.disablePitchBend &&
+          (layer.pitchStickEnabled ?? (layer.engine === 'synth'));
         if (allowBend && Math.abs(this.pitchBendCents) > 0.5) {
           voice.setPitchBend?.(this.pitchBendCents);
         }
@@ -3178,6 +3236,7 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
   public panic() {
     this.heldNotes.clear();
     this.sustainPedal = false;
+    this.pitchBendCents = 0;
     this.rapidSweepCount = 0;
     this.activeVoices.forEach((v) => v.stop(true));
     this.activeVoices = [];

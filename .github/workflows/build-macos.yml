@@ -71,10 +71,19 @@ jobs:
             fi
           fi
 
+          # Remove build-time native bindings (@rolldown, fsevents) after Vite build finishes
+          rm -rf node_modules/@rolldown node_modules/fsevents
+
           # Ensure every remaining .node binary is inspected cleanly in CI logs
           while IFS= read -r nodefile; do
             echo "Final binary: $nodefile -> $(lipo -archs "$nodefile" 2>/dev/null || echo unknown)"
           done < <(find node_modules/@julusian/midi -name '*.node' 2>/dev/null || true)
+
+          extra_nodes="$(find node_modules -name '*.node' ! -path 'node_modules/@julusian/midi/*' ! -path 'node_modules/electron/*' 2>/dev/null || true)"
+          if [ -n "$extra_nodes" ]; then
+            echo "Warning: remaining non-midi .node files:"
+            echo "$extra_nodes"
+          fi
 
       - name: Build macOS Universal .dmg and .zip (Intel + Apple Silicon)
         run: npx electron-builder --config electron-builder.json --mac --universal --publish never

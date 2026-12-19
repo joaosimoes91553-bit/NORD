@@ -1130,8 +1130,8 @@ export default function App() {
                 rawNorm = d2 / 127;
                 isTrigger = d2 > 0;
               } else if (m.msgType === 'pb') {
-                const val14 = ((d2 << 7) | d1) / 16383;
-                rawNorm = val14;
+                const raw14 = (d2 << 7) | d1;
+                rawNorm = Math.abs(raw14 - 8192) <= 164 ? 0.5 : raw14 / 16383;
                 isTrigger = true;
               } else if (m.msgType === 'pc') {
                 rawNorm = 1;

@@ -1174,10 +1174,36 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
 
   const stepChannelPreset = useCallback(
     (layerId: LayerId, delta: number, popupTitle: string) => {
-      const lib = audioEngine.sampleLibrary.getChannelState(layerId);
+      const sectionSiblings: LayerId[] = layerId.startsWith('organ')
+        ? ['organA', 'organB']
+        : layerId.startsWith('piano')
+          ? ['pianoA', 'pianoB']
+          : ['synthA', 'synthB', 'synthC'];
+      const ordered = [layerId, ...sectionSiblings.filter((id) => id !== layerId)];
+
+      let targetLayerId = layerId;
+      let lib = audioEngine.sampleLibrary.getChannelState(layerId);
       if (lib.presets.length === 0) {
-        showPopup(popupTitle, 'VAZIO · USE LOAD');
-        return false;
+        const siblingWithPresets = ordered.find(
+          (id) =>
+            program.layers[id].enabled &&
+            audioEngine.sampleLibrary.getChannelState(id).presets.length > 0
+        ) ?? ordered.find((id) => audioEngine.sampleLibrary.getChannelState(id).presets.length > 0);
+        if (siblingWithPresets) {
+          targetLayerId = siblingWithPresets;
+          lib = audioEngine.sampleLibrary.getChannelState(siblingWithPresets);
+        } else {
+          const withMeta =
+            ordered.find((id) => program.layers[id].enabled && program.layers[id].customInstrument) ??
+            ordered.find((id) => program.layers[id].customInstrument);
+          const metaPreset = withMeta ? program.layers[withMeta].customInstrument : null;
+          if (metaPreset) {
+            showPopup(popupTitle, `${metaPreset.name} [${metaPreset.format.toUpperCase()}]`);
+            return true;
+          }
+          showPopup(popupTitle, 'VAZIO · USE LOAD');
+          return false;
+        }
       }
       const curIdx = Math.max(
         0,
@@ -1186,13 +1212,13 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
       const dir = delta >= 0 ? 1 : -1;
       const next = lib.presets[(curIdx + dir + lib.presets.length) % lib.presets.length];
       if (next) {
-        applyLoadedPresetToLayer(layerId, next);
+        applyLoadedPresetToLayer(targetLayerId, next);
         showPopup(popupTitle, `${next.presetName} [${next.format.toUpperCase()}]`);
         return true;
       }
       return false;
     },
-    [audioEngine, applyLoadedPresetToLayer, showPopup]
+    [audioEngine, applyLoadedPresetToLayer, program.layers, showPopup]
   );
 
   useEffect(() => {
@@ -3707,21 +3733,42 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
   const pnoLayer = program.layers[activePianoLayer];
   const synLayer = program.layers[activeSynthLayer];
 
-  const orgLibState = audioEngine.sampleLibrary.getChannelState(activeOrganLayer);
-  const pnoLibState = audioEngine.sampleLibrary.getChannelState(activePianoLayer);
-  const synLibState = audioEngine.sampleLibrary.getChannelState(activeSynthLayer);
-  const orgLoadedPreset =
-    orgLibState.presets.find((p) => p.id === orgLibState.activePresetId) ??
-    orgLayer.customInstrument ??
-    null;
-  const pnoLoadedPreset =
-    pnoLibState.presets.find((p) => p.id === pnoLibState.activePresetId) ??
-    pnoLayer.customInstrument ??
-    null;
-  const synLoadedPreset =
-    synLibState.presets.find((p) => p.id === synLibState.activePresetId) ??
-    synLayer.customInstrument ??
-    null;
+  const resolveSectionPreset = (preferred: LayerId, siblings: LayerId[]) => {
+    const ordered = [preferred, ...siblings.filter((id) => id !== preferred)];
+    const readPreset = (id: LayerId) => {
+      const st = audioEngine.sampleLibrary.getChannelState(id);
+      const active =
+        st.presets.find((p) => p.id === st.activePresetId) ??
+        (st.presets.length > 0 ? st.presets[0] : null);
+      return {
+        layerId: id,
+        state: st,
+        preset: active ?? program.layers[id].customInstrument ?? null,
+      };
+    };
+    const pref = readPreset(preferred);
+    if (pref.preset) return pref;
+    for (const id of ordered) {
+      if (id === preferred || !program.layers[id].enabled) continue;
+      const cand = readPreset(id);
+      if (cand.preset) return cand;
+    }
+    for (const id of ordered) {
+      if (id === preferred) continue;
+      const cand = readPreset(id);
+      if (cand.preset) return cand;
+    }
+    return pref;
+  };
+
+  const orgDisplay = resolveSectionPreset(activeOrganLayer, ['organA', 'organB']);
+  const pnoDisplay = resolveSectionPreset(activePianoLayer, ['pianoA', 'pianoB']);
+  const synDisplay = resolveSectionPreset(activeSynthLayer, ['synthA', 'synthB', 'synthC']);
+
+  const orgLoadedPreset = orgDisplay.preset;
+  const pnoLoadedPreset = pnoDisplay.preset;
+  const synLoadedPreset = synDisplay.preset;
+  const synLibState = synDisplay.state;
   const synPresetCount = synLibState.presets.length;
   const synPresetIndex = synLoadedPreset
     ? Math.max(0, synLibState.presets.findIndex((p) => p.id === synLoadedPreset.id)) + 1
