@@ -88,6 +88,8 @@ export function createNsmpPresetFromBuffer(
   const cleanTitle = bank.index.name || fileName.replace(/\.(nsmp4|nsmp3|nsmp)$/i, '').trim();
 
   const zones: SampleZoneSpec[] = bank.index.zones.map((z, idx) => {
+    const hasValidLoop =
+      z.hasLoop && z.loopEndFrame > z.loopStartFrame && z.sampleRate > 0;
     return {
       id: `nsmp-${idx}`,
       loKey: z.lowKey,
@@ -98,9 +100,9 @@ export function createNsmpPresetFromBuffer(
       tuneCents: z.detuneCents,
       gain: z.gainLinear,
       pan: 0,
-      loopMode: z.hasLoop ? 'continuous' : 'none',
-      loopStartSec: z.hasLoop ? 0 : undefined,
-      loopEndSec: z.hasLoop ? 1.5 : undefined,
+      loopMode: hasValidLoop ? 'continuous' : 'none',
+      loopStartSec: hasValidLoop ? z.loopStartFrame / z.sampleRate : undefined,
+      loopEndSec: hasValidLoop ? z.loopEndFrame / z.sampleRate : undefined,
       attackSec: 0.005,
       decaySec: 1.2,
       sustainLevel: 0.9,
@@ -112,14 +114,16 @@ export function createNsmpPresetFromBuffer(
     };
   });
 
+  const channelLabel = bank.index.channels === 2 ? 'Estéreo' : 'Mono';
+
   return {
     id: `${idPrefix}:${format}:${cleanTitle}`,
     name: cleanTitle,
     presetName: `${cleanTitle} (${bank.index.layout})`,
-    bankLabel: `Nord Sample Library (${bank.index.layout})`,
+    bankLabel: `Nord Sample Library (${bank.index.layout} · ${channelLabel} · ${bank.index.sampleRate} Hz)`,
     format,
     fileName,
-    isPlayableSample: zones.length > 0,
+    isPlayableSample: bank.index.canDecodeAudio && zones.length > 0,
     zones,
     nsmpBank: bank,
   };

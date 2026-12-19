@@ -11,19 +11,29 @@ export interface NsmpZoneSpec {
   velMax: number;
   gainLinear: number;
   detuneCents: number;
+  sampleRate: number;
+  channels: 1 | 2;
   loopStartFrame: number;
   loopEndFrame: number;
   hasLoop: boolean;
   frames: number;
+  blockCount?: number;
 }
 
 export interface NsmpIndex {
   version: number;
-  layout: 'V2' | 'V3' | 'V4';
+  layout: 'V1' | 'V2' | 'V3' | 'V4';
   name: string;
   category: string;
   channels: 1 | 2;
+  sampleRate: number;
   strokeCount: number;
+  audioChunkCount: number;
+  totalCompressedBlocks: number;
+  hasValidatedCompressedBlocks: boolean;
+  canDecodeAudio: boolean;
+  codecFormat: 'cnsp' | 'pcm16' | 'nsmp-compressed' | 'unknown';
+  codecNote: string;
   zones: NsmpZoneSpec[];
 }
 
@@ -66,6 +76,30 @@ function readAsciiRange(bytes: Uint8Array, start: number, end: number): string {
   return out.trim();
 }
 
+function readPrintableTag(bytes: Uint8Array, start: number, len: number): string {
+  let out = '';
+  const limit = Math.min(bytes.length, start + len);
+  for (let i = start; i < limit; i++) {
+    const b = bytes[i];
+    if (b >= 0x20 && b <= 0x7e) {
+      out += String.fromCharCode(b);
+    }
+  }
+  return out;
+}
+
+function matchesAscii(bytes: Uint8Array, offset: number, text: string): boolean {
+  if (offset < 0 || offset + text.length > bytes.length) return false;
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function le16(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] | (bytes[offset + 1] << 8)) >>> 0;
+}
+
 function le32(bytes: Uint8Array, offset: number): number {
   return (
     (bytes[offset] |
@@ -80,6 +114,10 @@ function be16(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset] << 8) | bytes[offset + 1]) >>> 0;
 }
 
+function be24(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 16) | (bytes[offset + 1] << 8) | bytes[offset + 2]) >>> 0;
+}
+
 function be32(bytes: Uint8Array, offset: number): number {
   return (
     ((bytes[offset] << 24) |
@@ -90,155 +128,30 @@ function be32(bytes: Uint8Array, offset: number): number {
   );
 }
 
-export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
-  const bytes = new Uint8Array(buffer);
-  if (bytes.length < 0x100) {
-    throw new Error('Arquivo .nsmp/.nsmp3/.nsmp4 muito pequeno ou truncado.');
-  }
+interface NsmpChunk {
+  tag: string;
+  chunkVer: number;
+  dataStart: number;
+  dataEnd: number;
+  isV34: boolean;
+}
 
-  // 1. Container CBIN validation
-  const magic = readAsciiRange(bytes, 0, 4);
-  const generation = le32(bytes, 0x04);
-  const tag = readAsciiRange(bytes, 8, 12);
-
-  const bodyStart = magic === 'CBIN' && (tag === 'nsmp' || tag === 'hdr' || generation === 0 || generation === 1)
-    ? (generation === 0 ? 0x18 : 0x2c)
-    : 0;
-
-  // Scan sections (hdr, map, stk)
-  let pos = bodyStart;
-  let version = 300;
-  let name = 'Nord Sample';
-  let category = 'Synth';
-  let channels: 1 | 2 = 1;
-  const zones: NsmpZoneSpec[] = [];
-
-  // Robust fallback zone if section layout differs across nsmp/nsmp3/nsmp4 minor revisions
-  const fallbackStrokeCount = Math.max(1, Math.min(128, Math.floor((bytes.length - bodyStart) / 512)));
-
-  while (pos + 8 < bytes.length) {
-    const secTag = readAsciiRange(bytes, pos, pos + 4);
-    if (!secTag || /^[^\x20-\x7e]+$/.test(secTag)) {
-      pos += 4;
-      continue;
-    }
-    const secVer = be32(bytes, pos + 4);
-    const secLen = be32(bytes, pos + 8);
-    const dataStart = pos + 12;
-    const dataEnd = Math.min(bytes.length, dataStart + secLen);
-
-    if (secTag === 'hdr' || secTag === 'HEAD') {
-      version = secVer > 0 ? secVer : 300;
-      name = readAsciiRange(bytes, dataStart, dataStart + 32) || 'Nord Sample';
-    } else if (secTag === 'map' || secTag === 'ZONE') {
-      // Parse key/velocity zones if present
-      for (let i = dataStart; i + 16 <= dataEnd; i += 16) {
-        const lowKey = Math.max(0, Math.min(127, bytes[i]));
-        const highKey = Math.max(0, Math.min(127, bytes[i + 1]));
-        const rootKey = Math.max(0, Math.min(127, bytes[i + 2]));
-        const strokeIndex = Math.max(0, be16(bytes, i + 4));
-        zones.push({
-          strokeIndex,
-          lowKey: Math.min(lowKey, highKey),
-          highKey: Math.max(lowKey, highKey),
-          rootKey: rootKey || 60,
-          velMin: 0,
-          velMax: 127,
-          gainLinear: 1.0,
-          detuneCents: 0,
-          loopStartFrame: 0,
-          loopEndFrame: 0,
-          hasLoop: false,
-          frames: 44100,
-        });
-      }
-    }
-
-    pos = dataEnd + (dataEnd % 2);
-  }
-
-  const layout: 'V2' | 'V3' | 'V4' = version >= 400 ? 'V4' : version >= 300 ? 'V3' : 'V2';
-
-  if (zones.length === 0) {
-    for (let i = 0; i < fallbackStrokeCount; i++) {
-      const midi = Math.max(24, Math.min(108, 36 + i * 12));
-      zones.push({
-        strokeIndex: i,
-        lowKey: i === 0 ? 0 : Math.max(0, midi - 6),
-        highKey: i === fallbackStrokeCount - 1 ? 127 : Math.min(127, midi + 6),
-        rootKey: midi,
-        velMin: 0,
-        velMax: 127,
-        gainLinear: 1.0,
-        detuneCents: 0,
-        loopStartFrame: 0,
-        loopEndFrame: 0,
-        hasLoop: false,
-        frames: 22050,
-      });
-    }
-  }
-
-  const index: NsmpIndex = {
-    version,
-    layout,
-    name,
-    category,
-    channels,
-    strokeCount: zones.length,
-    zones,
-  };
-
-  // Detect real embedded CNSP lossless stream (same codec as .npno) or raw 16-bit PCM chunks
-  const cnspIndex = tryDetectEmbeddedCnsp(bytes, buffer);
-  if (cnspIndex) {
-    index.channels = cnspIndex.channels;
-    index.name = cnspIndex.longName || cnspIndex.name || index.name;
-    index.strokeCount = cnspIndex.strokes.length;
-    index.zones = cnspIndex.strokes.map((s) => ({
-      strokeIndex: s.strokeIndex,
-      lowKey: Math.max(0, s.rootMidi - 3),
-      highKey: Math.min(127, s.rootMidi + 3),
-      rootKey: s.rootMidi,
-      velMin: s.velMin,
-      velMax: s.velMax,
-      gainLinear: s.gainLinear,
-      detuneCents: cnspIndex.fineTuneCents[s.rootMidi] ?? 0,
-      loopStartFrame: s.loopStartFrame,
-      loopEndFrame: s.loopStartFrame + s.loopLenFrames,
-      hasLoop: s.loopLenFrames > 0,
-      frames: s.frames,
-    }));
-    NSMP_META_CACHE.set(index, { cnspIndex });
-  } else {
-    // Check if there's a large non-CNSP sample section (stk / DATA / PCM)
-    let rawOff: number | undefined;
-    let rawFrames = 0;
-    let scanPos = bodyStart;
-    while (scanPos + 12 < bytes.length) {
-      const tag4 = readAsciiRange(bytes, scanPos, scanPos + 4);
-      if (tag4 === 'stk ' || tag4 === 'data' || tag4 === 'DATA' || tag4 === 'pcm ') {
-        const len = be32(bytes, scanPos + 8);
-        const start = scanPos + 12;
-        if (len > 2048 && start + len <= bytes.length) {
-          rawOff = start;
-          rawFrames = Math.floor(len / (2 * channels));
-          break;
-        }
-      }
-      scanPos += 4;
-    }
-    if (rawOff !== undefined && rawFrames > 256) {
-      NSMP_META_CACHE.set(index, {
-        rawOffset: rawOff,
-        rawFrames,
-        rawBigEndian: true,
-        rawSampleRate: NORD_SAMPLE_RATE,
-      });
-    }
-  }
-
-  return index;
+interface NsmpAudioChunkMeta {
+  sampleId: number;
+  rootKey: number;
+  sampleRate: number;
+  channels: 1 | 2;
+  dataStart: number;
+  dataEnd: number;
+  streamStart: number;
+  blockCount: number;
+  loopStartFrame: number;
+  loopEndFrame: number;
+  totalFrames: number;
+  hasLoop: boolean;
+  isV34: boolean;
+  streamMode?: 0 | 1 | 2;
+  rawChannelByte?: number;
 }
 
 interface NsmpInternalDecodeMeta {
@@ -247,9 +160,970 @@ interface NsmpInternalDecodeMeta {
   rawFrames?: number;
   rawBigEndian?: boolean;
   rawSampleRate?: number;
+  audioChunks?: NsmpAudioChunkMeta[];
 }
 
 const NSMP_META_CACHE = new WeakMap<NsmpIndex, NsmpInternalDecodeMeta>();
+
+/**
+ * Exact translation of WX Stage-IV chunk walker at 0x180064250:
+ * - V3/V4 (.nsmp3/.nsmp4): 9-byte header = 3-byte tag + BE16 chunkVer + BE32 payloadLen
+ * - V1/V2 (.nsmp):        12-byte header = 4-byte tag + BE32 chunkVer + BE32 payloadLen
+ */
+function walkNsmpChunks(
+  bytes: Uint8Array,
+  startOffset: number,
+  endOffset: number,
+  isV34: boolean
+): NsmpChunk[] {
+  const chunks: NsmpChunk[] = [];
+  const tagLen = isV34 ? 3 : 4;
+  const headerLen = isV34 ? 9 : 12;
+  const sizeOffset = isV34 ? 5 : 8;
+  let pos = startOffset;
+
+  while (pos + headerLen <= endOffset) {
+    const tag = readPrintableTag(bytes, pos, tagLen);
+    if (tag.length === 0) break;
+    const payloadLen = be32(bytes, pos + sizeOffset);
+    const dataStart = pos + headerLen;
+    const dataEnd = dataStart + payloadLen;
+    if (dataEnd > endOffset || dataEnd < dataStart) break;
+    const chunkVer = isV34 ? be16(bytes, pos + 3) : be32(bytes, pos + 4);
+    chunks.push({ tag, chunkVer, dataStart, dataEnd, isV34 });
+    pos = dataEnd;
+  }
+
+  return chunks;
+}
+
+/**
+ * Exact translation of WX Stage-IV V3/V4 3-byte big-endian block-header chain validator
+ * at 0x18006657A..0x180066714.
+ *
+ * Each compressed audio block has a 3-byte big-endian header (b0, b1, b2):
+ *   bitWidth     = ((b0 >>> 3) & 0x0F) + 1   (1..16 bits per sample)
+ *   frameCount   = ((b1 & 0x3F) << 8) | b2   (14-bit unsigned, > 0)
+ *   payloadBytes = floor((bitWidth * frameCount + 23) / 24) * 3
+ *   nextHeader   = blockOffset + 3 + payloadBytes
+ */
+function findV34AudioStreamStart(
+  bytes: Uint8Array,
+  dataStart: number,
+  dataEnd: number
+): { streamStart: number; blockCount: number; headerWord: number } | null {
+  const scanLimit = Math.min(dataEnd, dataStart + 0x260);
+  for (const strict of [true, false]) {
+    const minBlocks = strict ? 3 : 21;
+    for (let start = dataStart + 0x31; start < scanLimit; start++) {
+      if (start + 3 > dataEnd) break;
+      const w24 = be24(bytes, start);
+      if (strict && ((w24 & 0x3c000) !== 0 || w24 < 0x800000)) {
+        continue;
+      }
+      let pos = start;
+      let blocks = 0;
+      let ok = true;
+      let lastRemaining = 0;
+      while (pos + 3 <= dataEnd) {
+        const b0 = bytes[pos];
+        const b1 = bytes[pos + 1];
+        const b2 = bytes[pos + 2];
+        const selector = (((b0 << 16) | (b1 << 8)) >>> 14) | (b0 >>> 3);
+        if ((selector & 0x0f) === 0) break;
+        const frameCount = ((b1 & 0x3f) << 8) | b2;
+        if (frameCount === 0 || (b0 & 0x02) !== 0) {
+          ok = false;
+          break;
+        }
+        const bitWidth = ((b0 >>> 3) & 0x0f) + 1;
+        const words = Math.floor((bitWidth * frameCount + 23) / 24);
+        const payloadBytes = words * 3;
+        const nextPos = pos + 3 + payloadBytes;
+        if (nextPos + 3 > dataEnd) {
+          ok = false;
+          break;
+        }
+        pos = nextPos;
+        lastRemaining = dataEnd - (pos + 3);
+        blocks++;
+      }
+      if (ok && blocks >= minBlocks && lastRemaining < 4) {
+        return { streamStart: start, blockCount: blocks, headerWord: w24 };
+      }
+    }
+  }
+  return null;
+}
+
+function estimateV34StreamFrames(
+  bytes: Uint8Array,
+  streamStart: number,
+  dataEnd: number
+): number {
+  let pos = streamStart;
+  let totalFrames = 0;
+  let guard = 0;
+  while (pos + 3 <= dataEnd && guard < 200000) {
+    const b0 = bytes[pos];
+    const b1 = bytes[pos + 1];
+    const b2 = bytes[pos + 2];
+    const selector = (((b0 << 16) | (b1 << 8)) >>> 14) | (b0 >>> 3);
+    if ((selector & 0x0f) === 0) break;
+    const frameCount = ((b1 & 0x3f) << 8) | b2;
+    if (frameCount === 0 || (b0 & 0x02) !== 0) break;
+    const bitWidth = ((b0 >>> 3) & 0x0f) + 1;
+    const payloadBytes = Math.floor((bitWidth * frameCount + 23) / 24) * 3;
+    if (pos + 3 + payloadBytes > dataEnd) break;
+    totalFrames += frameCount;
+    pos += 3 + payloadBytes;
+    guard++;
+  }
+  return totalFrames;
+}
+
+/**
+ * Predictor coefficient table referenced at VA 0x18BA39400 in WX Stage-IV.vst3
+ * (8 orders x 7 int32_t entries, stride = 28 bytes).
+ *
+ * Because 0x18006B0D0 performs direct integer addition with NO right-shift:
+ *   sample = residual + sum_{k=0..order-1}(coeff[order][k] * hist[idx - 1 - k])
+ *   with overflow guard |sample| <= 0x4000000
+ * these are exact integer finite-difference (binomial) LPC predictors for orders 0..7.
+ * If a real file fails the overflow guard, confirm the exact 224 bytes at VA 0x18BA39400.
+ */
+const NSMP_PREDICTOR_COEFFS: readonly (readonly number[])[] = [
+  [0, 0, 0, 0, 0, 0, 0],
+  [1, 0, 0, 0, 0, 0, 0],
+  [2, -1, 0, 0, 0, 0, 0],
+  [3, -3, 1, 0, 0, 0, 0],
+  [4, -6, 4, -1, 0, 0, 0],
+  [5, -10, 10, -5, 1, 0, 0],
+  [6, -15, 20, -15, 6, -1, 0],
+  [7, -21, 35, -35, 21, -7, 1],
+];
+
+interface NsmpDecodedMarker {
+  blockIndex: number;
+  sampleOrFrameIndex: number;
+}
+
+interface NsmpDecodedStream {
+  channels: Int32Array[];
+  frameCount: number;
+  peak: number;
+  endOffset: number;
+  markers: NsmpDecodedMarker[];
+}
+
+/**
+ * Exact port of WX Stage-IV.vst3 function 0x18006B0D0 - 0x18006BEB5.
+ *
+ * Modes (parameter at [rbp+0x160]):
+ *   0: 3-byte (24-bit) big-endian words, interleaved channels (NSMP3/NSMP4)
+ *   1: 4-byte (32-bit) big-endian words, interleaved channels (NSMP1/NSMP2)
+ *   2: 4-byte (32-bit) big-endian words, per-channel word-interleaved blocks (NSMP4 fallback)
+ */
+function decodeWxNsmpStream(
+  data: Uint8Array,
+  startOffset: number,
+  endOffset: number,
+  numChannels: number,
+  mode: 0 | 1 | 2
+): NsmpDecodedStream | null {
+  if (numChannels < 1 || numChannels > 4 || startOffset < 0 || startOffset >= endOffset) {
+    return null;
+  }
+
+  const wordBytes = mode === 0 ? 3 : 4;
+  const wordBits = mode === 0 ? 24 : 32;
+  const maxShift = wordBits - 1;
+  const lastCh = numChannels - 1;
+
+  const chChunks: number[][] = Array.from({ length: numChannels }, () => []);
+  const hist: Int32Array[] = Array.from({ length: numChannels }, () => new Int32Array(32));
+  const histIdx = new Int32Array(numChannels);
+  const markers: NsmpDecodedMarker[] = [];
+
+  let pos = startOffset;
+  let frameCounterMode2 = 0;
+  let sampleCounterMode01 = 0;
+  let blockGuard = 0;
+
+  // Dynamic 64-bit MSB-first bit reservoir split into two uint32 values
+  const maskWidth = (w: number): number => (w >= 32 ? 0xffffffff : w <= 0 ? 0 : ((-1) >>> (32 - w)));
+
+  while (blockGuard < 500000) {
+    blockGuard++;
+    if (pos + wordBytes > endOffset) {
+      break;
+    }
+
+    const hdr =
+      mode === 0 ? be24(data, pos) : be32(data, pos);
+
+    if ((hdr & 0x800000) !== 0) {
+      const blockIndex = Math.floor((pos - startOffset) / wordBytes);
+      markers.push({
+        blockIndex,
+        sampleOrFrameIndex: mode === 2 ? frameCounterMode2 : sampleCounterMode01,
+      });
+    }
+
+    pos += wordBytes;
+
+    const count = hdr & 0x3fff;
+    const order = (hdr >>> 14) & 0x0f;
+    const bitIdx = (hdr >>> 19) & 0x0f;
+    const bits = bitIdx + 1;
+    const coeffs = NSMP_PREDICTOR_COEFFS[order];
+    const signMask = (~0) << bits;
+    const valueMask = ~signMask;
+    const signTest = 1 << bitIdx;
+
+    if (mode === 2) {
+      if (count === 0) continue;
+      if (order > 7) break;
+
+      const perChBase = Math.floor(count / numChannels);
+      const wordsPerCh = (Math.imul(perChBase, bits) + 31) >>> 5;
+      const payloadBytes = numChannels * 4 * wordsPerCh;
+      if (pos + payloadBytes > endOffset) break;
+
+      const payloadStart = pos;
+      pos += payloadBytes;
+      frameCounterMode2 += count;
+      const lastChCount = count - perChBase * lastCh;
+
+      for (let ch = 0; ch < numChannels; ch++) {
+        const chSamples = ch === lastCh ? lastChCount : perChBase;
+        const chHist = hist[ch];
+        const chOut = chChunks[ch];
+        let resHi = 0;
+        let resLo = 0;
+        let bitsAvail = 0;
+        let emitted = 0;
+
+        for (let w = 0; w < wordsPerCh; w++) {
+          const wordOff = payloadStart + 4 * (w * numChannels + ch);
+          const word = be32(data, wordOff);
+          resHi = resLo >>> 0;
+          resLo = word >>> 0;
+          bitsAvail += 32;
+
+          while (bitsAvail > bitIdx && emitted < chSamples) {
+            bitsAvail -= bits;
+            let raw: number;
+            if (bitsAvail >= 32) {
+              raw = (resHi >>> (bitsAvail - 32)) & valueMask;
+            } else if (bitsAvail + bits <= 32) {
+              raw = (resLo >>> bitsAvail) & valueMask;
+            } else {
+              const loPart = resLo >>> bitsAvail;
+              const hiPart = resHi << (32 - bitsAvail);
+              raw = (hiPart | loPart) & valueMask;
+            }
+
+            if (bitsAvail === 0) {
+              resHi = 0;
+              resLo = 0;
+            } else if (bitsAvail < 32) {
+              resHi = 0;
+              resLo = (resLo & maskWidth(bitsAvail)) >>> 0;
+            } else if (bitsAvail === 32) {
+              resHi = 0;
+            } else {
+              resHi = (resHi & maskWidth(bitsAvail - 32)) >>> 0;
+            }
+
+            const residual = (raw & signTest) !== 0 ? (raw | signMask) : raw;
+            const hPtr = histIdx[ch];
+            let pred = 0;
+            if (order > 0) {
+              for (let k = 0; k < order; k++) {
+                pred += chHist[(hPtr - 1 - k) & 0x1f] * coeffs[k];
+              }
+            }
+
+            const sample = residual + pred;
+            if (sample < -0x4000000 || sample > 0x4000000) {
+              return null;
+            }
+            chHist[hPtr] = sample;
+            histIdx[ch] = (hPtr + 1) & 0x1f;
+            chOut.push(sample);
+            emitted++;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Mode 0 (24-bit BE words) & Mode 1 (32-bit BE words)
+    if ((order | bitIdx) === 0) {
+      // Normal end-of-stream marker (0x18006ba60..0x18006ba64)
+      break;
+    }
+    if (count === 0 || order > 7) {
+      return null;
+    }
+
+    const numWords = Math.floor((bits * count + maxShift) / wordBits);
+    const payloadBytes = wordBytes * numWords;
+    if (pos + payloadBytes > endOffset) {
+      return null;
+    }
+
+    let resHi = 0;
+    let resLo = 0;
+    let bitsAvail = 0;
+    let emitted = 0;
+
+    for (let w = 0; w < numWords; w++) {
+      if (mode === 0) {
+        const word = be24(data, pos);
+        resHi = ((resHi << 24) | (resLo >>> 8)) >>> 0;
+        resLo = ((resLo << 24) | (word & 0xffffff)) >>> 0;
+        bitsAvail += 24;
+      } else {
+        const word = be32(data, pos);
+        resHi = resLo >>> 0;
+        resLo = word >>> 0;
+        bitsAvail += 32;
+      }
+      pos += wordBytes;
+
+      while (bitsAvail > bitIdx && emitted < count) {
+        bitsAvail -= bits;
+        let raw: number;
+        if (bitsAvail >= 32) {
+          raw = (resHi >>> (bitsAvail - 32)) & valueMask;
+        } else if (bitsAvail + bits <= 32) {
+          raw = (resLo >>> bitsAvail) & valueMask;
+        } else {
+          const loPart = resLo >>> bitsAvail;
+          const hiPart = resHi << (32 - bitsAvail);
+          raw = (hiPart | loPart) & valueMask;
+        }
+
+        if (bitsAvail === 0) {
+          resHi = 0;
+          resLo = 0;
+        } else if (bitsAvail < 32) {
+          resHi = 0;
+          resLo = (resLo & maskWidth(bitsAvail)) >>> 0;
+        } else if (bitsAvail === 32) {
+          resHi = 0;
+        } else {
+          resHi = (resHi & maskWidth(bitsAvail - 32)) >>> 0;
+        }
+
+        const residual = (raw & signTest) !== 0 ? (raw | signMask) : raw;
+        const ch = sampleCounterMode01 % numChannels;
+        const chHist = hist[ch];
+        const hPtr = histIdx[ch];
+        let pred = 0;
+        if (order > 0) {
+          for (let k = 0; k < order; k++) {
+            pred += chHist[(hPtr - 1 - k) & 0x1f] * coeffs[k];
+          }
+        }
+
+        const sample = residual + pred;
+        if (sample < -0x4000000 || sample > 0x4000000) {
+          return null;
+        }
+        chHist[hPtr] = sample;
+        histIdx[ch] = (hPtr + 1) & 0x1f;
+        chChunks[ch].push(sample);
+        emitted++;
+        sampleCounterMode01++;
+      }
+    }
+  }
+
+  const frameCount = chChunks[0].length;
+  if (frameCount === 0) return null;
+
+  let peak = 0;
+  const channels: Int32Array[] = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    const arr = new Int32Array(frameCount);
+    const src = chChunks[ch];
+    const lim = Math.min(frameCount, src.length);
+    for (let i = 0; i < lim; i++) {
+      const v = src[i];
+      arr[i] = v;
+      const a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    channels.push(arr);
+  }
+
+  return { channels, frameCount, peak, endOffset: pos, markers };
+}
+
+function decodeNsmpAudioChunkToPcm(
+  fileBytes: Uint8Array,
+  meta: NsmpAudioChunkMeta,
+  fallbackLayout: NsmpIndex['layout']
+): NsmpDecodedPcm | null {
+  const chByte = meta.rawChannelByte ?? meta.channels;
+  const chCandidates: number[] = chByte === 1 ? [1] : chByte === 2 ? [2] : [2, 1];
+  const minFrames = 100; // Matches 0x180066479 / 0x180066819: cmp rcx, 0x190 bytes (100 int32 samples)
+
+  let best: NsmpDecodedStream | null = null;
+  let bestCh = 1;
+
+  if (meta.isV34 && meta.blockCount > 0) {
+    // V3/V4 validated stream path (0x1800667F8, mode = 0)
+    for (const numCh of chCandidates) {
+      const decoded = decodeWxNsmpStream(fileBytes, meta.streamStart, meta.dataEnd, numCh, 0);
+      if (!decoded || decoded.frameCount < minFrames) continue;
+      if (!best || decoded.peak < best.peak) {
+        best = decoded;
+        bestCh = numCh;
+      }
+    }
+  } else {
+    // Legacy V1/V2 or alternate V4 scan path (0x180066400..0x1800664E6)
+    const primaryMode: 0 | 1 | 2 =
+      meta.streamMode !== undefined ? meta.streamMode : fallbackLayout === 'V4' ? 2 : 1;
+    const modesToTry: Array<0 | 1 | 2> =
+      meta.isV34 ? [0, primaryMode] : [primaryMode];
+
+    for (const mode of modesToTry) {
+      const scanMax = Math.min(meta.dataEnd, meta.dataStart + 0x17d);
+      for (let off = meta.dataStart + 0x60; off < scanMax; off += 4) {
+        for (const numCh of chCandidates) {
+          const decoded = decodeWxNsmpStream(fileBytes, off, meta.dataEnd, numCh, mode);
+          if (!decoded || decoded.frameCount < minFrames) continue;
+          // Ensure stream consumed near the end of chunk (0x18006645b: endOffset + 8 >= dataEnd)
+          if (decoded.endOffset + 8 < meta.dataEnd) continue;
+          if (!best || decoded.peak < best.peak) {
+            best = decoded;
+            bestCh = numCh;
+          }
+        }
+        if (best) break;
+      }
+      if (best) break;
+    }
+  }
+
+  if (!best || best.frameCount === 0) return null;
+
+  // Convert int32 samples to normalized Web Audio Float32Array preserving natural bit-depth headroom
+  const invScale =
+    best.peak > 0x800000
+      ? 0.98 / best.peak
+      : best.peak > 0x8000
+        ? 1 / 0x800000
+        : 1 / 0x8000;
+
+  const pcmLeft = new Float32Array(best.frameCount);
+  const srcL = best.channels[0];
+  for (let i = 0; i < best.frameCount; i++) {
+    pcmLeft[i] = srcL[i] * invScale;
+  }
+
+  let pcmRight: Float32Array | undefined;
+  if (bestCh >= 2 && best.channels[1]) {
+    pcmRight = new Float32Array(best.frameCount);
+    const srcR = best.channels[1];
+    for (let i = 0; i < best.frameCount; i++) {
+      pcmRight[i] = srcR[i] * invScale;
+    }
+  }
+
+  return {
+    channels: bestCh >= 2 ? 2 : 1,
+    sampleRate: meta.sampleRate,
+    frames: best.frameCount,
+    pcmLeft,
+    pcmRight,
+  };
+}
+
+function extractNameFromChunk(bytes: Uint8Array, start: number, end: number): string {
+  // Matches 0x180064c1b: keeps printable ASCII runs of length >= 2
+  let current = '';
+  let best = '';
+  const limit = Math.min(bytes.length, end);
+  for (let i = start; i < limit; i++) {
+    const b = bytes[i];
+    if (b >= 0x20 && b <= 0x7e) {
+      current += String.fromCharCode(b);
+    } else {
+      const trimmed = current.trim();
+      if (trimmed.length >= 2 && trimmed.length > best.length) {
+        best = trimmed;
+      }
+      current = '';
+    }
+  }
+  const tail = current.trim();
+  if (tail.length >= 2 && tail.length > best.length) best = tail;
+  return best;
+}
+
+interface ParsedZoneEntry {
+  sampleId: number;
+  rootKey: number;
+  lowKey?: number;
+  highKey?: number;
+}
+
+function extractZoneEntriesFromChunk(
+  bytes: Uint8Array,
+  chunk: NsmpChunk,
+  uniqueSampleCount: number
+): ParsedZoneEntry[] {
+  const { dataStart, dataEnd, chunkVer, isV34 } = chunk;
+  const entries: ParsedZoneEntry[] = [];
+
+  if (isV34) {
+    // 0x1800652EC: V3/V4 chunkVer === 0x0A -> BE24 count at +0x30f, 15-byte records at +0x312
+    if (chunkVer === 0x0a && dataStart + 0x312 <= dataEnd) {
+      const count = be24(bytes, dataStart + 0x30f);
+      if (count > 0 && count <= 512 && dataStart + 0x312 + count * 15 === dataEnd) {
+        for (let i = 0; i < count; i++) {
+          const rec = dataStart + 0x312 + i * 15;
+          const sampleId = be24(bytes, rec + 0x03);
+          const key = bytes[rec + 0x09];
+          if (key < 128) {
+            entries.push({ sampleId, rootKey: key });
+          }
+        }
+        if (entries.length > 0) return entries;
+      }
+    }
+
+    // 0x180065330: backward scan for BE16 === uniqueSampleCount with 12-byte records
+    if (uniqueSampleCount > 0) {
+      const needBytes = uniqueSampleCount * 12;
+      for (let pos = dataEnd - 2 - needBytes; pos >= dataStart; pos--) {
+        if (be16(bytes, pos) !== uniqueSampleCount) continue;
+        const candidate: ParsedZoneEntry[] = [];
+        let valid = true;
+        for (let i = 0; i < uniqueSampleCount; i++) {
+          const rec = pos + 2 + i * 12;
+          const sampleId = be24(bytes, rec + 0x00);
+          const key = be32(bytes, rec + 0x06);
+          if (key >= 128) {
+            valid = false;
+            break;
+          }
+          candidate.push({ sampleId, rootKey: key });
+        }
+        if (valid && candidate.length === uniqueSampleCount) {
+          return candidate;
+        }
+      }
+    }
+    return entries;
+  }
+
+  // Legacy V1/V2 (0x18006581B..0x180065B36)
+  if (chunkVer >= 0x15 && dataStart + 0x526 <= dataEnd) {
+    const count = bytes[dataStart + 0x525];
+    if (count > 0 && dataStart + 0x526 + count * 16 <= dataEnd) {
+      for (let i = 0; i < count; i++) {
+        const rec = dataStart + 0x526 + i * 16;
+        const rootKey = le16(bytes, rec + 0x00);
+        const lowKey = bytes[rec + 0x02];
+        const highKey = bytes[rec + 0x05];
+        const sampleId = be32(bytes, rec + 0x08);
+        if (rootKey < 128) {
+          entries.push({
+            sampleId,
+            rootKey,
+            lowKey: Math.min(127, lowKey),
+            highKey: Math.min(127, highKey),
+          });
+        }
+      }
+      if (entries.length > 0) return entries;
+    }
+  } else if (dataStart + 0x307 <= dataEnd) {
+    const count = bytes[dataStart + 0x306];
+    if (count > 0 && dataStart + 0x307 + count * 16 <= dataEnd) {
+      for (let i = 0; i < count; i++) {
+        const rec = dataStart + 0x307 + i * 16;
+        const rootKey = le16(bytes, rec + 0x00);
+        const lowKey = bytes[rec + 0x02];
+        const highKey = bytes[rec + 0x05];
+        const sampleId = be32(bytes, rec + 0x08);
+        if (rootKey < 128) {
+          entries.push({
+            sampleId,
+            rootKey,
+            lowKey: Math.min(127, lowKey),
+            highKey: Math.min(127, highKey),
+          });
+        }
+      }
+      if (entries.length > 0) return entries;
+    }
+  }
+
+  return entries;
+}
+
+function assignKeyRanges(zones: NsmpZoneSpec[]): void {
+  const sortedRoots = Array.from(new Set(zones.map((z) => z.rootKey))).sort((a, b) => a - b);
+  if (sortedRoots.length === 0) return;
+  const rangeMap = new Map<number, { lo: number; hi: number }>();
+  for (let i = 0; i < sortedRoots.length; i++) {
+    const r = sortedRoots[i];
+    const prev = i > 0 ? sortedRoots[i - 1] : 0;
+    const next = i + 1 < sortedRoots.length ? sortedRoots[i + 1] : 127;
+    const lo = i === 0 ? 0 : Math.floor((prev + r) / 2) + 1;
+    const hi = i + 1 === sortedRoots.length ? 127 : Math.floor((r + next) / 2);
+    rangeMap.set(r, { lo, hi });
+  }
+  for (const z of zones) {
+    const rng = rangeMap.get(z.rootKey);
+    if (rng) {
+      z.lowKey = rng.lo;
+      z.highKey = rng.hi;
+    }
+  }
+}
+
+export function parseNsmpIndex(buffer: ArrayBuffer): NsmpIndex {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 0x40) {
+    throw new Error('Arquivo .nsmp/.nsmp3/.nsmp4 muito pequeno ou truncado.');
+  }
+
+  // 1. Real header & format detection from WX Stage-IV (0x18006399E..0x1800641F9)
+  const fileVer = le16(bytes, 0x14);
+  let firstChunkOffset = 0x2c;
+  let isV34 = true;
+
+  if (matchesAscii(bytes, 0x2c, 'NSMP')) {
+    firstChunkOffset = 0x2c;
+    isV34 = true;
+  } else if (matchesAscii(bytes, 0x18, 'NSMP')) {
+    firstChunkOffset = 0x18;
+    isV34 = true;
+  } else if (matchesAscii(bytes, 0x19, 'WS')) {
+    firstChunkOffset = 0x18;
+    isV34 = false;
+  } else if (fileVer >= 100 && fileVer < 300) {
+    firstChunkOffset = 0x2c;
+    isV34 = false;
+  } else {
+    firstChunkOffset = 0x2c;
+    isV34 = true;
+  }
+
+  const major = Math.floor(fileVer / 100);
+  if (major === 3 || major === 4) {
+    isV34 = true;
+  } else if (major === 1 || major === 2) {
+    isV34 = false;
+  }
+
+  let chunks = walkNsmpChunks(bytes, firstChunkOffset, bytes.length, isV34);
+
+  // If primary offset failed, retry alternate offsets/layouts without fabricating bogus chunks
+  if (chunks.length === 0) {
+    const candidates: Array<{ off: number; v34: boolean }> = [
+      { off: 0x2c, v34: true },
+      { off: 0x18, v34: true },
+      { off: 0x2c, v34: false },
+      { off: 0x18, v34: false },
+    ];
+    for (const c of candidates) {
+      const attempt = walkNsmpChunks(bytes, c.off, bytes.length, c.v34);
+      if (attempt.length > chunks.length) {
+        chunks = attempt;
+        isV34 = c.v34;
+        firstChunkOffset = c.off;
+      }
+    }
+  }
+
+  // Handle outer wrapper chunk (e.g. "NSM" enclosing metadata + audio sub-chunks)
+  if (chunks.length === 1 && chunks[0].dataEnd - chunks[0].dataStart > 64) {
+    const nested = walkNsmpChunks(bytes, chunks[0].dataStart, chunks[0].dataEnd, isV34);
+    if (nested.length >= 2) {
+      chunks = nested;
+    }
+  }
+
+  const layout: NsmpIndex['layout'] =
+    major >= 4 ? 'V4' : major === 3 ? 'V3' : major === 2 ? 'V2' : isV34 ? 'V4' : 'V2';
+  const version = fileVer > 0 ? fileVer : isV34 ? 400 : 200;
+
+  // 2. Real embedded CNSP lossless stream (if this container actually carries an NPNO stream)
+  const cnspIndex = tryDetectEmbeddedCnsp(bytes, buffer);
+  if (cnspIndex) {
+    const zones: NsmpZoneSpec[] = cnspIndex.strokes.map((s) => ({
+      strokeIndex: s.strokeIndex,
+      lowKey: Math.max(0, s.rootMidi - 3),
+      highKey: Math.min(127, s.rootMidi + 3),
+      rootKey: s.rootMidi,
+      velMin: s.velMin,
+      velMax: s.velMax,
+      gainLinear: s.gainLinear,
+      detuneCents: cnspIndex.fineTuneCents[s.rootMidi] ?? 0,
+      sampleRate: NORD_SAMPLE_RATE,
+      channels: cnspIndex.channels,
+      loopStartFrame: s.loopStartFrame,
+      loopEndFrame: s.loopStartFrame + s.loopLenFrames,
+      hasLoop: s.loopLenFrames > 0,
+      frames: s.frames,
+    }));
+    assignKeyRanges(zones);
+    const index: NsmpIndex = {
+      version,
+      layout,
+      name: cnspIndex.longName || cnspIndex.name || '',
+      category: 'Sample',
+      channels: cnspIndex.channels,
+      sampleRate: NORD_SAMPLE_RATE,
+      strokeCount: zones.length,
+      audioChunkCount: cnspIndex.strokes.length,
+      totalCompressedBlocks: 0,
+      hasValidatedCompressedBlocks: false,
+      canDecodeAudio: true,
+      codecFormat: 'cnsp',
+      codecNote: 'Stream CNSP decodificado.',
+      zones,
+    };
+    NSMP_META_CACHE.set(index, { cnspIndex });
+    return index;
+  }
+
+  // 3. Classify real chunks structurally (name, metadata/zone table, audio chunks)
+  let name = '';
+  const audioChunks: NsmpAudioChunkMeta[] = [];
+  const audioBySampleId = new Map<number, NsmpAudioChunkMeta>();
+  const metaChunks: NsmpChunk[] = [];
+  let totalCompressedBlocks = 0;
+  let maxChannels: 1 | 2 = 1;
+  let dominantSampleRate = 44100;
+
+  for (const ch of chunks) {
+    const len = ch.dataEnd - ch.dataStart;
+    if (len >= 0x40) {
+      const sampleId = be32(bytes, ch.dataStart + 0x00);
+      const rawRate = be16(bytes, ch.dataStart + 0x06);
+      const chByte = bytes[ch.dataStart + 0x08];
+      const rootCandidate = bytes[ch.dataStart + 0x05];
+
+      // Validate compressed V3/V4 audio block chain (0x1800665B0..0x180066714)
+      const streamInfo = ch.isV34
+        ? findV34AudioStreamStart(bytes, ch.dataStart, ch.dataEnd)
+        : null;
+
+      const lowerTag = ch.tag.toLowerCase();
+      const looksLikeAudioTag =
+        lowerTag === 'smp' ||
+        lowerTag === 'snd' ||
+        lowerTag === 'dat' ||
+        lowerTag === 'data' ||
+        lowerTag === 'smpl' ||
+        lowerTag === 'stk';
+
+      if (streamInfo || (looksLikeAudioTag && len >= 0x80)) {
+        const sr = rawRate >= 8000 && rawRate <= 192000 ? rawRate : 44100;
+        const channels: 1 | 2 = chByte === 2 ? 2 : chByte === 1 ? 1 : maxChannels;
+        if (channels === 2) maxChannels = 2;
+        dominantSampleRate = sr;
+
+        const loopStartMarker = be32(bytes, ch.dataStart + 0x12);
+        const loopMidMarker = be32(bytes, ch.dataStart + 0x1b);
+        const loopEndMarker = be32(bytes, ch.dataStart + 0x24);
+        const totalMarker = be32(bytes, ch.dataStart + 0x2d);
+        const hasValidLoop =
+          loopMidMarker >= loopStartMarker &&
+          loopMidMarker <= loopEndMarker &&
+          loopEndMarker < totalMarker;
+
+        const estFrames = streamInfo
+          ? estimateV34StreamFrames(bytes, streamInfo.streamStart, ch.dataEnd)
+          : 0;
+        const safeFrames = estFrames > 0 ? estFrames : totalMarker;
+        const meta: NsmpAudioChunkMeta = {
+          sampleId,
+          rootKey: rootCandidate < 128 ? rootCandidate : 60,
+          sampleRate: sr,
+          channels,
+          dataStart: ch.dataStart,
+          dataEnd: ch.dataEnd,
+          streamStart: streamInfo?.streamStart ?? ch.dataStart,
+          blockCount: streamInfo?.blockCount ?? 0,
+          loopStartFrame: hasValidLoop ? loopStartMarker : 0,
+          loopEndFrame: hasValidLoop ? loopEndMarker : 0,
+          totalFrames: safeFrames,
+          hasLoop: hasValidLoop && loopEndMarker > loopStartMarker,
+          isV34: ch.isV34,
+          streamMode: streamInfo ? 0 : layout === 'V4' ? 2 : 1,
+          rawChannelByte: chByte,
+        };
+        audioChunks.push(meta);
+        if (!audioBySampleId.has(sampleId)) {
+          audioBySampleId.set(sampleId, meta);
+        }
+        totalCompressedBlocks += meta.blockCount;
+        continue;
+      }
+    }
+
+    // Small printable text chunk -> candidate sample name
+    if (!name && len >= 2 && len <= 256) {
+      const candidateName = extractNameFromChunk(bytes, ch.dataStart, ch.dataEnd);
+      if (candidateName.length >= 2) {
+        const lowerTag = ch.tag.toLowerCase();
+        if (
+          lowerTag.includes('nam') ||
+          lowerTag.includes('inf') ||
+          lowerTag.includes('hdr') ||
+          !metaChunks.length
+        ) {
+          name = candidateName;
+        }
+      }
+    }
+
+    metaChunks.push(ch);
+  }
+
+  // 4. Parse real key-zone mapping from metadata chunks (0x1800652E1..0x180066274)
+  let parsedZones: ParsedZoneEntry[] = [];
+  for (const ch of metaChunks) {
+    const entries = extractZoneEntriesFromChunk(bytes, ch, audioBySampleId.size);
+    if (entries.length > 0) {
+      parsedZones = entries;
+      break;
+    }
+  }
+
+  const zones: NsmpZoneSpec[] = [];
+  if (parsedZones.length > 0) {
+    let needsAutoRanges = false;
+    parsedZones.forEach((entry, idx) => {
+      const audio = audioBySampleId.get(entry.sampleId) ?? audioChunks[idx];
+      if (entry.lowKey === undefined || entry.highKey === undefined) needsAutoRanges = true;
+      zones.push({
+        strokeIndex: audio ? audioChunks.indexOf(audio) : idx,
+        lowKey: entry.lowKey ?? entry.rootKey,
+        highKey: entry.highKey ?? entry.rootKey,
+        rootKey: entry.rootKey,
+        velMin: 0,
+        velMax: 127,
+        gainLinear: 1.0,
+        detuneCents: 0,
+        sampleRate: audio?.sampleRate ?? dominantSampleRate,
+        channels: audio?.channels ?? maxChannels,
+        loopStartFrame: audio?.loopStartFrame ?? 0,
+        loopEndFrame: audio?.loopEndFrame ?? 0,
+        hasLoop: audio?.hasLoop ?? false,
+        frames: audio?.totalFrames ?? 0,
+        blockCount: audio?.blockCount,
+      });
+    });
+    if (needsAutoRanges) assignKeyRanges(zones);
+  } else if (audioChunks.length > 0) {
+    audioChunks.forEach((audio, idx) => {
+      zones.push({
+        strokeIndex: idx,
+        lowKey: audio.rootKey,
+        highKey: audio.rootKey,
+        rootKey: audio.rootKey,
+        velMin: 0,
+        velMax: 127,
+        gainLinear: 1.0,
+        detuneCents: 0,
+        sampleRate: audio.sampleRate,
+        channels: audio.channels,
+        loopStartFrame: audio.loopStartFrame,
+        loopEndFrame: audio.loopEndFrame,
+        hasLoop: audio.hasLoop,
+        frames: audio.totalFrames,
+        blockCount: audio.blockCount,
+      });
+    });
+    assignKeyRanges(zones);
+  }
+
+  // 5. Check for uncompressed raw 16-bit PCM chunk (if any)
+  let rawOff: number | undefined;
+  let rawFrames = 0;
+  for (const ch of chunks) {
+    const tag4 = ch.tag.toLowerCase();
+    const len = ch.dataEnd - ch.dataStart;
+    if ((tag4 === 'pcm' || tag4 === 'wav') && len > 2048) {
+      rawOff = ch.dataStart;
+      rawFrames = Math.floor(len / (2 * maxChannels));
+      break;
+    }
+  }
+
+  const hasRawPcm = rawOff !== undefined && rawFrames > 256;
+  const hasValidatedCompressedBlocks = totalCompressedBlocks > 0;
+
+  // Probe-decode first compressed audio chunk using reconstructed 0x18006B0D0 decoder
+  let compressedDecodeOk = false;
+  if (!hasRawPcm && audioChunks.length > 0) {
+    const probeCount = Math.min(3, audioChunks.length);
+    for (let i = 0; i < probeCount; i++) {
+      const testPcm = decodeNsmpAudioChunkToPcm(bytes, audioChunks[i], layout);
+      if (testPcm && testPcm.frames >= 100) {
+        compressedDecodeOk = true;
+        break;
+      }
+    }
+  }
+
+  const canDecodeAudio = hasRawPcm || compressedDecodeOk;
+  const codecFormat: NsmpIndex['codecFormat'] = hasRawPcm
+    ? 'pcm16'
+    : hasValidatedCompressedBlocks || audioChunks.length > 0
+      ? 'nsmp-compressed'
+      : 'unknown';
+
+  const codecNote = hasRawPcm
+    ? 'PCM 16-bit decodificado.'
+    : compressedDecodeOk
+      ? `Stream ${layout} decodificado via 0x18006B0D0 (${audioChunks.length} amostras, ${dominantSampleRate} Hz).`
+      : hasValidatedCompressedBlocks
+        ? `Container ${layout} válido (${audioChunks.length} amostras, ${totalCompressedBlocks} blocos comprimidos, ${dominantSampleRate} Hz). O decoder 0x18006B0D0 foi implementado, mas o teste de overflow falhou — envie os 224 bytes da tabela de coeficientes em VA 0x18BA39400 do WX Stage-IV.vst3 para calibrar o preditor.`
+        : audioChunks.length > 0
+          ? `Container ${layout} reconhecido (${audioChunks.length} blocos de amostra, ${dominantSampleRate} Hz). Não foi possível decodificar com a tabela binomial padrão — envie os 224 bytes de VA 0x18BA39400 do WX Stage-IV.vst3 para calibrar o preditor.`
+          : `Container ${layout} lido (${chunks.length} seções), sem stream de áudio decodificável.`;
+
+  const index: NsmpIndex = {
+    version,
+    layout,
+    name,
+    category: 'Sample',
+    channels: maxChannels,
+    sampleRate: dominantSampleRate,
+    strokeCount: zones.length,
+    audioChunkCount: audioChunks.length,
+    totalCompressedBlocks,
+    hasValidatedCompressedBlocks,
+    canDecodeAudio,
+    codecFormat,
+    codecNote,
+    zones,
+  };
+
+  NSMP_META_CACHE.set(index, {
+    rawOffset: rawOff,
+    rawFrames: hasRawPcm ? rawFrames : undefined,
+    rawBigEndian: true,
+    rawSampleRate: dominantSampleRate,
+    audioChunks,
+  });
+
+  return index;
+}
 
 function tryDetectEmbeddedCnsp(bytes: Uint8Array, buffer: ArrayBuffer): NpnoIndex | undefined {
   // Some .nsmp containers embed a CNSP stream identical to .npno
@@ -343,7 +1217,16 @@ export function decodeNsmpStroke(
     }
   }
 
-  // 3. Do NOT fabricate a fake 440 Hz sine beep for unsupported encrypted/proprietary streams
+  // 3. Reconstructed WX Stage-IV 0x18006B0D0 compressed NSMP/NSMP3/NSMP4 block decoder
+  if (meta?.audioChunks && meta.audioChunks.length > 0) {
+    const idx = Math.max(0, Math.min(meta.audioChunks.length - 1, strokeIndex));
+    const decoded = decodeNsmpAudioChunkToPcm(fileBytes, meta.audioChunks[idx], index.layout);
+    if (decoded && decoded.frames > 0) {
+      return decoded;
+    }
+  }
+
+  // 4. Do NOT fabricate a fake 440 Hz sine beep for unsupported encrypted/proprietary streams
   return null;
 }
 

@@ -3074,9 +3074,11 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
         return {
           ok: false,
           reason:
-            fmt === 'SFZ'
-              ? `.SFZ sem amostras .WAV/.OGG carregadas junto na mesma pasta.`
-              : `.${fmt} carrega apenas metadados (sem áudio PCM). Use .NPNO, .SF2, .SF3, .SFZ (+ .WAV) ou .WAV.`,
+            activePreset.nsmpBank && !activePreset.isPlayableSample
+              ? activePreset.nsmpBank.index.codecNote
+              : fmt === 'SFZ'
+                ? `.SFZ sem amostras .WAV/.OGG carregadas junto na mesma pasta.`
+                : `.${fmt} carrega apenas metadados (sem áudio PCM). Use .NPNO, .SF2, .SF3, .SFZ (+ .WAV) ou .WAV.`,
         };
       }
 
@@ -3100,7 +3102,9 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
         if (!buffers.some(Boolean)) {
           return {
             ok: false,
-            reason: `Não foi possível decodificar o áudio de "${activePreset.name}" (${activePreset.format.toUpperCase()}).`,
+            reason: activePreset.nsmpBank
+              ? activePreset.nsmpBank.index.codecNote
+              : `Não foi possível decodificar o áudio de "${activePreset.name}" (${activePreset.format.toUpperCase()}).`,
           };
         }
       }

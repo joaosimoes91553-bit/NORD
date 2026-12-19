@@ -340,7 +340,11 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
                 {libState.presets.map((p) => (
                   <option key={p.id} value={p.id}>
                     [{p.format.toUpperCase()}] {p.presetName}
-                    {p.isPlayableSample ? ` (${p.zones.length} zonas)` : ' (Mapeado)'}
+                    {p.isPlayableSample
+                      ? ` (${p.zones.length} zonas)`
+                      : p.nsmpBank
+                        ? ` (${p.nsmpBank.index.audioChunkCount > 0 ? `${p.nsmpBank.index.audioChunkCount} amostras` : `${p.zones.length} zonas`} · sem decoder)`
+                        : ' (Mapeado)'}
                   </option>
                 ))}
               </select>
@@ -362,11 +366,15 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
                     <span className="truncate">
                       {activePreset.npnoBank
                         ? `Nord Piano v${activePreset.npnoBank.index.libraryVersion} (${activePreset.npnoBank.index.channels === 2 ? 'Estéreo' : 'Mono'} · 35002 Hz · ${activePreset.zones.length} strokes · ${activePreset.npnoBank.isStreamed ? `${Math.round(activePreset.npnoBank.fileSizeBytes / (1024 * 1024))} MB Streaming` : 'IndexedDB'})`
-                        : activePreset.isPlayableSample
-                          ? `Áudio multi-sample ativo no módulo · ${activePreset.fileName} (${activePreset.zones.length} zonas)`
-                          : meta.module === 'ORGAN'
-                            ? `Metadados ${activePreset.format.toUpperCase()} + motor nativo Organ · ${activePreset.fileName}`
-                            : `SEM ÁUDIO PCM · ${activePreset.format.toUpperCase()} proprietário Nord`}
+                        : activePreset.isPlayableSample && activePreset.nsmpBank
+                          ? `Nord Sample ${activePreset.nsmpBank.index.layout} (${activePreset.nsmpBank.index.channels === 2 ? 'Estéreo' : 'Mono'} · ${activePreset.nsmpBank.index.sampleRate} Hz · ${activePreset.zones.length} zonas · Decoder 0x18006B0D0)`
+                          : activePreset.isPlayableSample
+                            ? `Áudio multi-sample ativo no módulo · ${activePreset.fileName} (${activePreset.zones.length} zonas)`
+                            : activePreset.nsmpBank
+                              ? `Contêiner ${activePreset.nsmpBank.index.layout} reconhecido (${activePreset.nsmpBank.index.channels === 2 ? 'Estéreo' : 'Mono'} · ${activePreset.nsmpBank.index.sampleRate} Hz · ${activePreset.nsmpBank.index.audioChunkCount} amostras${activePreset.nsmpBank.index.totalCompressedBlocks > 0 ? ` · ${activePreset.nsmpBank.index.totalCompressedBlocks} blocos` : ''})`
+                              : meta.module === 'ORGAN'
+                                ? `Metadados ${activePreset.format.toUpperCase()} + motor nativo Organ · ${activePreset.fileName}`
+                                : `SEM ÁUDIO PCM · ${activePreset.format.toUpperCase()} proprietário Nord`}
                     </span>
                   </span>
                   <span className="text-zinc-500 shrink-0">{libState.presets.length} timbres</span>
@@ -374,9 +382,20 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
 
                 {!activePreset.isPlayableSample && meta.module !== 'ORGAN' && (
                   <div className="text-[10px] leading-relaxed text-amber-200 bg-[#2A1518] border border-[#7A2A35] rounded px-2.5 py-2">
-                    <span className="font-bold text-rose-300">SEM ÁUDIO PCM:</span> Arquivos{' '}
-                    <span className="font-mono">.NSMP / .NSMP3 / .NSMP4</span> carregam apenas metadados sem decodificador PCM no navegador. Para áudio real neste canal, carregue{' '}
-                    <span className="font-mono text-emerald-300">.NPNO (v4/v5/v6), .SF2, .SF3, .SFZ (pasta com .WAV/.OGG) ou .WAV/.OGG/.FLAC</span>.
+                    <span className="font-bold text-rose-300">
+                      {activePreset.nsmpBank ? 'CONTÊINER RECONHECIDO (CALIBRAÇÃO DO PREDITOR):' : 'SEM ÁUDIO PCM:'}
+                    </span>{' '}
+                    {activePreset.nsmpBank ? (
+                      <>
+                        {activePreset.nsmpBank.index.codecNote} Para áudio garantido agora, use{' '}
+                        <span className="font-mono text-emerald-300">.NPNO (v4/v5/v6), .SF2, .SF3, .SFZ (pasta com .WAV/.OGG) ou .WAV/.OGG/.FLAC</span>.
+                      </>
+                    ) : (
+                      <>
+                        Arquivos <span className="font-mono">.NSMP / .NSMP3 / .NSMP4</span> aguardam calibração do preditor. Para áudio real neste canal, carregue{' '}
+                        <span className="font-mono text-emerald-300">.NPNO (v4/v5/v6), .SF2, .SF3, .SFZ (pasta com .WAV/.OGG) ou .WAV/.OGG/.FLAC</span>.
+                      </>
+                    )}
                   </div>
                 )}
               </>
@@ -433,7 +452,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
           <span className="font-mono text-violet-300">Synth A/B/C</span>) possui pasta, volume e navegação própria direto nos encoders e OLEDs do painel. Somente <span className="font-mono text-amber-300">Organ</span> mantém som nativo.
         </span>
         <span className="font-mono text-[10px] text-zinc-400">
-          Sem limite de tamanho · Áudio PCM: .NPNO (v4/v5/v6) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC | Metadados: .NSMP3/.NSMP4
+          Sem limite de tamanho · .NPNO (v4/v5/v6) · .NSMP/.NSMP3/.NSMP4 (decoder 0x18006B0D0) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC
         </span>
       </div>
 
