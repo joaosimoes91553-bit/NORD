@@ -1652,7 +1652,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   min={0}
                   max={1}
                   value={fxRack.delay.mix}
-                  onChange={(mix) => onUpdateFx(fxFocusLayer, 'delay', { mix })}
+                  onChange={(mix) => onUpdateFx(fxFocusLayer, 'delay', { mix, enabled: mix > 0.02 })}
                 />
                 <TouchSliderRow
                   label="Time"
@@ -1661,7 +1661,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={1200}
                   step={5}
                   value={fxRack.delay.timeMs}
-                  onChange={(timeMs) => onUpdateFx(fxFocusLayer, 'delay', { timeMs })}
+                  onChange={(timeMs) => onUpdateFx(fxFocusLayer, 'delay', { timeMs, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Feedback"
@@ -1669,7 +1669,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   min={0}
                   max={0.85}
                   value={fxRack.delay.feedback}
-                  onChange={(feedback) => onUpdateFx(fxFocusLayer, 'delay', { feedback })}
+                  onChange={(feedback) => onUpdateFx(fxFocusLayer, 'delay', { feedback, enabled: true })}
                 />
               </section>
 
@@ -1690,7 +1690,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                     <button
                       key={mt}
                       type="button"
-                      onClick={() => onUpdateFx(fxFocusLayer, 'mod1', { type: mt })}
+                      onClick={() => onUpdateFx(fxFocusLayer, 'mod1', { type: mt, enabled: true })}
                       className={segBtn(fxRack.mod1.type === mt)}
                     >
                       {mt}
@@ -1704,7 +1704,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={12}
                   step={0.1}
                   value={fxRack.mod1.rate}
-                  onChange={(rate) => onUpdateFx(fxFocusLayer, 'mod1', { rate })}
+                  onChange={(rate) => onUpdateFx(fxFocusLayer, 'mod1', { rate, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Amount"
@@ -1712,7 +1712,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   min={0}
                   max={1}
                   value={fxRack.mod1.amount}
-                  onChange={(amount) => onUpdateFx(fxFocusLayer, 'mod1', { amount })}
+                  onChange={(amount) => onUpdateFx(fxFocusLayer, 'mod1', { amount, enabled: amount > 0.02 })}
                 />
               </section>
 
@@ -1733,7 +1733,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                     <button
                       key={mt}
                       type="button"
-                      onClick={() => onUpdateFx(fxFocusLayer, 'mod2', { type: mt })}
+                      onClick={() => onUpdateFx(fxFocusLayer, 'mod2', { type: mt, enabled: true })}
                       className={segBtn(fxRack.mod2.type === mt)}
                     >
                       {mt}
@@ -1747,7 +1747,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={6}
                   step={0.1}
                   value={fxRack.mod2.rate}
-                  onChange={(rate) => onUpdateFx(fxFocusLayer, 'mod2', { rate })}
+                  onChange={(rate) => onUpdateFx(fxFocusLayer, 'mod2', { rate, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Mix"
@@ -1755,7 +1755,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   min={0}
                   max={1}
                   value={fxRack.mod2.mix}
-                  onChange={(mix) => onUpdateFx(fxFocusLayer, 'mod2', { mix })}
+                  onChange={(mix) => onUpdateFx(fxFocusLayer, 'mod2', { mix, depth: mix, enabled: mix > 0.02 })}
                 />
               </section>
 
@@ -1776,7 +1776,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                     <button
                       key={am}
                       type="button"
-                      onClick={() => onUpdateFx(fxFocusLayer, 'ampEq', { model: am })}
+                      onClick={() => onUpdateFx(fxFocusLayer, 'ampEq', { model: am, enabled: true })}
                       className={segBtn(fxRack.ampEq.model === am)}
                     >
                       {am}
@@ -1789,7 +1789,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   min={0}
                   max={1}
                   value={fxRack.ampEq.drive}
-                  onChange={(drive) => onUpdateFx(fxFocusLayer, 'ampEq', { drive })}
+                  onChange={(drive) => onUpdateFx(fxFocusLayer, 'ampEq', { drive, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Bass"
@@ -1798,7 +1798,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={12}
                   step={0.5}
                   value={fxRack.ampEq.bass}
-                  onChange={(bass) => onUpdateFx(fxFocusLayer, 'ampEq', { bass })}
+                  onChange={(bass) => onUpdateFx(fxFocusLayer, 'ampEq', { bass, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Mid"
@@ -1807,7 +1807,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={12}
                   step={0.5}
                   value={fxRack.ampEq.mid}
-                  onChange={(mid) => onUpdateFx(fxFocusLayer, 'ampEq', { mid })}
+                  onChange={(mid) => onUpdateFx(fxFocusLayer, 'ampEq', { mid, enabled: true })}
                 />
                 <TouchSliderRow
                   label="Treble"
@@ -1816,7 +1816,7 @@ const MobileStageViewInner: React.FC<MobileStageViewProps> = ({
                   max={12}
                   step={0.5}
                   value={fxRack.ampEq.treble}
-                  onChange={(treble) => onUpdateFx(fxFocusLayer, 'ampEq', { treble })}
+                  onChange={(treble) => onUpdateFx(fxFocusLayer, 'ampEq', { treble, enabled: true })}
                 />
               </section>
 

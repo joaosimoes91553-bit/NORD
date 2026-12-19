@@ -1,0 +1,167 @@
+# WX Stage IV — reconstrução do caminho de áudio e DSP
+
+Data: 19/12/2026  
+Binário analisado: `WX Stage-IV.vst3` (PE32+ x86-64; SHA-256 `b79dbd05b05e0d216fdfe5fa4ad6cf601114f03d1be8a8314f3d11e2acd1bcc5`).
+
+## 1. Estado geral
+
+O caminho interno de áudio foi localizado e parcialmente reconstruído por análise estática. Há callback compatível com `processBlock`, renderer por blocos, estruturas de voz, envelopes, LFO, filtro e leitor de samples Nord.
+
+**O resultado ainda não é o motor original completo.** O núcleo C++ independente já compila e reproduz zonas PCM; o parser `.npno` agora consegue extrair a tabela de zonas `CNSP` e montar a configuração do decoder para o caminho comprimido. A validação foi feita com fixtures sintéticas, não com uma biblioteca Nord comercial real.
+
+## 2. Caminho de processamento identificado
+
+| Endereço | Papel observado |
+|---|---|
+| `0x1802C7E50` | callback compatível com `processBlock`; recebe buffer de áudio e eventos MIDI |
+| `0x18001F6A0` | subdivisão externa em blocos de até 256 amostras |
+| `0x18001F720` | renderer principal; subdivide em segmentos menores, coordena vozes, envelopes, modulação, mistura e filtro |
+| `0x18001EFA0` | atualização/agendamento de estados de voz/evento |
+| `0x180061D00` | filtro DSP com três seções biquad em cascata |
+| `0x18005F000` / `0x18005F980` | seleção/atualização de zonas |
+| `0x18005D960` | inicialização de nota/voz |
+
+## 3. Vozes e MIDI
+
+A inicialização em `0x18005D960` valida notas MIDI `0..127`, trabalha com slots indexados por nota, inicializa estado e valores de modulação pseudoaleatória. Outras rotinas tratam pedal, notas e limpeza de slots.
+
+O núcleo C++ ainda usa um slot por nota MIDI por layer. Isso é funcional para smoke tests, mas não reproduz o allocator original nem cobre adequadamente retrigger de notas simultâneas iguais.
+
+## 4. Envelope recuperado
+
+As funções `0x180003070`, `0x180003290`, `0x1800032A0` e `0x1800032B0` formam uma máquina de estados:
+
+- `0`: off;
+- `1`: attack;
+- `2`: decay;
+- `3`: hold/sustain;
+- `4`: release.
+
+Campos inferidos: estágio `+0x00`, nível `+0x08`, incremento de attack `+0x10`, multiplicador de decay `+0x18`, multiplicador de release `+0x20`, hold após attack `+0x28`.
+
+Com `SR` como sample rate e parâmetros normalizados:
+
+\[
+A=\max(1,0.0005\,SR\,(1+attack\cdot127/40.2)^8),\quad attackStep=1/A
+\]
+\[
+D=\max(1,0.003\,SR\,(1+decay\cdot127/54.1)^{7.958})
+\]
+\[
+R=\max(1,0.003\,SR\,(1+release\cdot127/54.1)^{7.958})
+\]
+
+Os multiplicadores de decay/release são `exp(-ln(100)/D)` e `exp(-ln(100)/R)`. O limiar de encerramento observado é `1e-5`. O mapeamento definitivo dos três blocos de envelope para IDs amp/filter/mod ainda não está fechado.
+
+## 5. LFO, modulação e filtro
+
+`0x180003350` contém acumulador de fase, wrap e geração pseudoaleatória; há múltiplos modos de forma de onda, ainda sem identificação completa. `0x180002FD0` combina uma base de parâmetro com três fontes de modulação e limita o resultado.
+
+`0x180061D00` processa três seções biquad. O estado é compatível com forma direta transposta II. As rotinas de coeficientes usam seno/cosseno e limitam frequência a `0.45 * sampleRate`. O núcleo C++ contém estrutura de três biquads, mas os coeficientes são provisórios e o filtro ainda não está integrado ao sinal da voz.
+
+## 6. Dispatcher Nord
+
+O dispatcher `0x180053DA0` valida o envelope `CBIN` e lê o tipo no offset `0x08`:
+
+- `nsmp` → parser `0x180063920`;
+- `npno` → parser `0x180054290`.
+
+O parser `.npno` localiza o bloco `CNSP`. A tabela de zonas começa em `CNSP + 0x732`; a contagem de registros é um WORD big-endian em `CNSP + 0x620`. O stride do registro em disco é `0x76` bytes. O parser converte cada registro para estrutura interna de stride `0x70`.
+
+### 6.1 Campos do registro `CNSP`
+
+A rotina `0x180054290`/trecho `0x1800551AE` lê estes campos por registro:
+
+| Offset no registro | Largura/formato | Destino interno observado |
+|---:|---|---|
+| `0x00` | DWORD big-endian | offset de áudio, somado ao offset do bloco `CNSP` no arquivo |
+| `0x04` | byte, máscara `& 3` | flags `+0x04` |
+| `0x05` | byte, multiplicador 1 ou 5 conforme versão | campo `+0x08` |
+| `0x06` | DWORD big-endian | frames `+0x0C` |
+| `0x0A` | WORD big-endian | quantidade de blocos `+0x10` |
+| `0x0C..0x12` | quatro SWORD big-endian | histórico L em ordem invertida nos offsets `+0x14..+0x20` |
+| `0x14..0x1A` | quatro SWORD big-endian | histórico R em ordem invertida nos offsets `+0x24..+0x30` |
+| `0x1C` | DWORD big-endian | campo interno `+0x34` |
+| `0x20` | DWORD big-endian | campo interno `+0x38` |
+| `0x2E` | DWORD big-endian, escalado por constante | campo double interno `+0x40` |
+
+A versão é lida como WORD big-endian em `CNSP + 0x61C`. O parser usa multiplicador 5 quando versão `< 0x0464`, caso contrário 1.
+
+### 6.2 Tamanho do bloco
+
+O parser calcula `blockWords = channels * 511` (equivalente a `channels * 512 - channels`). Isso é gravado no objeto de sample em `+0xAC`; o número de canais fica em `+0xA8`.
+
+## 7. Decoder Nord recuperado
+
+`0x1800560A0` inicializa o leitor a partir do objeto de sample e do registro de zona. `0x180056140` possui dois caminhos:
+
+- PCM16 estéreo intercalado: lê signed 16-bit e expande para inteiro 32-bit.
+- Compressão preditiva: blocos com palavras de 16 bits big-endian, payload consumido LSB-first, resíduos sign-extended e predição de até quatro amostras históricas por canal.
+
+Cabeçalho do bloco:
+- `bitWidth = header & 0x1F`;
+- `predictorOrder = header >> 5`;
+- cabeçalho `>= 0xA0`, ordem zero ou largura zero são rejeitados.
+
+Coeficientes observados:
+
+| Ordem | Coeficientes |
+|---:|---|
+| 1 | `1, 0, 0, 0` |
+| 2 | `2, -1, 0, 0` |
+| 3 | `3, -3, 1, 0` |
+| 4 | `4, -6, 4, -1` |
+
+A capacidade por bloco é `floor((blockWords*16 - 16)/(channels*bitWidth)) - 64` frames. O renderer converte os inteiros usando escala `1/16384` e interpola quatro pontos por canal, compatível com Catmull–Rom.
+
+## 8. Integração nova no núcleo C++
+
+O arquivo `WXStageRecoveredCore.hpp` contém agora:
+
+- `parseNpnPianoZoneTable(...)`: lê a contagem em `CNSP+0x620`, valida a tabela em `CNSP+0x732`, percorre registros `0x76` e extrai offsets, frames, blocos e históricos L/R;
+- `makeNpnCompressedStreamConfig(...)`: combina um registro de zona com o buffer `.npno`, canais e metadados do sample, calculando `blockWords = channels*511` e preenchendo `NordSampleStreamConfig`;
+- `NordSampleFrameReader`: decoder PCM16/preditivo;
+- `makeSampleZoneFromNordStream(...)`: converte o decoder em buffers float para o renderer;
+- `RecoveredAdsr`, interpolação cúbica e engine de três layers.
+
+**Este é o primeiro caminho conectado de CNSP zone table → decoder config → decoder → SampleZone → voice renderer.** Ainda depende de o chamador localizar o bloco `CNSP`, fornecer o offset dele no arquivo e conhecer o número de canais. Não é ainda um leitor `.npno` completo de ponta a ponta.
+
+## 9. Testes executados
+
+Compilação C++20 com `-O2 -Wall -Wextra -Wpedantic`: passou.
+
+Execução com AddressSanitizer e UndefinedBehaviorSanitizer: passou sem diagnósticos.
+
+Fixtures sintéticas testam:
+1. PCM16 estéreo;
+2. conversão PCM16 para float;
+3. bloco preditivo com resíduos zero;
+4. resíduos positivos e negativos e atualização do histórico;
+5. parser da tabela `CNSP` com registro sintético;
+6. resolução do offset absoluto e cálculo `blockWords=1022` para estéreo;
+7. caminho sintético parser → decoder → PCM;
+8. criação de zona e reprodução básica pelo engine de três layers.
+
+**Esses testes verificam a implementação contra fixtures artificiais, não contra um arquivo Nord comercial real.**
+
+## 10. Limitações que permanecem
+
+- Parser `.npno` completo: ainda falta localizar/validar todas as variantes e metadados de zona, incluindo o caminho PCM e os parâmetros de loop.
+- Parser `.nsmp`: ainda não foi ligado ao mesmo modelo de zona/decoder.
+- O campo `+0x60` usado pelo inicializador para escolher o caminho PCM ainda não foi completamente mapeado no fluxo `.npno`.
+- Filtro: coeficientes e mapeamento de modos ainda incompletos; não aplicado ao áudio da voz C++.
+- Voice allocator: núcleo atual tem um slot por nota/layer, não é polifonia equivalente ao original.
+- Seleção de zonas: primeira correspondência, sem todas as regras de crossfade/velocity split.
+- Loop: implementação básica ainda não validada com metadados reais.
+- DSP completo, arpejador, mod matrix e parâmetros de síntese ainda incompletos.
+- Não há ainda plugin JUCE final integrado nem validação auditiva A/B com o WX Stage-IV.
+
+## 11. Próxima etapa
+
+1. Mapear no parser `.npno` a atribuição do campo interno `+0x60` e os campos de key/velocity/loop.
+2. Fechar a extração do sample object para as variantes `.npno` e `.nsmp`.
+3. Validar o decoder com dados reais de sample.
+4. Integrar o renderer no callback JUCE sem alocação no thread de áudio.
+5. Recuperar coeficientes e IDs de parâmetros dos filtros/envelopes.
+
+**Critério de conclusão:** carregar instrumento Nord real sem offsets manuais, receber MIDI, reproduzir com velocity/sustain/release/loop e renderizar sem glitches no wrapper JUCE. Até cumprir isso, o motor permanece parcial.

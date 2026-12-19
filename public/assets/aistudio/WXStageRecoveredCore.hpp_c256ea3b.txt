@@ -1,0 +1,646 @@
+#pragma once
+
+// Independent JUCE-friendly sampler core.
+// Envelope, frame decoder and interpolation are reconstructed from static
+// analysis of WX Stage-IV. Nord container-to-zone parsing and exact filter
+// coefficient mapping remain separate, incomplete integration tasks.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace wxstage {
+
+class RecoveredAdsr {
+public:
+    enum class Stage : uint32_t { off = 0, attack = 1, decay = 2, hold = 3, release = 4 };
+
+    void configure(float attack, float decay, float release, double sampleRate) noexcept {
+        const double sr = std::max(1.0, sampleRate);
+        const double a = std::clamp(static_cast<double>(attack), 0.0, 1.0);
+        const double d = std::clamp(static_cast<double>(decay), 0.0, 1.0);
+        const double r = std::clamp(static_cast<double>(release), 0.0, 1.0);
+
+        // Recovered coefficient curves:
+        // attackSamples = 0.0005 * SR * pow(1 + attack*127/40.2, 8)
+        const double attackBase = 1.0 + a * 127.0 / 40.2;
+        const double attackSamples = std::max(1.0, 0.0005 * sr * std::pow(attackBase, 8.0));
+        attackStep_ = 1.0 / attackSamples;
+
+        // decay/release multipliers reach -40 dB over the mapped time.
+        const auto makeMultiplier = [sr](double value) noexcept {
+            const double base = 1.0 + value * 127.0 / 54.1;
+            const double samples = std::max(1.0, 0.003 * sr * std::pow(base, 7.958));
+            return std::exp(-4.605170185988091 / samples);
+        };
+        decayMultiplier_ = makeMultiplier(d);
+        releaseMultiplier_ = makeMultiplier(r);
+        holdAfterAttack_ = decay >= 0.999f;
+    }
+
+    void noteOn() noexcept {
+        level_ = 0.0;
+        stage_ = Stage::attack;
+    }
+
+    void noteOff() noexcept {
+        if (stage_ != Stage::off)
+            stage_ = Stage::release;
+    }
+
+    float nextSample() noexcept {
+        switch (stage_) {
+            case Stage::attack:
+                level_ += attackStep_;
+                if (level_ >= 1.0) {
+                    level_ = 1.0;
+                    stage_ = holdAfterAttack_ ? Stage::hold : Stage::decay;
+                }
+                break;
+            case Stage::decay:
+                level_ *= decayMultiplier_;
+                if (level_ <= 1.0e-5) {
+                    level_ = 0.0;
+                    stage_ = Stage::off;
+                }
+                break;
+            case Stage::release:
+                level_ *= releaseMultiplier_;
+                if (level_ <= 1.0e-5) {
+                    level_ = 0.0;
+                    stage_ = Stage::off;
+                }
+                break;
+            case Stage::hold:
+            case Stage::off:
+                break;
+        }
+        return static_cast<float>(level_);
+    }
+
+    float level() const noexcept { return static_cast<float>(level_); }
+    Stage stage() const noexcept { return stage_; }
+    bool isActive() const noexcept { return stage_ != Stage::off; }
+
+private:
+    Stage stage_ = Stage::off;
+    double level_ = 0.0;
+    double attackStep_ = 1.0;
+    double decayMultiplier_ = 0.0;
+    double releaseMultiplier_ = 0.0;
+    bool holdAfterAttack_ = false;
+};
+
+struct BiquadCoefficients {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f;
+};
+
+class BiquadSection {
+public:
+    void setCoefficients(const BiquadCoefficients& c) noexcept { c_ = c; }
+    void reset() noexcept { z1_ = z2_ = 0.0f; }
+    float process(float x) noexcept {
+        // Transposed direct-form II; this is the state layout used by the
+        // recovered three-section filter, with coefficients supplied here.
+        const float y = c_.b0 * x + z1_;
+        z1_ = c_.b1 * x - c_.a1 * y + z2_;
+        z2_ = c_.b2 * x - c_.a2 * y;
+        return y;
+    }
+private:
+    BiquadCoefficients c_{};
+    float z1_ = 0.0f, z2_ = 0.0f;
+};
+
+class ThreeSectionFilter {
+public:
+    void setLowPass(float cutoffHz, double sampleRate, float q1 = 0.70710678f,
+                    float q2 = 0.70710678f, float q3 = 0.70710678f) noexcept {
+        // Provisional coefficient generator. Disassembly confirms three
+        // cascaded biquad sections and sin/cos-based coefficient generation;
+        // the exact three Nord coefficient variants are still being mapped.
+        const double sr = std::max(1.0, sampleRate);
+        const double f = std::clamp(static_cast<double>(cutoffHz), 1.0, 0.45 * sr);
+        const double w = 2.0 * 3.14159265358979323846 * f / sr;
+        const double c = std::cos(w), s = std::sin(w);
+        const std::array<float, 3> qs{q1, q2, q3};
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            const double alpha = s / (2.0 * std::max(0.05f, qs[i]));
+            const double a0 = 1.0 + alpha;
+            BiquadCoefficients coeff;
+            coeff.b0 = static_cast<float>(((1.0 - c) * 0.5) / a0);
+            coeff.b1 = static_cast<float>((1.0 - c) / a0);
+            coeff.b2 = coeff.b0;
+            coeff.a1 = static_cast<float>((-2.0 * c) / a0);
+            coeff.a2 = static_cast<float>((1.0 - alpha) / a0);
+            sections_[i].setCoefficients(coeff);
+        }
+    }
+
+    void reset() noexcept { for (auto& s : sections_) s.reset(); }
+    float process(float x) noexcept {
+        for (auto& s : sections_) x = s.process(x);
+        return x;
+    }
+private:
+    std::array<BiquadSection, 3> sections_{};
+};
+
+// Frame-level reader reconstructed from the Nord sample decoder at 0x180056140.
+// It supports the observed interleaved signed PCM16 path and the observed
+// block-based predictive path (big-endian 16-bit words, LSB-first bit packing).
+struct NordSampleStreamConfig {
+    const uint8_t* rawPcmBase = nullptr;
+    const uint8_t* compressedBase = nullptr;
+    size_t compressedBytes = 0;
+    int channels = 2;
+    uint32_t blockWords = 0;       // sample-asset field +0xAC
+    uint32_t compressedBaseOffset = 0; // zone field +0x00
+    uint32_t totalFrames = 0;      // zone field +0x0C
+    uint32_t blockCount = 0;       // zone field +0x10
+    int64_t rawStartFrame = -1;    // zone field +0x60; >=0 selects PCM16
+    std::array<std::array<int32_t, 4>, 2> history{}; // zone +0x14 / +0x24
+};
+
+class NordSampleFrameReader {
+public:
+    bool configure(const NordSampleStreamConfig& config) noexcept {
+        cfg_ = config;
+        channels_ = std::clamp(cfg_.channels, 1, 2);
+        frameIndex_ = 0;
+        blockIndex_ = 0;
+        frameInBlock_ = 0;
+        blockFrames_ = 0;
+        bitWidth_ = predictorOrder_ = 0;
+        payloadOffset_ = 0;
+        bitBuffer_ = 0;
+        bitsAvailable_ = 0;
+        history_ = cfg_.history;
+        blockLoaded_ = false;
+        ended_ = false;
+        if (cfg_.totalFrames == 0) return false;
+        if (cfg_.rawStartFrame >= 0)
+            return cfg_.rawPcmBase != nullptr;
+        return cfg_.compressedBase != nullptr && cfg_.blockWords > 0 && cfg_.blockCount > 0;
+    }
+
+    bool nextFrame(int32_t out[2]) noexcept {
+        if (!out) return false;
+        out[0] = out[1] = 0;
+        if (ended_ || frameIndex_ >= cfg_.totalFrames) {
+            ended_ = true;
+            return false;
+        }
+
+        if (cfg_.rawStartFrame >= 0) {
+            const uint64_t frame = static_cast<uint64_t>(cfg_.rawStartFrame) + frameIndex_;
+            const uint64_t baseIndex = frame * static_cast<uint64_t>(channels_);
+            for (int c = 0; c < channels_; ++c) {
+                const auto* p = cfg_.rawPcmBase + (baseIndex + static_cast<uint64_t>(c)) * 2;
+                const uint16_t u = static_cast<uint16_t>(p[0]) |
+                                   (static_cast<uint16_t>(p[1]) << 8);
+                out[c] = static_cast<int16_t>(u);
+            }
+            if (channels_ == 1) out[1] = out[0];
+            ++frameIndex_;
+            return true;
+        }
+
+        if (!blockLoaded_ || frameInBlock_ >= blockFrames_) {
+            if (blockLoaded_) ++blockIndex_;
+            if (!loadBlock()) {
+                ended_ = true;
+                return false;
+            }
+        }
+
+        static constexpr int32_t predictor[5][4] = {
+            {0, 0, 0, 0},
+            {1, 0, 0, 0},
+            {2, -1, 0, 0},
+            {3, -3, 1, 0},
+            {4, -6, 4, -1}
+        };
+
+        for (int c = 0; c < channels_; ++c) {
+            while (bitsAvailable_ < bitWidth_) {
+                const uint64_t blockEnd = static_cast<uint64_t>(blockOffset_) +
+                                          static_cast<uint64_t>(cfg_.blockWords) * 2;
+                if (static_cast<uint64_t>(payloadOffset_) + 2 > blockEnd ||
+                    static_cast<uint64_t>(payloadOffset_) + 2 > cfg_.compressedBytes) {
+                    ended_ = true;
+                    return false;
+                }
+                const uint16_t word = (static_cast<uint16_t>(cfg_.compressedBase[payloadOffset_]) << 8) |
+                                       static_cast<uint16_t>(cfg_.compressedBase[payloadOffset_ + 1]);
+                bitBuffer_ |= static_cast<uint64_t>(word) << bitsAvailable_;
+                bitsAvailable_ += 16;
+                payloadOffset_ += 2;
+            }
+
+            const uint32_t mask = (uint32_t{1} << bitWidth_) - 1u;
+            const uint32_t sign = uint32_t{1} << (bitWidth_ - 1u);
+            const uint32_t packed = static_cast<uint32_t>(bitBuffer_) & mask;
+            bitBuffer_ >>= bitWidth_;
+            bitsAvailable_ -= bitWidth_;
+            const int32_t residual = (packed & sign)
+                ? static_cast<int32_t>(packed | ~mask)
+                : static_cast<int32_t>(packed);
+
+            const auto& h = history_[static_cast<size_t>(c)];
+            const int64_t predicted =
+                static_cast<int64_t>(predictor[predictorOrder_][0]) * h[0] +
+                static_cast<int64_t>(predictor[predictorOrder_][1]) * h[1] +
+                static_cast<int64_t>(predictor[predictorOrder_][2]) * h[2] +
+                static_cast<int64_t>(predictor[predictorOrder_][3]) * h[3] + residual;
+            const int32_t sample = static_cast<int32_t>(static_cast<uint32_t>(predicted));
+            auto& nextHistory = history_[static_cast<size_t>(c)];
+            nextHistory[3] = nextHistory[2];
+            nextHistory[2] = nextHistory[1];
+            nextHistory[1] = nextHistory[0];
+            nextHistory[0] = sample;
+            out[c] = sample;
+        }
+
+        if (channels_ == 1) out[1] = out[0];
+        ++frameIndex_;
+        ++frameInBlock_;
+        return true;
+    }
+
+    uint32_t frameIndex() const noexcept { return frameIndex_; }
+    bool ended() const noexcept { return ended_; }
+
+private:
+    bool loadBlock() noexcept {
+        if (blockIndex_ >= cfg_.blockCount || cfg_.blockWords == 0) return false;
+        const uint64_t stride = static_cast<uint64_t>(cfg_.blockWords) * 2;
+        const uint64_t offset = static_cast<uint64_t>(cfg_.compressedBaseOffset) +
+                                static_cast<uint64_t>(blockIndex_) * stride;
+        if (offset + stride > cfg_.compressedBytes || offset + 2 > cfg_.compressedBytes)
+            return false;
+
+        const uint8_t header = cfg_.compressedBase[offset + 1];
+        bitWidth_ = header & 0x1fu;
+        predictorOrder_ = header >> 5;
+        if (header >= 0xa0u || predictorOrder_ == 0 || predictorOrder_ > 4 ||
+            bitWidth_ == 0 || bitWidth_ > 31)
+            return false;
+
+        const uint64_t total = (static_cast<uint64_t>(cfg_.blockWords) * 16u - 16u) /
+                               (static_cast<uint64_t>(channels_) * bitWidth_);
+        if (total < 65u) return false;
+        blockFrames_ = static_cast<uint32_t>(total - 64u);
+        blockOffset_ = static_cast<uint32_t>(offset);
+        payloadOffset_ = static_cast<uint32_t>(offset + 2u);
+        frameInBlock_ = 0;
+        bitBuffer_ = 0;
+        bitsAvailable_ = 0;
+        blockLoaded_ = true;
+        return true;
+    }
+
+    NordSampleStreamConfig cfg_{};
+    std::array<std::array<int32_t, 4>, 2> history_{};
+    uint32_t frameIndex_ = 0, blockIndex_ = 0, frameInBlock_ = 0, blockFrames_ = 0;
+    uint32_t blockOffset_ = 0, payloadOffset_ = 0, bitWidth_ = 0, predictorOrder_ = 0;
+    uint64_t bitBuffer_ = 0;
+    uint32_t bitsAvailable_ = 0;
+    int channels_ = 2;
+    bool blockLoaded_ = false, ended_ = false;
+};
+
+inline bool decodeNordSampleToPcm(const NordSampleStreamConfig& config,
+                                  std::vector<float>& left,
+                                  std::vector<float>& right) {
+    NordSampleFrameReader reader;
+    if (!reader.configure(config)) return false;
+    left.assign(config.totalFrames, 0.0f);
+    right.assign(config.totalFrames, 0.0f);
+    int32_t frame[2]{};
+    constexpr float nordPcmScale = 1.0f / 16384.0f; // recovered renderer constant
+    for (uint32_t i = 0; i < config.totalFrames; ++i) {
+        if (!reader.nextFrame(frame)) {
+            left.resize(i);
+            right.resize(i);
+            return false;
+        }
+        left[i] = static_cast<float>(frame[0]) * nordPcmScale;
+        right[i] = static_cast<float>(frame[1]) * nordPcmScale;
+    }
+    return true;
+}
+
+// Recovered fixed-layout view of the CNSP piano-zone table inside .npno.
+// The source table uses 0x76-byte records; the plugin normalizes them to
+// 0x70-byte runtime records. Unidentified fields are retained as raw values.
+struct NpnPianoZoneRecord {
+    uint32_t relativeAudioOffset = 0;
+    uint32_t absoluteAudioOffset = 0;
+    uint8_t flags = 0;
+    uint32_t scaledByteField = 0;
+    uint32_t frameCount = 0;
+    uint16_t blockCount = 0;
+    std::array<int32_t, 4> historyLeft{};
+    std::array<int32_t, 4> historyRight{};
+    uint32_t unknown34 = 0;
+    uint32_t unknown38 = 0;
+    uint32_t unknownScaledField = 0;
+};
+
+inline uint16_t readBE16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t readBE32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+            static_cast<uint32_t>(p[3]);
+}
+
+inline int32_t readBES16(const uint8_t* p) noexcept {
+    return static_cast<int16_t>(readBE16(p));
+}
+
+// cNSP points at the 'CNSP' signature, not at the beginning of the .npno.
+// cNSPFileOffset is the CNSP signature's byte offset in the complete file.
+inline bool parseNpnPianoZoneTable(const uint8_t* cNSP, size_t cNSPBytes,
+                                   uint32_t cNSPFileOffset,
+                                   std::vector<NpnPianoZoneRecord>& zones) {
+    constexpr size_t countOffset = 0x620;
+    constexpr size_t tableOffset = 0x732;
+    constexpr size_t recordStride = 0x76;
+    if (!cNSP || cNSPBytes < countOffset + 2 || cNSPBytes < 0x61e)
+        return false;
+
+    const uint16_t version = readBE16(cNSP + 0x61c);
+    const uint16_t count = readBE16(cNSP + countOffset);
+    if (count == 0 || count > 4096) return false;
+    if (static_cast<uint64_t>(tableOffset) +
+        static_cast<uint64_t>(count) * recordStride > cNSPBytes)
+        return false;
+
+    const uint32_t versionScale = version < 0x0464 ? 5u : 1u;
+    std::vector<NpnPianoZoneRecord> parsed;
+    parsed.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* p = cNSP + tableOffset + static_cast<size_t>(i) * recordStride;
+        NpnPianoZoneRecord z;
+        z.relativeAudioOffset = readBE32(p + 0x00);
+        const uint64_t absoluteOffset = static_cast<uint64_t>(cNSPFileOffset) +
+                                       z.relativeAudioOffset;
+        if (absoluteOffset > UINT32_MAX) return false;
+        z.absoluteAudioOffset = static_cast<uint32_t>(absoluteOffset);
+        z.flags = static_cast<uint8_t>(p[0x04] & 0x03u);
+        z.scaledByteField = static_cast<uint32_t>(p[0x05]) * versionScale;
+        z.frameCount = readBE32(p + 0x06);
+        z.blockCount = readBE16(p + 0x0a);
+
+        // The original parser reverses each four-value history while copying
+        // the big-endian signed 16-bit values into the runtime zone record.
+        z.historyLeft = {readBES16(p + 0x12), readBES16(p + 0x10),
+                         readBES16(p + 0x0e), readBES16(p + 0x0c)};
+        z.historyRight = {readBES16(p + 0x1a), readBES16(p + 0x18),
+                          readBES16(p + 0x16), readBES16(p + 0x14)};
+        z.unknown34 = readBE32(p + 0x1c);
+        z.unknown38 = readBE32(p + 0x20);
+        z.unknownScaledField = readBE32(p + 0x2e);
+        if (z.frameCount == 0 || z.blockCount == 0) return false;
+        parsed.push_back(z);
+    }
+    zones = std::move(parsed);
+    return true;
+}
+
+// Build the compressed-path stream config used by the recovered frame reader.
+// The parser's sample object sets blockWords = channels * 511 (channels*512 - channels).
+inline bool makeNpnCompressedStreamConfig(const uint8_t* completeFileData,
+                                          size_t completeFileBytes,
+                                          int channels,
+                                          const NpnPianoZoneRecord& zone,
+                                          NordSampleStreamConfig& out) noexcept {
+    if (!completeFileData || channels < 1 || channels > 2 ||
+        zone.frameCount == 0 || zone.blockCount == 0 ||
+        static_cast<uint64_t>(zone.absoluteAudioOffset) >= completeFileBytes)
+        return false;
+    const uint32_t blockWords = static_cast<uint32_t>(channels) * 511u;
+    const uint64_t requiredBytes = static_cast<uint64_t>(zone.absoluteAudioOffset) +
+                                   static_cast<uint64_t>(zone.blockCount) * blockWords * 2u;
+    if (requiredBytes > completeFileBytes) return false;
+
+    NordSampleStreamConfig cfg;
+    cfg.compressedBase = completeFileData;
+    cfg.compressedBytes = completeFileBytes;
+    cfg.channels = channels;
+    cfg.blockWords = blockWords;
+    cfg.compressedBaseOffset = zone.absoluteAudioOffset;
+    cfg.totalFrames = zone.frameCount;
+    cfg.blockCount = zone.blockCount;
+    cfg.rawStartFrame = -1;
+    cfg.history[0] = zone.historyLeft;
+    cfg.history[1] = zone.historyRight;
+    out = cfg;
+    return true;
+}
+
+struct SampleZone {
+    int keyLow = 0, keyHigh = 127, rootKey = 60;
+    int velocityLow = 1, velocityHigh = 127;
+    double sourceSampleRate = 44100.0;
+    uint64_t loopStart = 0, loopEnd = 0;
+    bool loopEnabled = false;
+    std::vector<float> left;
+    std::vector<float> right; // empty means mono; left is duplicated
+};
+
+// Bridge between the recovered Nord frame decoder and the PCM-based voice
+// renderer. This deliberately accepts a fully populated stream config: the
+// .npno/.nsmp container parser must still supply the real offsets and metadata.
+inline bool makeSampleZoneFromNordStream(const NordSampleStreamConfig& stream,
+                                         SampleZone& zone,
+                                         double sourceSampleRate,
+                                         int keyLow, int keyHigh, int rootKey,
+                                         int velocityLow = 1, int velocityHigh = 127) {
+    if (!(sourceSampleRate > 0.0) || keyLow < 0 || keyHigh > 127 ||
+        keyLow > keyHigh || rootKey < 0 || rootKey > 127 ||
+        velocityLow < 1 || velocityHigh > 127 || velocityLow > velocityHigh)
+        return false;
+
+    std::vector<float> left, right;
+    if (!decodeNordSampleToPcm(stream, left, right) || left.empty() ||
+        left.size() != right.size())
+        return false;
+
+    zone.keyLow = keyLow;
+    zone.keyHigh = keyHigh;
+    zone.rootKey = rootKey;
+    zone.velocityLow = velocityLow;
+    zone.velocityHigh = velocityHigh;
+    zone.sourceSampleRate = sourceSampleRate;
+    zone.loopEnabled = false;
+    zone.loopStart = zone.loopEnd = 0;
+    zone.left = std::move(left);
+    zone.right = std::move(right);
+    return true;
+}
+
+class SampleVoice {
+public:
+    void start(const SampleZone* zone, int midiNote, int velocity,
+               double outputSampleRate, float attack, float decay, float release) noexcept {
+        zone_ = zone;
+        note_ = midiNote;
+        velocity_ = std::clamp(velocity, 0, 127);
+        position_ = 0.0;
+        active_ = zone_ && !zone_->left.empty() && outputSampleRate > 0.0;
+        if (!active_) return;
+        const double semitones = static_cast<double>(midiNote - zone_->rootKey) / 12.0;
+        increment_ = std::pow(2.0, semitones) * zone_->sourceSampleRate / outputSampleRate;
+        envelope_.configure(attack, decay, release, outputSampleRate);
+        envelope_.noteOn();
+        filter_.reset();
+    }
+
+    void stop() noexcept { envelope_.noteOff(); }
+    void kill() noexcept { active_ = false; zone_ = nullptr; }
+    bool active() const noexcept { return active_ && envelope_.isActive(); }
+    int note() const noexcept { return note_; }
+
+    std::pair<float, float> next() noexcept {
+        if (!active_ || !zone_) return {0.0f, 0.0f};
+        const size_t n = zone_->left.size();
+        if (n < 2) { kill(); return {0.0f, 0.0f}; }
+
+        if (zone_->loopEnabled && zone_->loopEnd > zone_->loopStart + 1) {
+            const double loopStart = static_cast<double>(zone_->loopStart);
+            const double loopEnd = static_cast<double>(std::min<uint64_t>(zone_->loopEnd, n - 1));
+            if (position_ >= loopEnd)
+                position_ = loopStart + std::fmod(position_ - loopStart, loopEnd - loopStart);
+        } else if (position_ >= static_cast<double>(n - 1)) {
+            envelope_.noteOff();
+            if (!envelope_.isActive()) { kill(); return {0.0f, 0.0f}; }
+        }
+
+        const size_t i1 = std::min(static_cast<size_t>(position_), n - 1);
+        const size_t i0 = i1 > 0 ? i1 - 1 : i1;
+        const size_t i2 = std::min(i1 + 1, n - 1);
+        const size_t i3 = std::min(i1 + 2, n - 1);
+        const float frac = static_cast<float>(position_ - static_cast<double>(i1));
+        const auto cubic = [frac](float x0, float x1, float x2, float x3) noexcept {
+            const float c0 = x1;
+            const float c1 = 0.5f * (x2 - x0);
+            const float c2 = x0 - 2.5f * x1 + 2.0f * x2 - 0.5f * x3;
+            const float c3 = -0.5f * x0 + 1.5f * x1 - 1.5f * x2 + 0.5f * x3;
+            return ((c3 * frac + c2) * frac + c1) * frac + c0;
+        };
+        const float l = cubic(zone_->left[i0], zone_->left[i1], zone_->left[i2], zone_->left[i3]);
+        const float r = zone_->right.size() == n
+            ? cubic(zone_->right[i0], zone_->right[i1], zone_->right[i2], zone_->right[i3]) : l;
+        const float env = envelope_.nextSample();
+        const float gain = (static_cast<float>(velocity_) / 127.0f) * env;
+        position_ += increment_;
+        if (!envelope_.isActive()) kill();
+        return {l * gain, r * gain};
+    }
+
+private:
+    const SampleZone* zone_ = nullptr;
+    RecoveredAdsr envelope_{};
+    ThreeSectionFilter filter_{};
+    double position_ = 0.0, increment_ = 1.0;
+    int note_ = -1, velocity_ = 0;
+    bool active_ = false;
+};
+
+class LayerSampler {
+public:
+    void setZones(std::vector<SampleZone> zones) { zones_ = std::move(zones); }
+    void setEnvelope(float attack, float decay, float release) noexcept {
+        attack_ = attack; decay_ = decay; release_ = release;
+    }
+    void prepare(double sampleRate) noexcept { sampleRate_ = std::max(1.0, sampleRate); }
+
+    void noteOn(int note, int velocity) noexcept {
+        if (note < 0 || note > 127 || velocity <= 0) return;
+        const SampleZone* selected = nullptr;
+        for (const auto& z : zones_) {
+            if (note >= z.keyLow && note <= z.keyHigh &&
+                velocity >= z.velocityLow && velocity <= z.velocityHigh) {
+                selected = &z;
+                break;
+            }
+        }
+        if (!selected) return;
+        deferredOff_[static_cast<size_t>(note)] = false;
+        voices_[static_cast<size_t>(note)].start(selected, note, velocity, sampleRate_, attack_, decay_, release_);
+    }
+
+    void noteOff(int note) noexcept {
+        if (note < 0 || note > 127) return;
+        const auto index = static_cast<size_t>(note);
+        if (sustain_) deferredOff_[index] = true;
+        else voices_[index].stop();
+    }
+
+    void setSustain(bool down) noexcept {
+        if (sustain_ && !down) {
+            for (size_t i = 0; i < 128; ++i)
+                if (deferredOff_[i]) { voices_[i].stop(); deferredOff_[i] = false; }
+        }
+        sustain_ = down;
+    }
+
+    void allNotesOff() noexcept {
+        for (auto& v : voices_) v.stop();
+        deferredOff_.fill(false);
+    }
+
+    void process(float* left, float* right, int numSamples) noexcept {
+        if (!left || !right || numSamples <= 0) return;
+        for (int i = 0; i < numSamples; ++i) {
+            float l = 0.0f, r = 0.0f;
+            for (auto& v : voices_) {
+                if (!v.active()) continue;
+                const auto s = v.next();
+                l += s.first; r += s.second;
+            }
+            left[i] += l; right[i] += r;
+        }
+    }
+
+private:
+    std::vector<SampleZone> zones_;
+    std::array<SampleVoice, 128> voices_{};
+    std::array<bool, 128> deferredOff_{};
+    double sampleRate_ = 44100.0;
+    float attack_ = 0.0f, decay_ = 1.0f, release_ = 0.2f;
+    bool sustain_ = false;
+};
+
+class ThreeLayerEngine {
+public:
+    LayerSampler& layerA() noexcept { return layers_[0]; }
+    LayerSampler& layerB() noexcept { return layers_[1]; }
+    LayerSampler& layerC() noexcept { return layers_[2]; }
+    void prepare(double sampleRate) noexcept { for (auto& l : layers_) l.prepare(sampleRate); }
+    void noteOn(int note, int velocity) noexcept { for (auto& l : layers_) l.noteOn(note, velocity); }
+    void noteOff(int note) noexcept { for (auto& l : layers_) l.noteOff(note); }
+    void allNotesOff() noexcept { for (auto& l : layers_) l.allNotesOff(); }
+    void process(float* left, float* right, int numSamples) noexcept {
+        // The recovered renderer subdivides work into <= 256-sample blocks;
+        // the inner DSP path also uses smaller sub-blocks.
+        for (int offset = 0; offset < numSamples; offset += 256) {
+            const int count = std::min(256, numSamples - offset);
+            for (auto& layer : layers_) layer.process(left + offset, right + offset, count);
+        }
+    }
+private:
+    std::array<LayerSampler, 3> layers_{};
+};
+
+} // namespace wxstage

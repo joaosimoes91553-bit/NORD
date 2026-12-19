@@ -1,7 +1,6 @@
 import { readFileSlice } from '../utils/ns4Inspector';
 import { OrganParams, PianoParams, SynthParams } from '../types/synth';
 import {
-  MAX_SAMPLE_LIBRARY_BYTES,
   NORD_SAMPLE_RATE,
   NpnoRuntimeBank,
   createNpnoRuntimeBank,
@@ -21,15 +20,6 @@ const IS_MOBILE_FORMATS =
 const NPNO_STREAM_THRESHOLD_BYTES = IS_MOBILE_FORMATS ? 48 * 1024 * 1024 : 512 * 1024 * 1024;
 const MAX_SF_DECODED_CACHE = IS_MOBILE_FORMATS ? 48 : 180;
 const MAX_SF_DECODED_BYTES = IS_MOBILE_FORMATS ? 64 * 1024 * 1024 : 220 * 1024 * 1024;
-
-function assertUnderLibraryLimit(file: File): void {
-  if (file.size > MAX_SAMPLE_LIBRARY_BYTES) {
-    const mb = (file.size / (1024 * 1024)).toFixed(1);
-    throw new Error(
-      `${file.name}: arquivo de ${mb} MB excede o limite máximo de 600 MB.`
-    );
-  }
-}
 
 export type SampleFormatType =
   | 'sf2'
@@ -54,6 +44,8 @@ export interface SampleZoneSpec {
   loopMode: 'none' | 'continuous' | 'sustain';
   loopStartSec?: number;
   loopEndSec?: number;
+  loopStartFrames?: number;
+  loopEndFrames?: number;
   attackSec: number;
   decaySec: number;
   sustainLevel: number;
@@ -138,7 +130,6 @@ export async function parseNsmpFile(
   idPrefix: string,
   ctx?: BaseAudioContext | null
 ): Promise<ParsedInstrumentPreset> {
-  assertUnderLibraryLimit(file);
   const buffer = await file.arrayBuffer();
   return createNsmpPresetFromBuffer(buffer, file.name, idPrefix, ctx);
 }
@@ -148,7 +139,6 @@ export async function parseNpnoFile(
   idPrefix: string,
   ctx?: BaseAudioContext | null
 ): Promise<ParsedInstrumentPreset> {
-  assertUnderLibraryLimit(file);
   if (file.size > NPNO_STREAM_THRESHOLD_BYTES) {
     const bank = await createStreamedNpnoRuntimeBank(file);
     await prewarmNpnoAnchorStrokesAsync(bank, ctx);
@@ -442,7 +432,6 @@ export async function parseSoundFontFile(
   file: File,
   idPrefix: string
 ): Promise<ParsedInstrumentPreset[]> {
-  assertUnderLibraryLimit(file);
   if (file.size < 32) {
     throw new Error(`${file.name}: arquivo SoundFont inválido ou vazio.`);
   }
@@ -607,7 +596,7 @@ export async function parseSoundFontFile(
     });
   }
 
-  // Preload smpl payload into RAM only when small; larger SoundFonts (up to 600 MB) stream via File.slice
+  // Preload smpl payload into RAM only when small; larger SoundFonts (no size limit) stream via File.slice
   let ramSmpl: Uint8Array | null = null;
   let ramSm24: Uint8Array | null = null;
   const ramSmplLimit = IS_MOBILE_FORMATS ? 24 * 1024 * 1024 : 64 * 1024 * 1024;
@@ -1012,62 +1001,179 @@ function parseSfzNote(val: string, fallback: number): number {
   return Math.max(0, Math.min(127, (oct + 1) * 12 + semi));
 }
 
+function stripSfzComments(input: string): string {
+  let out = '';
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    if (input[i] === '/' && i + 1 < n && input[i + 1] === '/') {
+      while (i < n && input[i] !== '\n') i++;
+    } else if (input[i] === '/' && i + 1 < n && input[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(input[i] === '*' && input[i + 1] === '/')) i++;
+      i = Math.min(i + 2, n);
+      out += ' ';
+    } else {
+      out += input[i++];
+    }
+  }
+  return out;
+}
+
+function looksLikeSfzOpcodeStart(text: string, pos: number): boolean {
+  let q = pos;
+  const n = text.length;
+  while (q < n && /[a-zA-Z0-9_$]/.test(text[q])) q++;
+  return q > pos && q < n && text[q] === '=';
+}
+
+function parseFiniteNum(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+async function preprocessSfzText(
+  file: File,
+  folderFileMap: Map<string, File>,
+  sfzDir: string,
+  defines: Map<string, string>,
+  depth: number
+): Promise<string> {
+  let raw = await file.text();
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+  const cleaned = stripSfzComments(raw);
+  const lines = cleaned.split(/\r?\n/);
+  const parts: string[] = [];
+
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith('#define')) {
+      const rest = t.slice(7).trim();
+      const sp = rest.search(/[ \t]/);
+      const name = sp < 0 ? rest : rest.slice(0, sp);
+      const value = sp < 0 ? '' : rest.slice(sp).trim();
+      if (name) defines.set(name, value);
+      continue;
+    }
+    if (t.startsWith('#include')) {
+      const q1 = t.indexOf('"');
+      const q2 = t.lastIndexOf('"');
+      if (q1 >= 0 && q2 > q1 && depth < 8) {
+        const inc = t.slice(q1 + 1, q2).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        const incBase = inc.split('/').pop() ?? inc;
+        const incFile =
+          folderFileMap.get(`${sfzDir}${inc}`) ??
+          folderFileMap.get(inc) ??
+          folderFileMap.get(incBase);
+        if (incFile) {
+          parts.push(await preprocessSfzText(incFile, folderFileMap, sfzDir, defines, depth + 1));
+        }
+      }
+      continue;
+    }
+    let processed = line;
+    if (defines.size > 0 && processed.includes('$')) {
+      const names = Array.from(defines.keys()).sort((a, b) => b.length - a.length);
+      for (const name of names) {
+        const val = defines.get(name) ?? '';
+        processed = processed.split(name).join(val);
+      }
+    }
+    parts.push(processed);
+  }
+  return parts.join('\n');
+}
+
 export async function parseSfzFile(
   sfzFile: File,
   folderFileMap: Map<string, File>,
   idPrefix: string
 ): Promise<ParsedInstrumentPreset | null> {
-  const text = await sfzFile.text();
   const cleanName = sfzFile.name.replace(/\.sfz$/i, '').trim();
   const sfzRel = ((sfzFile as File & { webkitRelativePath?: string }).webkitRelativePath || sfzFile.name).replace(/\\/g, '/');
   const sfzDir = sfzRel.includes('/') ? sfzRel.slice(0, sfzRel.lastIndexOf('/') + 1).toLowerCase() : '';
 
+  const text = await preprocessSfzText(sfzFile, folderFileMap, sfzDir, new Map(), 0);
+
   let defaultPath = '';
   const globalOps: Record<string, string> = {};
+  const masterOps: Record<string, string> = {};
   const groupOps: Record<string, string> = {};
   const regionList: Array<Record<string, string>> = [];
-  type SfzSection = 'none' | 'control' | 'global' | 'group' | 'region';
+  type SfzSection = 'none' | 'control' | 'global' | 'master' | 'group' | 'region';
   let currentSection: SfzSection = 'none';
   let currentRegion: Record<string, string> | null = null;
 
-  const lines = text.split(/\r?\n/);
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\/\/.*$/, '').trim();
-    if (!line) continue;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    if (/\s/.test(text[i])) {
+      i++;
+      continue;
+    }
+    if (text[i] === '<') {
+      const j = text.indexOf('>', i);
+      if (j < 0) break;
+      const h = text.slice(i + 1, j).trim().toLowerCase();
+      if (h === 'control') {
+        currentSection = 'control';
+      } else if (h === 'global') {
+        currentSection = 'global';
+        Object.keys(globalOps).forEach((k) => delete globalOps[k]);
+        Object.keys(masterOps).forEach((k) => delete masterOps[k]);
+        Object.keys(groupOps).forEach((k) => delete groupOps[k]);
+      } else if (h === 'master') {
+        currentSection = 'master';
+        Object.keys(masterOps).forEach((k) => delete masterOps[k]);
+        Object.keys(groupOps).forEach((k) => delete groupOps[k]);
+      } else if (h === 'group') {
+        currentSection = 'group';
+        Object.keys(groupOps).forEach((k) => delete groupOps[k]);
+      } else if (h === 'region') {
+        currentSection = 'region';
+        currentRegion = { ...globalOps, ...masterOps, ...groupOps };
+        regionList.push(currentRegion);
+      } else {
+        currentSection = 'none';
+      }
+      i = j + 1;
+      continue;
+    }
 
-    const tokenRegex = /<(control|global|group|region)>|([a-zA-Z0-9_]+)=([^\s<]+)/g;
-    let match: RegExpExecArray | null;
-    while ((match = tokenRegex.exec(line)) !== null) {
-      if (match[1]) {
-        const sec = match[1].toLowerCase() as SfzSection;
-        currentSection = sec;
-        if (sec === 'group') {
-          Object.keys(groupOps).forEach((k) => delete groupOps[k]);
-        } else if (sec === 'region') {
-          currentRegion = { ...globalOps, ...groupOps };
-          regionList.push(currentRegion);
-        }
-      } else if (match[2]) {
-        const key = match[2].toLowerCase();
-        let val = match[3];
-        if (key === 'sample') {
-          // Capture remainder of line up to next opcode if path contains spaces
-          const afterEq = line.slice(match.index + key.length + 1);
-          const nextOp = afterEq.search(/\s+[a-zA-Z_][a-zA-Z0-9_]*=/);
-          val = (nextOp >= 0 ? afterEq.slice(0, nextOp) : afterEq).trim();
-          tokenRegex.lastIndex = match.index + key.length + 1 + val.length;
-        }
-        if (currentSection === 'control' && key === 'default_path') {
-          defaultPath = val.replace(/\\/g, '/');
-        } else if (currentSection === 'global') {
-          globalOps[key] = val;
-        } else if (currentSection === 'group') {
-          groupOps[key] = val;
-        } else if (currentSection === 'region' && currentRegion) {
-          currentRegion[key] = val;
-        }
+    const eq = text.indexOf('=', i);
+    if (eq < 0) break;
+    const rawName = text.slice(i, eq);
+    if (/[\s<]/.test(rawName)) {
+      while (i < n && !/\s/.test(text[i])) i++;
+      continue;
+    }
+    const key = rawName.toLowerCase();
+    const vStart = eq + 1;
+    let k = vStart;
+    while (k < n) {
+      if (/\s/.test(text[k])) {
+        let p = k;
+        while (p < n && /\s/.test(text[p])) p++;
+        if (p >= n || text[p] === '<' || looksLikeSfzOpcodeStart(text, p)) break;
+        k = p;
+      } else {
+        k++;
       }
     }
+    const val = text.slice(vStart, k).trim();
+    if (currentSection === 'control' && key === 'default_path') {
+      defaultPath = val.replace(/\\/g, '/');
+    } else if (currentSection === 'global') {
+      globalOps[key] = val;
+    } else if (currentSection === 'master') {
+      masterOps[key] = val;
+    } else if (currentSection === 'group') {
+      groupOps[key] = val;
+    } else if (currentSection === 'region' && currentRegion) {
+      currentRegion[key] = val;
+    }
+    i = k;
   }
 
   const bufferCache = new Map<File, { promise: Promise<AudioBuffer | null>; bytes: number }>();
@@ -1086,9 +1192,12 @@ export async function parseSfzFile(
   };
   const zones: SampleZoneSpec[] = [];
 
-  for (let i = 0; i < regionList.length; i++) {
-    const r = regionList[i];
-    if (!r.sample) continue;
+  for (let idx = 0; idx < regionList.length; idx++) {
+    const r = regionList[idx];
+    if (!r.sample || r.sample.startsWith('*')) continue;
+    // Skip key-off release noise triggers during attack playback (matches Bank::findZones)
+    if ((r.trigger ?? '').toLowerCase() === 'release') continue;
+
     const normSample = `${defaultPath}${r.sample}`.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
     const baseName = normSample.split('/').pop() ?? normSample;
     const sampleFile =
@@ -1098,25 +1207,31 @@ export async function parseSfzFile(
     if (!sampleFile) continue;
 
     const keyVal = r.key ? parseSfzNote(r.key, 60) : undefined;
-    const loKey = r.lokey ? parseSfzNote(r.lokey, 0) : keyVal ?? 0;
-    const hiKey = r.hikey ? parseSfzNote(r.hikey, 127) : keyVal ?? 127;
+    let loKey = r.lokey ? parseSfzNote(r.lokey, 0) : keyVal ?? 0;
+    let hiKey = r.hikey ? parseSfzNote(r.hikey, 127) : keyVal ?? 127;
+    if (loKey > hiKey) [loKey, hiKey] = [hiKey, loKey];
     const rootKey = r.pitch_keycenter ? parseSfzNote(r.pitch_keycenter, 60) : keyVal ?? loKey;
-    const loVel = r.lovel ? Math.max(0, Math.min(127, Number(r.lovel) || 0)) : 0;
-    const hiVel = r.hivel ? Math.max(0, Math.min(127, Number(r.hivel) || 127)) : 127;
-    const tuneCents = (Number(r.tune) || 0) + (Number(r.transpose) || 0) * 100;
-    const volDb = Number(r.volume) || 0;
+    let loVel = r.lovel ? Math.max(0, Math.min(127, Math.round(parseFiniteNum(r.lovel, 0)))) : 0;
+    let hiVel = r.hivel ? Math.max(0, Math.min(127, Math.round(parseFiniteNum(r.hivel, 127)))) : 127;
+    if (loVel > hiVel) [loVel, hiVel] = [hiVel, loVel];
+    const tuneCents = parseFiniteNum(r.tune, 0) + parseFiniteNum(r.transpose, 0) * 100;
+    const volDb = parseFiniteNum(r.volume, 0);
     const gain = Math.max(0.05, Math.min(1.5, Math.pow(10, volDb / 20)));
-    const pan = Math.max(-1, Math.min(1, (Number(r.pan) || 0) / 100));
-    const loopRaw = (r.loop_mode ?? 'no_loop').toLowerCase();
+    const pan = Math.max(-1, Math.min(1, parseFiniteNum(r.pan, 0) / 100));
+    const loopRaw = (r.loop_mode ?? r.loopmode ?? 'no_loop').toLowerCase();
     const loopMode: SampleZoneSpec['loopMode'] =
       loopRaw === 'loop_continuous'
         ? 'continuous'
         : loopRaw === 'loop_sustain'
           ? 'sustain'
           : 'none';
+    const loopStartRaw = r.loop_start ?? r.loopstart;
+    const loopEndRaw = r.loop_end ?? r.loopend;
+    const loopStartFrames = loopStartRaw !== undefined ? parseFiniteNum(loopStartRaw, -1) : -1;
+    const loopEndFrames = loopEndRaw !== undefined ? parseFiniteNum(loopEndRaw, -1) : -1;
 
     zones.push({
-      id: `sfz-${i}`,
+      id: `sfz-${idx}`,
       loKey,
       hiKey,
       loVel,
@@ -1126,10 +1241,12 @@ export async function parseSfzFile(
       gain,
       pan,
       loopMode,
-      attackSec: Math.max(0.003, Number(r.ampeg_attack) || 0.004),
-      decaySec: Math.max(0.03, Number(r.ampeg_decay) || 1.5),
-      sustainLevel: Math.max(0.01, Math.min(1, (Number(r.ampeg_sustain ?? 100) || 100) / 100)),
-      releaseSec: Math.max(0.04, Number(r.ampeg_release) || 0.28),
+      loopStartFrames: loopStartFrames >= 0 ? loopStartFrames : undefined,
+      loopEndFrames: loopEndFrames > 0 ? loopEndFrames : undefined,
+      attackSec: Math.max(0.003, parseFiniteNum(r.ampeg_attack, 0.004)),
+      decaySec: Math.max(0.03, parseFiniteNum(r.ampeg_decay, 1.5)),
+      sustainLevel: Math.max(0.001, Math.min(1, parseFiniteNum(r.ampeg_sustain, 100) / 100)),
+      releaseSec: Math.max(0.04, parseFiniteNum(r.ampeg_release, 0.28)),
       loadBuffer: (ctx: BaseAudioContext) => {
         let entry = bufferCache.get(sampleFile);
         if (!entry) {

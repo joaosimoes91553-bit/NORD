@@ -1,0 +1,106 @@
+#pragma once
+
+// WX Stage-IV synth-control reconstruction.
+// LFO waveform/phase/random core translated from VST3 routine 0x180003350.
+// ADSR timing curves are shared with RecoveredAdsr in WXStageRecoveredCore.hpp.
+// This file intentionally does not claim to implement the unknown oscillator voice renderer.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace wxstage::recovered {
+
+class RecoveredLFO {
+public:
+    enum class Shape : uint32_t {
+        triangle = 0,
+        randomSmooth = 1,
+        sawUp = 2,
+        square = 3,
+        sawDown = 4
+    };
+
+    explicit RecoveredLFO(uint32_t seed = 0x12345678u) noexcept : rng_(seed) {}
+
+    void reset(double phase = 0.0, uint32_t seed = 0x12345678u) noexcept {
+        phase_ = wrap01(phase);
+        rng_ = seed;
+        randomTarget_ = randomBipolar();
+        randomCurrent_ = randomTarget_;
+    }
+
+    // phaseDelta is cycles advanced per call. For audio-rate use, pass rateHz/sampleRate.
+    // randomSlewRate is the source's smoothing control; phaseDelta is also used
+    // as the per-call time increment in the random slew branch.
+    float next(Shape shape, double phaseDelta, double randomSlewRate = 1.0) noexcept {
+        if (std::isfinite(phaseDelta) && phaseDelta > 0.0) {
+            const double p = phase_ + phaseDelta;
+            if (p >= 1.0) {
+                phase_ = wrap01(p);
+                // The binary updates this exact 32-bit LCG on phase wrap.
+                rng_ = rng_ * 1664525u + 1013904223u;
+                randomTarget_ = randomFromState(rng_);
+            } else {
+                phase_ = p;
+            }
+        }
+
+        switch (shape) {
+            case Shape::triangle:
+                // 1 - 4*abs(phase - 0.5)
+                return static_cast<float>(1.0 - 4.0 * std::abs(phase_ - 0.5));
+            case Shape::randomSmooth: {
+                // Binary clamps smoothing rate to >= 0.001 and uses a 0.25-second
+                // scale before clamping the interpolation coefficient to [0,1].
+                const double rate = std::max(0.001, std::abs(randomSlewRate));
+                const double amount = std::clamp(std::max(0.0, phaseDelta) * rate / 0.25, 0.0, 1.0);
+                randomCurrent_ += (randomTarget_ - randomCurrent_) * amount;
+                return static_cast<float>(randomCurrent_);
+            }
+            case Shape::sawUp:
+                return static_cast<float>(2.0 * phase_ - 1.0);
+            case Shape::square:
+                return phase_ < 0.5 ? -1.0f : 1.0f;
+            case Shape::sawDown:
+                return static_cast<float>(1.0 - 2.0 * phase_);
+        }
+        return 0.0f;
+    }
+
+    double phase() const noexcept { return phase_; }
+    float randomTarget() const noexcept { return static_cast<float>(randomTarget_); }
+
+private:
+    static double wrap01(double p) noexcept {
+        if (!std::isfinite(p)) return 0.0;
+        p -= std::floor(p);
+        return p < 0.0 ? p + 1.0 : p;
+    }
+    static double randomFromState(uint32_t state) noexcept {
+        // Binary: (state >> 8) * 2^-24 * 2 - 1.
+        return static_cast<double>(state >> 8) * (1.0 / 16777216.0) * 2.0 - 1.0;
+    }
+    double randomBipolar() noexcept {
+        rng_ = rng_ * 1664525u + 1013904223u;
+        return randomFromState(rng_);
+    }
+
+    double phase_ = 0.0;
+    double randomTarget_ = 0.0;
+    double randomCurrent_ = 0.0;
+    uint32_t rng_ = 0x12345678u;
+};
+
+// Source-backed helper for a normalized base plus three bipolar modulation sources.
+// The existence of three sources and output clamping is confirmed in 0x180002FD0;
+// source polarity/depth scaling remains caller-defined pending full argument mapping.
+inline float combineModulation(float base, float source1, float depth1,
+                               float source2, float depth2,
+                               float source3, float depth3,
+                               float minimum = 0.0f, float maximum = 1.0f) noexcept {
+    const float value = base + source1 * depth1 + source2 * depth2 + source3 * depth3;
+    return std::clamp(value, minimum, maximum);
+}
+
+} // namespace wxstage::recovered

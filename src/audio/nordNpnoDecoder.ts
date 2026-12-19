@@ -6,7 +6,6 @@ export const NPNO_OVERLAP = 64;
 export const MAX_ORDER = 4;
 export const NPNO_LADDER_UNITY = 0x00800000;
 export const NPNO_DECAY_PER_UNIT = 0.024;
-export const MAX_SAMPLE_LIBRARY_BYTES = 600 * 1024 * 1024; // 600 MB real
 
 export const NPNO_ANCHOR_MIDI_NOTES = [36, 48, 60, 72, 84] as const;
 
@@ -140,8 +139,10 @@ self.onmessage = function(e) {
         const rawOffset = baseOffset + b * blockBytes;
         if (rawOffset < 0 || rawOffset + 2 > fileBytes.length) break;
         const headerWord = be16(fileBytes, rawOffset);
-        const width = Math.max(1, Math.min(16, headerWord & 0x1f));
-        const order = Math.min(MAX_ORDER, (headerWord >> 5) & 0x7);
+        const headerByte = headerWord & 0xff;
+        const width = headerByte & 0x1f;
+        const order = headerByte >> 5;
+        if (headerByte >= 0xa0 || order === 0 || order > MAX_ORDER || width === 0 || width > 16) break;
         const blockFrames = Math.floor((8 * (blockBytes - 2)) / (width * channels));
         const owned = Math.max(0, blockFrames - NPNO_OVERLAP);
         if (owned <= 0) break;
@@ -170,7 +171,7 @@ self.onmessage = function(e) {
             else if (order === 2) pred = 2 * h[0] - h[1];
             else if (order === 3) pred = 3 * h[0] - 3 * h[1] + h[2];
             else if (order === 4) pred = 4 * h[0] - 6 * h[1] + 4 * h[2] - h[3];
-            const sample = pred + residual;
+            const sample = (pred + residual) | 0;
             h[3] = h[2]; h[2] = h[1]; h[1] = h[0]; h[0] = sample;
             blockBuf[c][f] = sample;
           }
@@ -651,8 +652,10 @@ export function decodeNpnoStroke(
     if (rawOffset < 0 || rawOffset + 2 > fileBytes.length) break;
 
     const headerWord = be16(fileBytes, rawOffset);
-    const width = Math.max(1, Math.min(16, headerWord & 0x1f));
-    const order = Math.min(MAX_ORDER, (headerWord >> 5) & 0x7);
+    const headerByte = headerWord & 0xff;
+    const width = headerByte & 0x1f;
+    const order = headerByte >> 5;
+    if (headerByte >= 0xa0 || order === 0 || order > MAX_ORDER || width === 0 || width > 16) break;
 
     const blockFrames = Math.floor((8 * (blockBytes - 2)) / (width * channels));
     const owned = Math.max(0, blockFrames - NPNO_OVERLAP);
@@ -692,7 +695,7 @@ export function decodeNpnoStroke(
           pred = 4 * h[0] - 6 * h[1] + 4 * h[2] - h[3];
         }
 
-        const sample = pred + residual;
+        const sample = (pred + residual) | 0;
         h[3] = h[2];
         h[2] = h[1];
         h[1] = h[0];

@@ -338,7 +338,23 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                   <p className="text-emerald-300">
                     Placa de áudio USB reconhecida automaticamente:{' '}
                     <strong className="text-white">{audioDiagnostics.androidUsbDeviceName}</strong>{' '}
-                    (roteamento nativo Android <span className="font-mono text-white">USAGE_MEDIA</span> ativo).
+                    {audioDiagnostics.androidDirectUsbActive ? (
+                      <>
+                        · <strong className="text-white">Modo USB Direto ativo</strong>
+                        {audioDiagnostics.androidBufferFrames
+                          ? ` (${audioDiagnostics.androidBufferFrames} samples`
+                          : ''}
+                        {audioDiagnostics.androidUsbLatencyMs
+                          ? ` / ~${audioDiagnostics.androidUsbLatencyMs} ms)`
+                          : audioDiagnostics.androidBufferFrames
+                            ? ')'
+                            : ''}
+                      </>
+                    ) : (
+                      <>
+                        (roteamento nativo Android <span className="font-mono text-white">USAGE_MEDIA</span> ativo).
+                      </>
+                    )}
                   </p>
                 ) : audioDiagnostics.asioDriverName ? (
                   audioDiagnostics.asioStreamingActive ? (
@@ -363,13 +379,13 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                       </p>
                     )}
                     <p className="text-zinc-400">
-                      <strong className="text-zinc-200">Placa USB / ASIO:</strong> no Android (APK), interfaces USB OTG são detectadas automaticamente assim que conectadas. No PC desktop, o <span className="font-mono text-zinc-200">ASIO4ALL</span> é reconhecido automaticamente.
+                      <strong className="text-zinc-200">Placa USB / MIDI OTG:</strong> no Android (APK), interfaces de áudio e controladores MIDI USB são reconhecidos automaticamente ao conectar o cabo OTG, com driver de baixa latência direto. No PC desktop, o <span className="font-mono text-zinc-200">ASIO4ALL</span> é detectado automaticamente.
                     </p>
                   </>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <label className="flex flex-col gap-1">
                   <span className="text-zinc-400">Taxa de Amostragem</span>
                   <select
@@ -385,7 +401,23 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-zinc-400">Buffer / Latência</span>
+                  <span className="text-zinc-400">Tamanho do Buffer</span>
+                  <select
+                    value={audioSettings.bufferSize ?? 0}
+                    onChange={(e) => onUpdateAudioSettings({ bufferSize: Number(e.target.value) })}
+                    className="h-8 px-2.5 bg-[#161820] border border-[#2F3340] rounded text-zinc-100 font-mono"
+                  >
+                    <option value={0}>Auto (Baixa Latência)</option>
+                    <option value={64}>64 samples (~1.3 ms)</option>
+                    <option value={128}>128 samples (~2.7 ms)</option>
+                    <option value={256}>256 samples (~5.3 ms)</option>
+                    <option value={512}>512 samples (~10.7 ms)</option>
+                    <option value={1024}>1024 samples (~21.3 ms)</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1 col-span-2 sm:col-span-1">
+                  <span className="text-zinc-400">Modo de Latência</span>
                   <select
                     value={audioSettings.latencyMode}
                     onChange={(e) =>
@@ -395,11 +427,35 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
                     }
                     className="h-8 px-2.5 bg-[#161820] border border-[#2F3340] rounded text-zinc-100 font-mono"
                   >
-                    <option value="interactive">Interactive (Menor Latência)</option>
+                    <option value="interactive">Interactive (Ultra-Baixa)</option>
                     <option value="balanced">Balanced (Estável)</option>
                     <option value="playback">Playback (Buffer Alto)</option>
                   </select>
                 </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 bg-[#151820] border border-[#252834] rounded px-3 py-2">
+                <div className="space-y-0.5">
+                  <div className="font-mono text-[11px] text-zinc-200 font-semibold">
+                    Driver USB Direto (Baixa Latência)
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Envia o áudio em PCM direto para a placa USB com prioridade máxima, reduzindo a latência no Android.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateAudioSettings({ usbDirectMode: audioSettings.usbDirectMode === false })
+                  }
+                  className={`h-8 px-3 shrink-0 rounded border font-mono text-[11px] font-bold cursor-pointer ${
+                    audioSettings.usbDirectMode !== false
+                      ? 'bg-[#6E171E] border-[#C82934] text-white'
+                      : 'bg-[#161820] border-[#2F3340] text-zinc-400'
+                  }`}
+                >
+                  {audioSettings.usbDirectMode !== false ? 'ATIVO' : 'OFF'}
+                </button>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -547,6 +603,26 @@ export const AudioMidiModal: React.FC<AudioMidiModalProps> = ({
               <span className="text-zinc-100 text-right">
                 {audioDiagnostics.baseLatencyMs} / {audioDiagnostics.outputLatencyMs} ms
               </span>
+              {audioDiagnostics.androidDirectUsbActive ? (
+                <>
+                  <span className="text-zinc-400">Stream USB Direto:</span>
+                  <span className="text-emerald-300 text-right">
+                    {audioDiagnostics.androidBufferFrames ?? 0} smp (~{audioDiagnostics.androidUsbLatencyMs ?? 0} ms)
+                  </span>
+                </>
+              ) : audioDiagnostics.androidLowLatency || audioDiagnostics.androidProAudio ? (
+                <>
+                  <span className="text-zinc-400">Recursos Android:</span>
+                  <span className="text-emerald-300 text-right">
+                    {[
+                      audioDiagnostics.androidProAudio ? 'Pro Audio' : null,
+                      audioDiagnostics.androidLowLatency ? 'Low Latency' : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </>
+              ) : null}
               <span className="text-zinc-400">Canais Máx.:</span>
               <span className="text-zinc-100 text-right">{audioDiagnostics.maxChannelCount} ch</span>
             </div>

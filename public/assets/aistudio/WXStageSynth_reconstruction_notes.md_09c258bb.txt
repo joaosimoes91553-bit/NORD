@@ -1,0 +1,31 @@
+# WX Stage-IV — reconstrução do controle do Synth
+
+## Entrega desta etapa
+
+`WXStageRecoveredSynth.hpp` implementa o núcleo LFO da rotina `0x180003350`:
+
+- acumulador de fase com wrap por subtração de `floor(phase)`;
+- PRNG LCG de 32 bits: `state = state * 1664525 + 1013904223`;
+- conversão pseudoaleatória bipolar: `((state >> 8) / 2^24) * 2 - 1`;
+- cinco seletores observados: triangle, random-smooth, saw-up, square e saw-down;
+- interpolação do random smooth com tempo-base de 0,25 e taxa mínima de 0,001.
+
+Mapeamento de waveform conforme o dispatcher de `0x180003350`:
+
+| índice | saída |
+|---:|---|
+| 0 | triangle: `1 - 4*abs(phase - 0.5)` |
+| 1 | random smooth: interpola o valor atual para o alvo LCG |
+| 2 | saw-up: `2*phase - 1` |
+| 3 | square: `-1` para fase abaixo de 0,5; `+1` no restante |
+| 4 | saw-down: `1 - 2*phase` |
+
+## Limites
+
+A função `combineModulation` é uma interface prática, não uma tradução integral do dispatcher de modulação. O binário confirma a soma de base e três fontes com limitação do resultado, mas a escala/polaridade de todos os argumentos ainda precisa ser confirmada.
+
+Este módulo não contém o oscilador de áudio do Synth. A rotina de LFO fornece modulação; não gera a forma de onda principal da voz. Também não declara recuperados unison, portamento ou o allocator completo.
+
+## Testes
+
+`WXStageRecoveredSynth_tests.cpp` verifica pontos das cinco formas de onda, saída finita do random-smooth e clamp da combinação de modulação. Compilação C++20 com `-O2 -Wall -Wextra -Wpedantic` e execução concluídas com sucesso.

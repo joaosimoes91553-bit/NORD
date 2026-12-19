@@ -1,0 +1,36 @@
+# WX Stage reconstruction — DSP supplement
+
+## Files
+- `WXStageRecoveredDSP.hpp`: allocation-free-in-process stereo DSP modules: drive, compressor, modulated delay (chorus/flanger building block), delay, algorithmic reverb, rotary approximation and FxRack.
+- `WXStageRecoveredDSP_tests.cpp`: standalone smoke test.
+- `WXStageRecoveredCore.hpp`: existing recovered sampler/decoder core (unchanged in this supplement).
+
+## Build / test
+```bash
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic WXStageRecoveredDSP_tests.cpp -o dsp_test
+./dsp_test
+```
+
+## Integration example
+```cpp
+#include "WXStageRecoveredCore.hpp"
+#include "WXStageRecoveredDSP.hpp"
+
+wxstage::ThreeLayerEngine engine;
+wxstage::dsp::FxRack fx;
+
+void prepare(double sampleRate) {
+    engine.prepare(sampleRate);
+    fx.prepare(sampleRate);
+}
+
+// Inside the audio callback, after rendering the sampler:
+for (int i = 0; i < numSamples; ++i) {
+    auto s = fx.process({left[i], right[i]});
+    left[i] = s.l;
+    right[i] = s.r;
+}
+```
+
+## Fidelity boundary
+These effects are functional clean-room approximations, not recovered WX Stage-IV algorithms. The reverse-engineering notes identify effect controls, but do not yet establish the original internal topologies, coefficients, modulation routing, or parameter curves. The existing `ThreeSectionFilter` in `WXStageRecoveredCore.hpp` also remains provisional. Do not describe these DSP modules as exact WX Stage copies.

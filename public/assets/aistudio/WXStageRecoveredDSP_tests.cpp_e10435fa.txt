@@ -1,0 +1,13 @@
+#include "WXStageRecoveredDSP.hpp"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+int main(){
+ using namespace wxstage::dsp;
+ FxRack fx; fx.prepare(48000); fx.drive().set(.2f); fx.compressor().set(.3f);
+ fx.modulation().set(.25f,.3f,8.0f,.15f); fx.delay().set(.22f,.25f,.2f);
+ fx.rotary().set(6.0f,.3f,.2f); fx.reverb().set(.15f,.45f);
+ Stereo y{}; for(int i=0;i<48000;i++){Stereo x{ i==0?0.5f:0.0f,i==0?0.5f:0.0f}; y=fx.process(x); assert(std::isfinite(y.l)&&std::isfinite(y.r));}
+ fx.reset(); Drive d; d.set(.5f); auto z=d.process({.1f,-.1f}); assert(std::isfinite(z.l)&&std::isfinite(z.r));
+ std::cout<<"WXStageRecoveredDSP smoke tests passed\n";
+}

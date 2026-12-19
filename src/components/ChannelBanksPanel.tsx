@@ -433,7 +433,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
           <span className="font-mono text-violet-300">Synth A/B/C</span>) possui pasta, volume e navegação própria direto nos encoders e OLEDs do painel. Somente <span className="font-mono text-amber-300">Organ</span> mantém som nativo.
         </span>
         <span className="font-mono text-[10px] text-zinc-400">
-          Bibliotecas até 600 MB · Áudio PCM: .NPNO (v4/v5/v6) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC | Metadados: .NSMP3/.NSMP4
+          Sem limite de tamanho · Áudio PCM: .NPNO (v4/v5/v6) · .SF2 · .SF3 · .SFZ · .WAV/.OGG/.FLAC | Metadados: .NSMP3/.NSMP4
         </span>
       </div>
 

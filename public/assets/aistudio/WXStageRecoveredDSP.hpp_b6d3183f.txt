@@ -1,0 +1,151 @@
+#pragma once
+
+// Supplemental real-time DSP modules for the independent WX Stage reconstruction.
+// IMPORTANT: these are clean-room utility implementations, NOT claimed to be
+// byte-for-byte or algorithmically identical to the proprietary WX Stage FX.
+// The recovered binary exposes the corresponding controls, but the FX algorithms
+// have not yet been fully identified. No allocations occur in process().
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace wxstage::dsp {
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 2.0f * kPi;
+inline float clamp01(float x) noexcept { return std::clamp(x, 0.0f, 1.0f); }
+inline float dbToGain(float db) noexcept { return std::pow(10.0f, db * 0.05f); }
+
+struct Stereo { float l = 0.0f, r = 0.0f; };
+
+// Soft-clipping drive. Drive is normalized 0..1; output is level-compensated.
+class Drive {
+public:
+    void set(float amount, float output = 1.0f) noexcept {
+        amount_ = clamp01(amount); output_ = std::clamp(output, 0.0f, 2.0f);
+        pregain_ = 1.0f + 18.0f * amount_;
+        norm_ = 1.0f / std::tanh(pregain_);
+    }
+    Stereo process(Stereo x) const noexcept {
+        const float g = pregain_;
+        return {std::tanh(x.l * g) * norm_ * output_,
+                std::tanh(x.r * g) * norm_ * output_};
+    }
+private: float amount_=0, output_=1, pregain_=1, norm_=1;
+};
+
+// Peak compressor with smoothed envelope and soft-knee static curve.
+class Compressor {
+public:
+    void prepare(double sr) noexcept { sr_ = std::max(1.0, sr); update(); reset(); }
+    void set(float amount) noexcept {
+        amount_ = clamp01(amount);
+        thresholdDb_ = -3.0f - 33.0f * amount_;
+        ratio_ = 1.0f + 9.0f * amount_;
+        update();
+    }
+    void reset() noexcept { envL_=envR_=0.0f; gain_=1.0f; }
+    Stereo process(Stereo x) noexcept {
+        const float aL=std::abs(x.l), aR=std::abs(x.r);
+        const float c = (std::max(aL,aR) > env_) ? attackC_ : releaseC_;
+        env_ = c*env_ + (1.0f-c)*std::max(aL,aR);
+        const float db = 20.0f*std::log10(std::max(env_,1.0e-8f));
+        const float over = db - thresholdDb_;
+        const float targetDb = over > 0.0f ? -over*(1.0f-1.0f/ratio_) : 0.0f;
+        const float target = dbToGain(targetDb);
+        gain_ = gainSmooth_*gain_ + (1.0f-gainSmooth_)*target;
+        return {x.l*gain_,x.r*gain_};
+    }
+private:
+    void update() noexcept {
+        attackC_=std::exp(-1.0f/(0.005f*static_cast<float>(sr_)));
+        releaseC_=std::exp(-1.0f/(0.12f*static_cast<float>(sr_)));
+        gainSmooth_=std::exp(-1.0f/(0.015f*static_cast<float>(sr_)));
+    }
+    double sr_=44100; float amount_=0,thresholdDb_=-3,ratio_=1,env_=0,envL_=0,envR_=0,gain_=1;
+    float attackC_=0,releaseC_=0,gainSmooth_=0;
+};
+
+// Stereo tempo-free delay. Capacity is allocated only in prepare().
+class Delay {
+public:
+    void prepare(double sr, float maxSeconds=2.0f) {
+        sr_=std::max(1.0,sr); const size_t n=std::max<size_t>(2,static_cast<size_t>(sr_*maxSeconds)+2);
+        left_.assign(n,0); right_.assign(n,0); write_=0; set(0.25f,0.25f,0.25f);
+    }
+    void set(float timeSeconds,float feedback,float mix) noexcept {
+        if(left_.empty()) return;
+        delaySamples_=std::clamp(timeSeconds*static_cast<float>(sr_),1.0f,static_cast<float>(left_.size()-1));
+        feedback_=std::clamp(feedback,0.0f,0.92f); mix_=clamp01(mix);
+    }
+    void reset() noexcept { std::fill(left_.begin(),left_.end(),0); std::fill(right_.begin(),right_.end(),0); write_=0; }
+    Stereo process(Stereo x) noexcept {
+        if(left_.empty()) return x;
+        float rp=static_cast<float>(write_)-delaySamples_; if(rp<0) rp+=static_cast<float>(left_.size());
+        const size_t i0=static_cast<size_t>(rp), i1=(i0+1)%left_.size(); const float f=rp-static_cast<float>(i0);
+        const float dl=left_[i0]+f*(left_[i1]-left_[i0]);
+        const float dr=right_[i0]+f*(right_[i1]-right_[i0]);
+        left_[write_]=x.l+dr*feedback_; right_[write_]=x.r+dl*feedback_;
+        write_=(write_+1)%left_.size();
+        return {x.l*(1-mix_)+dl*mix_,x.r*(1-mix_)+dr*mix_};
+    }
+private: double sr_=44100; std::vector<float> left_,right_; size_t write_=0; float delaySamples_=11025,feedback_=.25f,mix_=.25f;
+};
+
+// Modulated stereo delay used as a chorus/flanger building block.
+class ModulatedDelay {
+public:
+    void prepare(double sr,float maxMs=40.0f) {
+        sr_=std::max(1.0,sr); const size_t n=std::max<size_t>(8,static_cast<size_t>(sr_*maxMs*.001)+8);
+        l_.assign(n,0);r_.assign(n,0);write_=0;phase_=0;
+    }
+    void set(float rateHz,float depth,float baseMs,float mix) noexcept {
+        rate_=std::clamp(rateHz,.05f,8.0f); depth_=clamp01(depth); baseMs_=std::max(1.0f,baseMs); mix_=clamp01(mix);
+    }
+    void reset() noexcept { std::fill(l_.begin(),l_.end(),0);std::fill(r_.begin(),r_.end(),0);write_=0;phase_=0; }
+    Stereo process(Stereo x) noexcept {
+        if(l_.empty()) return x;
+        const float mod=.5f+.5f*std::sin(phase_); phase_+=kTwoPi*rate_/static_cast<float>(sr_); if(phase_>=kTwoPi) phase_-=kTwoPi;
+        const float ms=baseMs_*(1.0f+depth_*(2.0f*mod-1.0f));
+        const float d=std::clamp(ms*.001f*static_cast<float>(sr_),1.0f,static_cast<float>(l_.size()-2));
+        auto read=[&](const std::vector<float>& b){ float p=static_cast<float>(write_)-d; if(p<0)p+=static_cast<float>(b.size()); size_t a=static_cast<size_t>(p),n=(a+1)%b.size();return b[a]+(p-a)*(b[n]-b[a]);};
+        float dl=read(l_),dr=read(r_); l_[write_]=x.l;r_[write_]=x.r;write_=(write_+1)%l_.size();
+        return {x.l*(1-mix_)+dl*mix_,x.r*(1-mix_)+dr*mix_};
+    }
+private: double sr_=44100;std::vector<float>l_,r_;size_t write_=0;float phase_=0,rate_=.3f,depth_=.5f,baseMs_=12,mix_=.25f;
+};
+
+// Schroeder-style algorithmic reverb (4 combs + 2 allpasses per channel).
+class Reverb {
+    struct Comb { std::vector<float>b;size_t p=0;float damp=0,store=0; void prepare(size_t n){b.assign(n,0);p=0;store=0;} float run(float x,float fb,float d){if(b.empty())return 0;float y=b[p];store=y*(1-d)+store*d;b[p]=x+store*fb;p=(p+1)%b.size();return y;} };
+    struct AP {std::vector<float>b;size_t p=0;void prepare(size_t n){b.assign(n,0);p=0;}float run(float x,float g){if(b.empty())return x;float z=b[p],y=z-x;b[p]=x+z*g;p=(p+1)%b.size();return y;} };
+public:
+    void prepare(double sr){sr_=std::max(1.0,sr);for(int c=0;c<2;c++){for(int j=0;j<4;j++)combs_[c][j].prepare(static_cast<size_t>(sr_*lengths_[j]/44100.0));for(int j=0;j<2;j++)aps_[c][j].prepare(static_cast<size_t>(sr_*apLengths_[j]/44100.0));}set(.3f,.5f);}
+    void set(float mix,float decay)noexcept{mix_=clamp01(mix);decay_=clamp01(decay);}
+    void reset()noexcept{for(auto&c:combs_)for(auto&v:c){std::fill(v.b.begin(),v.b.end(),0);v.p=0;v.store=0;}for(auto&a:aps_)for(auto&v:a){std::fill(v.b.begin(),v.b.end(),0);v.p=0;}}
+    Stereo process(Stereo x)noexcept{float in=(x.l+x.r)*.5f*.25f;float out[2]{};for(int c=0;c<2;c++){float s=0;for(auto&cb:combs_[c])s+=cb.run(in,0.55f+0.4f*decay_,0.18f);s*=.25f;s=aps_[c][0].run(s,.5f);s=aps_[c][1].run(s,.5f);out[c]=s;}return{x.l*(1-mix_)+out[0]*mix_,x.r*(1-mix_)+out[1]*mix_};}
+private:double sr_=44100;float mix_=.3f,decay_=.5f;inline static constexpr int lengths_[4]={1116,1188,1277,1356};inline static constexpr int apLengths_[2]={556,441};std::array<std::array<Comb,4>,2>combs_{};std::array<std::array<AP,2>,2>aps_{};
+};
+
+// Compact rotor/tremolo approximation; not a recovered Leslie cabinet model.
+class Rotary {
+public:
+    void prepare(double sr)noexcept{sr_=std::max(1.0,sr);phase_=0;}
+    void set(float speedHz,float depth,float mix)noexcept{rate_=std::clamp(speedHz,.1f,12.0f);depth_=clamp01(depth);mix_=clamp01(mix);}
+    Stereo process(Stereo x)noexcept{float s=std::sin(phase_);phase_+=kTwoPi*rate_/static_cast<float>(sr_);if(phase_>=kTwoPi)phase_-=kTwoPi;float gl=1-depth_*.5f*(1+s),gr=1-depth_*.5f*(1-s);return{x.l*(1-mix_+mix_*gl),x.r*(1-mix_+mix_*gr)};}
+private:double sr_=44100;float phase_=0,rate_=6,depth_=.5f,mix_=.5f;
+};
+
+// Order is explicit and fixed; individual modules can be bypassed by setting mix/amount to zero.
+class FxRack {
+public:
+    void prepare(double sr){drive_.set(0);comp_.prepare(sr);delay_.prepare(sr);mod_.prepare(sr);reverb_.prepare(sr);rotary_.prepare(sr);}
+    Drive& drive()noexcept{return drive_;} Compressor& compressor()noexcept{return comp_;} Delay& delay()noexcept{return delay_;} ModulatedDelay& modulation()noexcept{return mod_;} Reverb& reverb()noexcept{return reverb_;} Rotary& rotary()noexcept{return rotary_;}
+    Stereo process(Stereo x)noexcept{x=drive_.process(x);x=comp_.process(x);x=mod_.process(x);x=delay_.process(x);x=rotary_.process(x);x=reverb_.process(x);return x;}
+    void reset()noexcept{comp_.reset();delay_.reset();mod_.reset();reverb_.reset();}
+private:Drive drive_;Compressor comp_;ModulatedDelay mod_;Delay delay_;Rotary rotary_;Reverb reverb_;
+};
+} // namespace wxstage::dsp

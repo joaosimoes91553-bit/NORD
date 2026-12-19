@@ -1,0 +1,25 @@
+#include "WXStageRecoveredSynth.hpp"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+using namespace wxstage::recovered;
+int main() {
+    RecoveredLFO lfo(1);
+    lfo.reset(0.0, 1);
+    assert(std::abs(lfo.next(RecoveredLFO::Shape::triangle, 0.0) + 1.0f) < 1e-6f);
+    assert(std::abs(lfo.next(RecoveredLFO::Shape::triangle, 0.25) - 0.0f) < 1e-6f);
+    assert(std::abs(lfo.next(RecoveredLFO::Shape::triangle, 0.25) - 1.0f) < 1e-6f);
+    lfo.reset(0.0, 1);
+    assert(std::abs(lfo.next(RecoveredLFO::Shape::sawUp, 0.0) + 1.0f) < 1e-6f);
+    assert(std::abs(lfo.next(RecoveredLFO::Shape::sawDown, 0.0) - 1.0f) < 1e-6f);
+    assert(lfo.next(RecoveredLFO::Shape::square, 0.0) == -1.0f);
+    lfo.reset(0.5, 1);
+    assert(lfo.next(RecoveredLFO::Shape::square, 0.0) == 1.0f);
+    const float m = combineModulation(0.5f, 1.0f, 0.2f, -1.0f, 0.1f, 0.5f, 0.2f);
+    assert(std::abs(m - 0.7f) < 1e-6f);
+    for (int i=0;i<10000;++i) {
+        const float r = lfo.next(RecoveredLFO::Shape::randomSmooth, 0.0007, 2.0);
+        assert(std::isfinite(r) && r >= -1.00001f && r <= 1.00001f);
+    }
+    std::cout << "WX synth-control tests passed\n";
+}

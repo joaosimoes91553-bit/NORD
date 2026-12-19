@@ -1,0 +1,120 @@
+#pragma once
+
+// Reconstructed directly from WX Stage-IV VST3 routines:
+// 0x18000E610 (peaking EQ), 0x18000E710 (low-pass), 0x18000E7E0 (high-pass).
+// Coefficient equations and normalization are recovered from the x64 instructions.
+// The caller's complete parameter mapping and the host's exact stage routing still
+// require validation against live parameter changes/audio captures.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+
+namespace wxstage::recovered {
+
+struct BiquadCoefficients {
+    double b0{1.0}, b1{0.0}, b2{0.0}, a1{0.0}, a2{0.0};
+};
+
+inline double clampCutoff(double f, double sampleRate) noexcept {
+    const double sr = std::max(1.0, sampleRate);
+    return std::clamp(f, 0.0, 0.45 * sr);
+}
+
+inline BiquadCoefficients lowPass(double frequencyHz, double q,
+                                  double sampleRate) noexcept {
+    const double sr = std::max(1.0, sampleRate);
+    const double w = 2.0 * std::numbers::pi * clampCutoff(frequencyHz, sr) / sr;
+    const double c = std::cos(w), s = std::sin(w);
+    const double alpha = s / (2.0 * std::max(1.0e-12, q));
+    const double inv = 1.0 / (1.0 + alpha);
+    return {0.5 * (1.0 - c) * inv, (1.0 - c) * inv,
+            0.5 * (1.0 - c) * inv, -2.0 * c * inv,
+            (1.0 - alpha) * inv};
+}
+
+inline BiquadCoefficients highPass(double frequencyHz, double q,
+                                   double sampleRate) noexcept {
+    const double sr = std::max(1.0, sampleRate);
+    const double w = 2.0 * std::numbers::pi * clampCutoff(frequencyHz, sr) / sr;
+    const double c = std::cos(w), s = std::sin(w);
+    const double alpha = s / (2.0 * std::max(1.0e-12, q));
+    const double inv = 1.0 / (1.0 + alpha);
+    return {0.5 * (1.0 + c) * inv, -(1.0 + c) * inv,
+            0.5 * (1.0 + c) * inv, -2.0 * c * inv,
+            (1.0 - alpha) * inv};
+}
+
+// Additional coefficient family at 0x18000E8C0: constant-skirt band-pass.
+// This routine is present in the binary; its exact caller/parameter role is not
+// yet tied to the three sections initialized by 0x180061D00.
+inline BiquadCoefficients bandPass(double frequencyHz, double q,
+                                   double sampleRate) noexcept {
+    const double sr = std::max(1.0, sampleRate);
+    const double w = 2.0 * std::numbers::pi * clampCutoff(frequencyHz, sr) / sr;
+    const double c = std::cos(w), s = std::sin(w);
+    const double alpha = s / (2.0 * std::max(1.0e-12, q));
+    const double inv = 1.0 / (1.0 + alpha);
+    return {alpha * inv, 0.0, -alpha * inv,
+            -2.0 * c * inv, (1.0 - alpha) * inv};
+}
+
+// gainDb is the gain argument passed in xmm2 to 0x18000E610.
+// A = 10^(gainDb/40), alpha = sin(w)/(2Q).
+inline BiquadCoefficients peakingEq(double frequencyHz, double q,
+                                    double gainDb,
+                                    double sampleRate) noexcept {
+    const double sr = std::max(1.0, sampleRate);
+    const double w = 2.0 * std::numbers::pi * clampCutoff(frequencyHz, sr) / sr;
+    const double c = std::cos(w), s = std::sin(w);
+    const double A = std::pow(10.0, gainDb / 40.0);
+    const double alpha = s / (2.0 * std::max(1.0e-12, q));
+    const double inv = 1.0 / (1.0 + alpha / A);
+    return {(1.0 + alpha * A) * inv, (-2.0 * c) * inv,
+            (1.0 - alpha * A) * inv, (-2.0 * c) * inv,
+            (1.0 - alpha / A) * inv};
+}
+
+class BiquadDF2T {
+public:
+    void set(const BiquadCoefficients& c) noexcept { c_ = c; }
+    void reset() noexcept { z1_ = z2_ = 0.0; }
+    double process(double x) noexcept {
+        const double y = c_.b0 * x + z1_;
+        z1_ = c_.b1 * x - c_.a1 * y + z2_;
+        z2_ = c_.b2 * x - c_.a2 * y;
+        return y;
+    }
+    const BiquadCoefficients& coefficients() const noexcept { return c_; }
+private:
+    BiquadCoefficients c_{};
+    double z1_{0.0}, z2_{0.0};
+};
+
+// The three coefficient families found at the original call sites.
+// Do not assume this order is the final host routing until runtime is verified.
+class RecoveredFilterStages {
+public:
+    void configure(double lowHz, double lowQ,
+                   double highHz, double highQ,
+                   double peakHz, double peakQ, double peakGainDb,
+                   double sampleRate) noexcept {
+        low_.set(lowPass(lowHz, lowQ, sampleRate));
+        high_.set(highPass(highHz, highQ, sampleRate));
+        peak_.set(peakingEq(peakHz, peakQ, peakGainDb, sampleRate));
+    }
+    void reset() noexcept { low_.reset(); high_.reset(); peak_.reset(); }
+    double process(double x) noexcept {
+        x = low_.process(x);
+        x = high_.process(x);
+        return peak_.process(x);
+    }
+    BiquadDF2T& low() noexcept { return low_; }
+    BiquadDF2T& high() noexcept { return high_; }
+    BiquadDF2T& peak() noexcept { return peak_; }
+private:
+    BiquadDF2T low_, high_, peak_;
+};
+
+} // namespace wxstage::recovered

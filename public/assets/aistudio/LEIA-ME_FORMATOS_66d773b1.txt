@@ -1,0 +1,77 @@
+WX STAGE-IV — GUIA DE ARQUIVOS E FORMATOS
+
+Este pacote contém cópias em texto simples (.txt) dos arquivos de código, testes e documentação da reconstrução. A extensão .txt foi adicionada ao nome original para facilitar a abertura em editores e aplicativos que não reconhecem extensões de código. O conteúdo interno foi preservado; a extensão não converte nem altera a linguagem.
+
+1. ARQUIVOS DE CÓDIGO C++
+
+WXStageRecoveredCore.hpp.txt
+- Nome original: WXStageRecoveredCore.hpp
+- Formato original: header C++ (.hpp), texto UTF-8.
+- Conteúdo: estruturas do sampler, leitor/decodificador de samples, parser parcial de zonas NPNO, envelopes e motor de três camadas.
+- Uso: incluir no projeto C++ com #include. Para compilação, renomeie/remova o sufixo final .txt para voltar a .hpp.
+- Limite: partes do parser/decoder ainda precisam ser validadas com arquivos reais; o filtro nele permanece provisório.
+
+WXStageRecoveredFilter.hpp.txt
+- Formato original: header C++ (.hpp).
+- Conteúdo: rotinas reconstruídas de coeficientes/seções de filtro.
+- Uso: header C++; renomear para .hpp antes de incluir/compilar.
+
+WXStageRecoveredSynth.hpp.txt
+- Formato original: header C++ (.hpp).
+- Conteúdo: núcleo LFO, formas de onda de modulação e combinação básica de fontes.
+- Importante: LFO não é o oscilador principal que gera o áudio do Synth.
+
+WXStageRecoveredDSP.hpp.txt
+- Formato original: header C++ (.hpp).
+- Conteúdo: módulos DSP funcionais de drive, compressor, delay, modulação, reverb, rotary e rack de efeitos.
+- Limite: implementações aproximadas, não algoritmos originais comprovados do WX Stage-IV.
+
+2. ARQUIVOS DE TESTE C++
+
+WXStageRecoveredCore_tests.cpp.txt
+WXStageRecoveredFilter_tests.cpp.txt
+WXStageRecoveredSynth_tests.cpp.txt
+WXStageRecoveredDSP_tests.cpp.txt
+- Formato original: código-fonte C++ (.cpp), texto.
+- Conteúdo: testes independentes/smoke tests dos módulos correspondentes.
+- Uso: renomear de volta para .cpp. Compilar com um compilador C++20. Os testes são executáveis separados, não plugins VST.
+
+3. LISTAGENS DE DESMONTAGEM
+
+asm/WX_Stage_IV_DSP_routines.asm.txt
+asm/WX_Stage_IV_sample_decoder_and_interpolator.asm.txt
+asm/WX_Stage_IV_NPNO_parser.asm.txt
+asm/WX_Stage_IV_NSMP_parser.asm.txt
+asm/WX_Stage_IV_CBIN_dispatch.asm.txt
+- Formato original: listagens Assembly x64 (.asm), texto.
+- Conteúdo: instruções/desmontagem e referências de rotinas observadas no binário.
+- Uso: material de análise; não é código C++ diretamente compilável. Renomear para .asm para abrir em editor/IDE que suporte Assembly.
+
+4. DOCUMENTAÇÃO
+
+WX_Stage_IV_audio_engine_reconstruction_2026-12-19.md.txt
+WXStageSynth_reconstruction_notes.md.txt
+WXStageRecoveredFilter_REPORT.md.txt
+WXStage_DSP_INTEGRATION_NOTES.md.txt
+- Formato original: Markdown (.md), texto com títulos, listas, tabelas e trechos de código.
+- Uso: pode ser aberto como texto simples. Para renderizar Markdown, renomeie para .md.
+
+5. FORMATOS QUE NÃO ESTÃO NESTE PACOTE
+
+- .vst3: formato de plugin VST 3; é um bundle/pacote de plugin, não um arquivo de código-fonte.
+- .exe: executável Windows/PE; não é texto-fonte.
+- .npno, .nsmp, .nsmp3, .nsmp4: formatos de dados de piano/sample Nord. Os parsers listados são material de engenharia reversa; este pacote não inclui uma coleção completa de arquivos de som originais nem garante suporte integral a todas as variantes.
+- .wxpreset e .wxp: formatos de preset/estado associados ao host WX, diferentes dos formatos Nord.
+
+6. COMO RESTAURAR AS EXTENSÕES ORIGINAIS
+
+Exemplo: WXStageRecoveredSynth.hpp.txt -> WXStageRecoveredSynth.hpp
+Exemplo: WXStageRecoveredSynth_tests.cpp.txt -> WXStageRecoveredSynth_tests.cpp
+Exemplo: WX_Stage_IV_DSP_routines.asm.txt -> WX_Stage_IV_DSP_routines.asm
+Exemplo: WXStageSynth_reconstruction_notes.md.txt -> WXStageSynth_reconstruction_notes.md
+
+No Windows, habilite a exibição de extensões de nome de arquivo no Explorador antes de renomear, para não acabar com extensões duplicadas inadvertidamente.
+
+7. ESTADO E FIDELIDADE
+
+Os arquivos são uma base de pesquisa/reconstrução, não um VST completo pronto para instalar. Alguns componentes são reconstruções parciais; os efeitos DSP são aproximações funcionais; o LFO não substitui os osciladores principais; o filtro do Core é provisório. Não trate todos os módulos como cópias exatas do WX Stage-IV.

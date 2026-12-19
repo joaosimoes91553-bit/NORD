@@ -5,6 +5,8 @@ export type VelocityCurve = 'Linear' | 'Soft' | 'Hard' | 'Fixed';
 export interface AudioSettings {
   outputDeviceId: string;
   sampleRate: number; // 0 = auto, 44100, 48000, 96000
+  bufferSize: number; // 0 = auto, 64, 128, 256, 512, 1024 frames
+  usbDirectMode: boolean; // Direct low-latency USB Audio streaming on Android / USB interfaces
   latencyMode: AudioContextLatencyCategory;
   masterTrimDb: number; // -24..+6
   stereoMode: 'Stereo' | 'Mono';
@@ -23,6 +25,8 @@ export interface AudioSettings {
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   outputDeviceId: 'default',
   sampleRate: 0,
+  bufferSize: 0,
+  usbDirectMode: true,
   latencyMode: 'interactive',
   masterTrimDb: 0,
   stereoMode: 'Stereo',
@@ -50,6 +54,12 @@ export interface AudioDiagnostics {
   asioBridgeSource?: string | null;
   asioStreamingActive?: boolean;
   androidUsbDeviceName?: string | null;
+  androidDirectUsbActive?: boolean;
+  androidBufferFrames?: number;
+  androidUsbLatencyMs?: number;
+  androidLowLatency?: boolean;
+  androidProAudio?: boolean;
+  usbAudioActive?: boolean;
 }
 
 export type MidiMessageType = 'cc' | 'note' | 'pb' | 'pc';

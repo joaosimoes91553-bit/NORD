@@ -11,7 +11,6 @@ import {
   parseSoundFontFile,
 } from './sampleFormats';
 import {
-  MAX_SAMPLE_LIBRARY_BYTES,
   deleteNpnoLayerFromIdb,
   loadAllNpnoFromIdb,
   prewarmNpnoAnchorStrokes,
@@ -272,20 +271,6 @@ export class ChannelSampleLibrary {
     });
 
     const warnings: string[] = [];
-    const totalBatchBytes = files.reduce((sum, f) => sum + f.size, 0);
-    if (totalBatchBytes > MAX_SAMPLE_LIBRARY_BYTES) {
-      const mb = (totalBatchBytes / (1024 * 1024)).toFixed(1);
-      const prev = this.getChannelState(layerId);
-      const blockedState: ChannelLibraryState = {
-        ...prev,
-        warnings: [
-          `A seleção soma ${mb} MB; o limite máximo para importação é de 600 MB.`,
-        ],
-      };
-      this.channels.set(layerId, blockedState);
-      this.emit();
-      return blockedState;
-    }
     const parsedPresets: ParsedInstrumentPreset[] = [];
     const hasSfzInBatch = files.some((f) => f.name.toLowerCase().endsWith('.sfz'));
     const ts = Date.now().toString(36);
@@ -296,11 +281,6 @@ export class ChannelSampleLibrary {
       const idPrefix = `${layerId}-${ts}-${i}`;
 
       try {
-        if (file.size > MAX_SAMPLE_LIBRARY_BYTES) {
-          const mb = (file.size / (1024 * 1024)).toFixed(1);
-          warnings.push(`${file.name}: arquivo de ${mb} MB excede o limite máximo de 600 MB.`);
-          continue;
-        }
         if (lower.endsWith('.sf2') || lower.endsWith('.sf3')) {
           const sfPresets = await parseSoundFontFile(file, idPrefix);
           if (sfPresets.length === 0) {

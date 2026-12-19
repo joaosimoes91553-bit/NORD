@@ -1,0 +1,71 @@
+#include "WXStageRecoveredCore.hpp"
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+int main() {
+    // 1) Raw interleaved PCM16 reader.
+    const int16_t raw[] = {16384, -8192, 8192, -4096};
+    wxstage::NordSampleStreamConfig rawConfig;
+    rawConfig.rawPcmBase = reinterpret_cast<const uint8_t*>(raw);
+    rawConfig.channels = 2;
+    rawConfig.totalFrames = 2;
+    rawConfig.rawStartFrame = 0;
+
+    wxstage::NordSampleFrameReader rawReader;
+    assert(rawReader.configure(rawConfig));
+    int32_t frame[2]{};
+    assert(rawReader.nextFrame(frame) && frame[0] == 16384 && frame[1] == -8192);
+    assert(rawReader.nextFrame(frame) && frame[0] == 8192 && frame[1] == -4096);
+    assert(!rawReader.nextFrame(frame));
+
+    std::vector<float> decodedL, decodedR;
+    assert(wxstage::decodeNordSampleToPcm(rawConfig, decodedL, decodedR));
+    assert(decodedL.size() == 2 && decodedR.size() == 2);
+    assert(decodedL[0] == 1.0f && decodedR[0] == -0.5f);
+
+    // 2) Predictive compressed block: order 1, 8-bit signed residuals.
+    // Zero residuals preserve the most recent sample in each channel.
+    std::vector<uint8_t> compressed(512, 0);
+    compressed[0] = 0;
+    compressed[1] = 0x28; // (predictor order 1 << 5) | bit width 8
+
+    wxstage::NordSampleStreamConfig compressedConfig;
+    compressedConfig.compressedBase = compressed.data();
+    compressedConfig.compressedBytes = compressed.size();
+    compressedConfig.channels = 2;
+    compressedConfig.blockWords = 256;
+    compressedConfig.totalFrames = 3;
+    compressedConfig.blockCount = 1;
+    compressedConfig.rawStartFrame = -1;
+    compressedConfig.history[0] = {1234, 0, 0, 0};
+    compressedConfig.history[1] = {-2345, 0, 0, 0};
+
+    wxstage::NordSampleFrameReader compressedReader;
+    assert(compressedReader.configure(compressedConfig));
+    for (int i = 0; i < 3; ++i) {
+        assert(compressedReader.nextFrame(frame));
+        assert(frame[0] == 1234 && frame[1] == -2345);
+    }
+
+    // 3) Three-layer PCM playback smoke test.
+    wxstage::ThreeLayerEngine engine;
+    engine.prepare(48000.0);
+    wxstage::SampleZone zone;
+    zone.keyLow = zone.keyHigh = zone.rootKey = 60;
+    zone.velocityLow = 1;
+    zone.velocityHigh = 127;
+    zone.sourceSampleRate = 48000.0;
+    zone.left.assign(4096, 0.25f);
+    engine.layerA().setZones({zone});
+    engine.layerA().setEnvelope(0.0f, 0.999f, 0.1f);
+    engine.noteOn(60, 127);
+    float left[256]{}, right[256]{};
+    engine.process(left, right, 256);
+    float sum = 0.0f;
+    for (float sample : left) sum += std::abs(sample);
+    assert(sum > 0.1f);
+    engine.noteOff(60);
+    return 0;
+}

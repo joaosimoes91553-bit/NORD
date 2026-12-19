@@ -1997,7 +1997,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           break;
         }
         case 17:
-          onUpdateFx(fxFocusLayer, 'mod1', { rate: Number((0.1 + val * 11.9).toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'mod1', { rate: Number((0.1 + val * 11.9).toFixed(2)), enabled: true });
           showPopup('MOD1 RATE', `${(0.1 + val * 11.9).toFixed(1)} Hz`);
           break;
         case 18:
@@ -2005,7 +2005,7 @@ const NdMatrixPanelInner: React.FC<NdMatrixPanelProps> = ({
           showPopup('MOD1 AMT', `${Math.round(val * 100)}%`);
           break;
         case 19:
-          onUpdateFx(fxFocusLayer, 'mod2', { rate: Number((0.1 + val * 5.9).toFixed(2)) });
+          onUpdateFx(fxFocusLayer, 'mod2', { rate: Number((0.1 + val * 5.9).toFixed(2)), enabled: true });
           showPopup('MOD2 RATE', `${(0.1 + val * 5.9).toFixed(1)} Hz`);
           break;
         case 20:

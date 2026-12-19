@@ -1985,7 +1985,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     min={0}
                     max={1}
                     value={fx.delay.mix}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { mix: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { mix: v, enabled: v > 0.02 })}
                   />
                   <SliderRow
                     label="Time"
@@ -1994,7 +1994,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     max={1200}
                     step={5}
                     value={fx.delay.timeMs}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { timeMs: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { timeMs: v, enabled: true })}
                   />
                   <SliderRow
                     label="Fdbk"
@@ -2002,7 +2002,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     min={0}
                     max={0.85}
                     value={fx.delay.feedback}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { feedback: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'delay', { feedback: v, enabled: true })}
                   />
                 </div>
               </div>
@@ -2025,7 +2025,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     <select
                       value={fx.mod1.type}
                       onChange={(e) =>
-                        onUpdateFx(fxFocusLayer, 'mod1', { type: e.target.value as Mod1Type })
+                        onUpdateFx(fxFocusLayer, 'mod1', { type: e.target.value as Mod1Type, enabled: true })
                       }
                       className="h-5 px-1 bg-[#0C0F15] border border-[#2D3444] rounded text-[9px] font-mono text-zinc-100"
                     >
@@ -2043,7 +2043,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     max={12}
                     step={0.1}
                     value={fx.mod1.rate}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod1', { rate: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod1', { rate: v, enabled: true })}
                   />
                   <SliderRow
                     label="Amt"
@@ -2051,7 +2051,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     min={0}
                     max={1}
                     value={fx.mod1.amount}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod1', { amount: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod1', { amount: v, enabled: v > 0.02 })}
                   />
                 </div>
 
@@ -2071,7 +2071,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     <select
                       value={fx.mod2.type}
                       onChange={(e) =>
-                        onUpdateFx(fxFocusLayer, 'mod2', { type: e.target.value as Mod2Type })
+                        onUpdateFx(fxFocusLayer, 'mod2', { type: e.target.value as Mod2Type, enabled: true })
                       }
                       className="h-5 px-1 bg-[#0C0F15] border border-[#2D3444] rounded text-[9px] font-mono text-zinc-100"
                     >
@@ -2089,7 +2089,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     max={6}
                     step={0.1}
                     value={fx.mod2.rate}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod2', { rate: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod2', { rate: v, enabled: true })}
                   />
                   <SliderRow
                     label="Mix"
@@ -2097,7 +2097,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     min={0}
                     max={1}
                     value={fx.mod2.mix}
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod2', { mix: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'mod2', { mix: v, depth: v, enabled: v > 0.02 })}
                   />
                 </div>
               </div>
@@ -2121,7 +2121,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                   <select
                     value={fx.ampEq.model}
                     onChange={(e) =>
-                      onUpdateFx(fxFocusLayer, 'ampEq', { model: e.target.value as AmpModel })
+                      onUpdateFx(fxFocusLayer, 'ampEq', { model: e.target.value as AmpModel, enabled: true })
                     }
                     className={SELECT_CLS}
                   >
@@ -2140,7 +2140,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     max={1}
                     value={fx.ampEq.drive}
                     accent="amber"
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { drive: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { drive: v, enabled: true })}
                   />
                   <SliderRow
                     label="Bass"
@@ -2150,7 +2150,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     step={0.5}
                     value={fx.ampEq.bass}
                     accent="amber"
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { bass: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { bass: v, enabled: true })}
                   />
                   <SliderRow
                     label="Mid"
@@ -2160,7 +2160,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     step={0.5}
                     value={fx.ampEq.mid}
                     accent="amber"
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { mid: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { mid: v, enabled: true })}
                   />
                   <SliderRow
                     label="Treble"
@@ -2170,7 +2170,7 @@ const LandscapeStageViewInner: React.FC<LandscapeStageViewProps> = ({
                     step={0.5}
                     value={fx.ampEq.treble}
                     accent="amber"
-                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { treble: v })}
+                    onChange={(v) => onUpdateFx(fxFocusLayer, 'ampEq', { treble: v, enabled: true })}
                   />
                 </div>
               </div>
