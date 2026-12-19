@@ -22,4 +22,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.removeListener('native-midi:ports', listener);
     },
   },
+  asioBridge: {
+    ensure: () => ipcRenderer.invoke('asio-bridge:ensure'),
+    onReady: (cb) => {
+      if (typeof cb !== 'function') return () => {};
+      const listener = () => cb();
+      ipcRenderer.on('asio-bridge:ready', listener);
+      return () => ipcRenderer.removeListener('asio-bridge:ready', listener);
+    },
+  },
 });

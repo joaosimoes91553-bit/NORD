@@ -28,11 +28,17 @@ jobs:
         run: npm run build
 
       - name: Install Electron (macOS 11+ Universal), Builder, and CoreMIDI
+        env:
+          npm_config_build_from_source: 'false'
         run: npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
 
       - name: Prepare Universal CoreMIDI prebuilds for macOS (Intel x64 + Apple Silicon arm64)
         run: |
+          set -euo pipefail
           PREBUILDS="node_modules/@julusian/midi/prebuilds"
+          echo "Inspecting @julusian/midi layout..."
+          find node_modules/@julusian/midi -maxdepth 3 -name '*.node' -print || true
+
           if [ -d "$PREBUILDS" ]; then
             find "$PREBUILDS" -maxdepth 1 -mindepth 1 ! -name 'darwin-*' -exec rm -rf {} + || true
             if [ -d "$PREBUILDS/darwin-x64" ] && [ -d "$PREBUILDS/darwin-arm64" ]; then
@@ -40,7 +46,17 @@ jobs:
                 [ -f "$x64node" ] || continue
                 base="$(basename "$x64node")"
                 armnode="$PREBUILDS/darwin-arm64/$base"
-                if [ -f "$armnode" ]; then
+                [ -f "$armnode" ] || continue
+
+                x64_archs="$(lipo -archs "$x64node" 2>/dev/null || echo "")"
+                arm_archs="$(lipo -archs "$armnode" 2>/dev/null || echo "")"
+                echo "Found $base -> x64=[$x64_archs] arm64=[$arm_archs]"
+
+                if echo "$x64_archs" | grep -qw "x86_64" && echo "$x64_archs" | grep -qw "arm64"; then
+                  cp "$x64node" "$armnode"
+                elif echo "$arm_archs" | grep -qw "x86_64" && echo "$arm_archs" | grep -qw "arm64"; then
+                  cp "$armnode" "$x64node"
+                elif [ "$x64_archs" != "$arm_archs" ] && [ -n "$x64_archs" ] && [ -n "$arm_archs" ]; then
                   lipo -create "$x64node" "$armnode" -output "/tmp/$base.universal"
                   cp "/tmp/$base.universal" "$x64node"
                   cp "/tmp/$base.universal" "$armnode"
@@ -48,7 +64,17 @@ jobs:
                 fi
               done
             fi
+
+            # Drop single-arch node-gyp build output when macOS prebuilds are present
+            if ls "$PREBUILDS"/darwin-*/*.node >/dev/null 2>&1; then
+              rm -rf node_modules/@julusian/midi/build
+            fi
           fi
+
+          # Ensure every remaining .node binary is inspected cleanly in CI logs
+          while IFS= read -r nodefile; do
+            echo "Final binary: $nodefile -> $(lipo -archs "$nodefile" 2>/dev/null || echo unknown)"
+          done < <(find node_modules/@julusian/midi -name '*.node' 2>/dev/null || true)
 
       - name: Build macOS Universal .dmg and .zip (Intel + Apple Silicon)
         run: npx electron-builder --config electron-builder.json --mac --universal --publish never

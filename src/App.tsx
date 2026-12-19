@@ -9,11 +9,14 @@ import {
 import { StageAudioEngine } from './audio/StageAudioEngine';
 import {
   discoverNativeAsioDevices,
+  ensureLocalAsioBridge,
   isAsioSinkId,
+  isDesktopOrLocalRuntime,
   makeAsioSinkId,
   openNativeAsioControlPanel,
   pickPreferredAsioDevice,
   selectNativeAsioDevice,
+  subscribeAsioBridgeReady,
   subscribeNativeAsioDeviceChanges,
 } from './audio/asioBridge';
 import {
@@ -587,6 +590,7 @@ export default function App() {
   }, [refreshDiagnostics, syncAndroidDirectUsb]);
 
   useEffect(() => {
+    void ensureLocalAsioBridge();
     void refreshAudioDevices(false);
     refreshDiagnostics();
     const md = navigator.mediaDevices;
@@ -597,16 +601,36 @@ export default function App() {
       md.addEventListener('devicechange', onDeviceChange);
     }
     const unsubNative = subscribeNativeAsioDeviceChanges(onDeviceChange);
+    const unsubAsioReady = subscribeAsioBridgeReady(onDeviceChange);
     const unsubAndroid = subscribeNativeAndroidAudioChanges(() => {
       void refreshAudioDevices(false).then(() => {
         void engineRef.current?.ensureStarted();
       });
     });
+
+    const retryTimers: number[] = [];
+    if (!isAndroidRuntime() && isDesktopOrLocalRuntime()) {
+      for (const delay of [700, 1800, 3500, 6000]) {
+        retryTimers.push(
+          window.setTimeout(() => {
+            if (!asioMetaRef.current.bridgeSource) {
+              void ensureLocalAsioBridge();
+              void refreshAudioDevices(false);
+            }
+          }, delay)
+        );
+      }
+    }
+
     return () => {
+      for (const t of retryTimers) {
+        window.clearTimeout(t);
+      }
       if (md?.removeEventListener) {
         md.removeEventListener('devicechange', onDeviceChange);
       }
       unsubNative();
+      unsubAsioReady();
       unsubAndroid();
     };
   }, [refreshAudioDevices, refreshDiagnostics]);
@@ -1296,36 +1320,62 @@ export default function App() {
       window as Window & { electronAPI?: { midi?: ElectronNativeMidiBridge } }
     ).electronAPI?.midi;
 
+    const nativeRetryTimers: number[] = [];
     if (nativeMidi) {
-      const fetchStatus =
-        midiRefreshToken > 0 ? nativeMidi.refreshPorts() : nativeMidi.getStatus();
-      fetchStatus
-        .then((status) => {
-          if (disposed) return;
-          if (!status?.available) {
-            startWebMidiFallback();
-            return;
-          }
-          setMidiSupported(true);
-          setMidiBackend(status.backend || 'WinMM Nativo');
-          setMidiInputs(status.inputs);
-          setMidiOutputs(status.outputs);
-
-          unsubNativePorts = nativeMidi.onPortsChanged((next) => {
-            if (disposed) return;
-            setMidiInputs(next.inputs);
-            setMidiOutputs(next.outputs);
-          });
-          unsubNativeMsg = nativeMidi.onMessage((payload) => {
-            if (disposed || !payload?.data) return;
-            processMidiMessage(payload.deviceName, payload.data, (bytes, outId) => {
-              nativeMidi.sendOutput(outId, bytes);
-            });
-          });
-        })
-        .catch(() => {
-          startWebMidiFallback();
+      // Subscribe immediately before querying so hot-plug events during startup are never lost
+      let sawNativeInputs = false;
+      unsubNativePorts = nativeMidi.onPortsChanged((next) => {
+        if (disposed || !next?.available) return;
+        sawNativeInputs = next.inputs.length > 0;
+        setMidiSupported(true);
+        setMidiBackend(next.backend || 'WinMM Nativo');
+        setMidiInputs(next.inputs);
+        setMidiOutputs(next.outputs);
+      });
+      unsubNativeMsg = nativeMidi.onMessage((payload) => {
+        if (disposed || !payload?.data) return;
+        processMidiMessage(payload.deviceName, payload.data, (bytes, outId) => {
+          nativeMidi.sendOutput(outId, bytes);
         });
+      });
+
+      const queryPorts = (forceRefresh: boolean) => {
+        const req = forceRefresh ? nativeMidi.refreshPorts() : nativeMidi.getStatus();
+        req
+          .then((status) => {
+            if (disposed) return;
+            if (!status?.available) {
+              unsubNativeMsg?.();
+              unsubNativePorts?.();
+              unsubNativeMsg = null;
+              unsubNativePorts = null;
+              startWebMidiFallback();
+              return;
+            }
+            sawNativeInputs = status.inputs.length > 0;
+            setMidiSupported(true);
+            setMidiBackend(status.backend || 'WinMM Nativo');
+            setMidiInputs(status.inputs);
+            setMidiOutputs(status.outputs);
+          })
+          .catch(() => {
+            if (forceRefresh) {
+              startWebMidiFallback();
+            }
+          });
+      };
+
+      // Always force a fresh WinMM/CoreMIDI scan on mount rather than relying on cached startup status
+      queryPorts(true);
+      for (const delay of [800, 2200, 4500]) {
+        nativeRetryTimers.push(
+          window.setTimeout(() => {
+            if (!disposed && !sawNativeInputs) {
+              queryPorts(true);
+            }
+          }, delay)
+        );
+      }
     } else if (hasNativeAndroidUsbMidi()) {
       void getNativeAndroidMidiStatus(midiRefreshToken > 0)
         .then((status) => {
@@ -1364,6 +1414,9 @@ export default function App() {
 
     return () => {
       disposed = true;
+      for (const t of nativeRetryTimers) {
+        window.clearTimeout(t);
+      }
       unsubNativeMsg?.();
       unsubNativePorts?.();
       if (midiAccess) {

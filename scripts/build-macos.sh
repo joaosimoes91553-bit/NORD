@@ -15,7 +15,7 @@ echo "[2/4] Compilando a interface (Vite)..."
 npm run build
 
 echo "[3/4] Instalando Electron 37, Builder e CoreMIDI nativo (@julusian/midi)..."
-npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
+npm_config_build_from_source=false npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi
 
 PREBUILDS="node_modules/@julusian/midi/prebuilds"
 if [ -d "$PREBUILDS" ]; then
@@ -25,13 +25,24 @@ if [ -d "$PREBUILDS" ]; then
       [ -f "$x64node" ] || continue
       base="$(basename "$x64node")"
       armnode="$PREBUILDS/darwin-arm64/$base"
-      if [ -f "$armnode" ]; then
+      [ -f "$armnode" ] || continue
+
+      x64_archs="$(lipo -archs "$x64node" 2>/dev/null || echo "")"
+      arm_archs="$(lipo -archs "$armnode" 2>/dev/null || echo "")"
+      if echo "$x64_archs" | grep -qw "x86_64" && echo "$x64_archs" | grep -qw "arm64"; then
+        cp "$x64node" "$armnode"
+      elif echo "$arm_archs" | grep -qw "x86_64" && echo "$arm_archs" | grep -qw "arm64"; then
+        cp "$armnode" "$x64node"
+      elif [ "$x64_archs" != "$arm_archs" ] && [ -n "$x64_archs" ] && [ -n "$arm_archs" ]; then
         lipo -create "$x64node" "$armnode" -output "/tmp/$base.universal"
         cp "/tmp/$base.universal" "$x64node"
         cp "/tmp/$base.universal" "$armnode"
         rm -f "/tmp/$base.universal"
       fi
     done
+  fi
+  if ls "$PREBUILDS"/darwin-*/*.node >/dev/null 2>&1; then
+    rm -rf node_modules/@julusian/midi/build
   fi
 fi
 

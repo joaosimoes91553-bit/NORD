@@ -35,6 +35,8 @@ let activeDeviceId = null;
 let portAudioMod = null;
 let activeAudioStream = null;
 let activeSampleRate = 48000;
+let scanInFlight = null;
+let hasCompletedInitialScan = false;
 
 async function tryLoadPortAudio() {
   if (portAudioMod !== null) return portAudioMod || null;
@@ -141,63 +143,125 @@ function expandEnvVars(str) {
   return str.replace(/%([^%]+)%/g, (_, key) => process.env[key] || `%${key}%`);
 }
 
-export async function detectWindowsAsioDrivers() {
+async function queryRegRecursive(keyPath) {
+  if (process.platform !== 'win32') return '';
+  try {
+    const { stdout } = await execFileAsync('reg.exe', ['query', keyPath, '/s'], {
+      windowsHide: true,
+      timeout: 3000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout || '';
+  } catch {
+    return '';
+  }
+}
+
+function parseAsioSubkeysFromRecursive(stdout, root) {
+  const results = [];
+  const rootPrefix = root.toLowerCase() + '\\';
+  let current = null;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.toLowerCase().startsWith('hklm\\')) {
+      if (line.toLowerCase().startsWith(rootPrefix)) {
+        const rest = line.slice(root.length + 1);
+        if (rest && !rest.includes('\\')) {
+          current = { driverName: rest.trim(), clsid: '', description: '' };
+          results.push(current);
+          continue;
+        }
+      }
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+    const clsidMatch = line.match(/^CLSID\s+REG_\w+\s+(.+)$/i);
+    if (clsidMatch) {
+      current.clsid = clsidMatch[1].trim();
+      continue;
+    }
+    const descMatch = line.match(/^Description\s+REG_\w+\s+(.+)$/i);
+    if (descMatch) {
+      current.description = descMatch[1].trim();
+    }
+  }
+  return results;
+}
+
+async function resolveClsidDllPath(clsid) {
+  if (!clsid) return '';
+  const clsidRoots = [
+    `HKCR\\CLSID\\${clsid}\\InprocServer32`,
+    `HKLM\\SOFTWARE\\Classes\\CLSID\\${clsid}\\InprocServer32`,
+    `HKLM\\SOFTWARE\\Classes\\WOW6432Node\\CLSID\\${clsid}\\InprocServer32`,
+  ];
+  const outputs = await Promise.all(clsidRoots.map((cRoot) => queryReg(cRoot)));
+  for (const cOut of outputs) {
+    if (!cOut) continue;
+    const rawDll = parseRegValue(cOut, '(Default)');
+    if (rawDll) {
+      const candidate = expandEnvVars(rawDll.replace(/^"(.*)"$/, '$1'));
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  // Return first non-empty path even if existence check failed
+  for (const cOut of outputs) {
+    if (!cOut) continue;
+    const rawDll = parseRegValue(cOut, '(Default)');
+    if (rawDll) return expandEnvVars(rawDll.replace(/^"(.*)"$/, '$1'));
+  }
+  return '';
+}
+
+async function runWindowsAsioScan() {
   if (process.platform !== 'win32') {
+    hasCompletedInitialScan = true;
     return [];
   }
 
   const byKey = new Map();
+  const rootOutputs = await Promise.all(
+    ASIO_REG_ROOTS.map(async (root) => ({
+      root,
+      stdout: await queryRegRecursive(root),
+    }))
+  );
 
-  for (const root of ASIO_REG_ROOTS) {
-    const listOut = await queryReg(root);
-    if (!listOut) continue;
-    const subkeys = listOut
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.toLowerCase().startsWith(root.toLowerCase() + '\\'));
+  const entries = [];
+  for (const { root, stdout } of rootOutputs) {
+    if (!stdout) continue;
+    entries.push(...parseAsioSubkeysFromRecursive(stdout, root));
+  }
 
-    for (const subkey of subkeys) {
-      const driverName = subkey.slice(root.length + 1).trim();
-      if (!driverName) continue;
+  const resolvedEntries = await Promise.all(
+    entries.map(async (entry) => ({
+      ...entry,
+      dllPath: await resolveClsidDllPath(entry.clsid),
+    }))
+  );
 
-      const propsOut = await queryReg(subkey);
-      const clsid = parseRegValue(propsOut, 'CLSID');
-      const description = parseRegValue(propsOut, 'Description') || driverName;
+  for (const entry of resolvedEntries) {
+    const { driverName, dllPath } = entry;
+    const description = entry.description || driverName;
+    const isAsio4All = /asio4all/i.test(`${driverName} ${description} ${dllPath}`);
+    const verified = dllPath ? fs.existsSync(dllPath) : false;
+    const dedupeKey = driverName.toLowerCase();
+    const prev = byKey.get(dedupeKey);
 
-      let dllPath = '';
-      if (clsid) {
-        const clsidRoots = [
-          `HKCR\\CLSID\\${clsid}\\InprocServer32`,
-          `HKLM\\SOFTWARE\\Classes\\CLSID\\${clsid}\\InprocServer32`,
-          `HKLM\\SOFTWARE\\Classes\\WOW6432Node\\CLSID\\${clsid}\\InprocServer32`,
-        ];
-        for (const cRoot of clsidRoots) {
-          const cOut = await queryReg(cRoot);
-          const rawDll = parseRegValue(cOut, '(Default)');
-          if (rawDll) {
-            dllPath = expandEnvVars(rawDll.replace(/^"(.*)"$/, '$1'));
-            if (fs.existsSync(dllPath)) break;
-          }
-        }
-      }
-
-      const isAsio4All = /asio4all/i.test(`${driverName} ${description} ${dllPath}`);
-      const verified = dllPath ? fs.existsSync(dllPath) : false;
-      const dedupeKey = driverName.toLowerCase();
-      const prev = byKey.get(dedupeKey);
-
-      if (!prev || (!prev.verified && verified)) {
-        byKey.set(dedupeKey, {
-          id: driverName,
-          name: description,
-          description: `${driverName}${dllPath ? ` (${path.basename(dllPath)})` : ''}`,
-          driverType: 'ASIO',
-          isAsio4All,
-          dllPath: dllPath || undefined,
-          verified,
-          source: 'local-bridge',
-        });
-      }
+    if (!prev || (!prev.verified && verified)) {
+      byKey.set(dedupeKey, {
+        id: driverName,
+        name: description,
+        description: `${driverName}${dllPath ? ` (${path.basename(dllPath)})` : ''}`,
+        driverType: 'ASIO',
+        isAsio4All,
+        dllPath: dllPath || undefined,
+        verified,
+        source: 'local-bridge',
+      });
     }
   }
 
@@ -238,7 +302,16 @@ export async function detectWindowsAsioDrivers() {
   }
 
   cachedDevices = list;
+  hasCompletedInitialScan = true;
   return list;
+}
+
+export async function detectWindowsAsioDrivers() {
+  if (scanInFlight) return scanInFlight;
+  scanInFlight = runWindowsAsioScan().finally(() => {
+    scanInFlight = null;
+  });
+  return scanInFlight;
 }
 
 function isAllowedOrigin(origin) {
@@ -468,14 +541,30 @@ wsServer.on('upgrade', (req, socket) => {
   });
 });
 
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.log(`[ASIO Bridge] HTTP already listening on http://${HOST}:${HTTP_PORT}`);
+    process.exit(0);
+  }
+});
+
+wsServer.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    // Another bridge instance already owns the WebSocket port
+  }
+});
+
+// Listen immediately so Electron/browser never hits ECONNREFUSED during cold Windows startup
+server.listen(HTTP_PORT, HOST, () => {
+  console.log(`[ASIO Bridge] HTTP ready on http://${HOST}:${HTTP_PORT}`);
+});
+wsServer.listen(WS_PORT, HOST);
+
 Promise.all([detectWindowsAsioDrivers(), tryLoadPortAudio()]).then(([devices, pa]) => {
-  server.listen(HTTP_PORT, HOST, () => {
-    console.log(
-      `[ASIO Bridge] HTTP http://${HOST}:${HTTP_PORT} (${devices.length} driver(s) found, PCM streaming: ${pa ? 'ENABLED via naudiodon' : 'registry-only, speakers remain on WebAudio WASAPI'})`
-    );
-    for (const d of devices) {
-      console.log(`  - ${d.name}${d.isAsio4All ? ' [ASIO4ALL]' : ''}${d.dllPath ? ` -> ${d.dllPath}` : ''}`);
-    }
-  });
-  wsServer.listen(WS_PORT, HOST);
+  console.log(
+    `[ASIO Bridge] Scan complete (${devices.length} driver(s) found, PCM streaming: ${pa ? 'ENABLED via naudiodon' : 'registry-only, speakers remain on WebAudio WASAPI'}, initial=${hasCompletedInitialScan})`
+  );
+  for (const d of devices) {
+    console.log(`  - ${d.name}${d.isAsio4All ? ' [ASIO4ALL]' : ''}${d.dllPath ? ` -> ${d.dllPath}` : ''}`);
+  }
 });

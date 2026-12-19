@@ -5,7 +5,9 @@
  * Runs in the Electron main process, completely bypassing Chromium's Web MIDI layer.
  */
 
-const POLL_INTERVAL_MS = 2500;
+const STARTUP_POLL_INTERVAL_MS = 1000;
+const STEADY_POLL_INTERVAL_MS = 2000;
+const STARTUP_FAST_WINDOW_MS = 15000;
 
 function loadMidiLib() {
   try {
@@ -136,6 +138,25 @@ function createNativeMidiService({ onMessage, onPortsChanged }) {
     return true;
   }
 
+  function resetProbes() {
+    if (probeIn) {
+      try {
+        probeIn.closePort();
+      } catch {
+        // Ignore
+      }
+      probeIn = null;
+    }
+    if (probeOut) {
+      try {
+        probeOut.closePort();
+      } catch {
+        // Ignore
+      }
+      probeOut = null;
+    }
+  }
+
   function refreshPorts(forceEmit = false) {
     if (disposed) {
       return { available: false, backend, inputs: [], outputs: [] };
@@ -147,24 +168,32 @@ function createNativeMidiService({ onMessage, onPortsChanged }) {
       const changed =
         !arraysEqual(nextInputs, currentInputNames) ||
         !arraysEqual(nextOutputs, currentOutputNames);
+      const hasUnopenedInput = nextInputs.some((name, idx) => {
+        const entry = openInputs.get(name);
+        return !entry || entry.portIndex !== idx;
+      });
 
       currentInputNames = nextInputs;
       currentOutputNames = nextOutputs;
 
-      if (changed || forceEmit) {
+      if (changed || hasUnopenedInput || forceEmit) {
+        const prevOpenedCount = openInputs.size;
         openAllInputs(nextInputs);
         if (openOutput && !nextOutputs.includes(openOutput.name)) {
           closeOutput();
         }
-        onPortsChanged({
-          available: true,
-          backend,
-          inputs: nextInputs,
-          outputs: nextOutputs,
-        });
+        if (changed || openInputs.size !== prevOpenedCount || forceEmit) {
+          onPortsChanged({
+            available: true,
+            backend,
+            inputs: nextInputs,
+            outputs: nextOutputs,
+          });
+        }
       }
     } catch {
-      // Keep previous list on transient WinMM query failure
+      // Transient WinMM/CoreMIDI enumeration error — reset probe handles so next poll succeeds
+      resetProbes();
     }
 
     return {
@@ -202,7 +231,7 @@ function createNativeMidiService({ onMessage, onPortsChanged }) {
     if (disposed) return;
     disposed = true;
     if (pollTimer) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
     for (const entry of openInputs.values()) {
@@ -228,11 +257,21 @@ function createNativeMidiService({ onMessage, onPortsChanged }) {
     }
   }
 
-  // Initial scan + hot-plug watch
+  // Initial scan + fast startup hot-plug watch (so controllers plugged before launch bind immediately)
+  const startedAt = Date.now();
   refreshPorts(false);
-  pollTimer = setInterval(() => {
-    refreshPorts(false);
-  }, POLL_INTERVAL_MS);
+  const scheduleNextPoll = () => {
+    if (disposed) return;
+    const delay =
+      Date.now() - startedAt < STARTUP_FAST_WINDOW_MS
+        ? STARTUP_POLL_INTERVAL_MS
+        : STEADY_POLL_INTERVAL_MS;
+    pollTimer = setTimeout(() => {
+      refreshPorts(false);
+      scheduleNextPoll();
+    }, delay);
+  };
+  scheduleNextPoll();
 
   return {
     available: true,

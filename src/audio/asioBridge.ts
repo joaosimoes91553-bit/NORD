@@ -51,6 +51,10 @@ interface DesktopWindow extends Window {
   ndNativeAudio?: NdNativeAudioHost;
   electronAPI?: NdNativeAudioHost & {
     audio?: NdNativeAudioHost;
+    asioBridge?: {
+      ensure?: () => Promise<{ started?: boolean; ready?: boolean }>;
+      onReady?: (cb: () => void) => () => void;
+    };
   };
   __TAURI__?: TauriGlobal;
   __TAURI_INTERNALS__?: {
@@ -201,7 +205,7 @@ export function pickPreferredAsioDevice(devices: NativeAsioDevice[]): NativeAsio
 async function fetchLocalBridgeJson<T>(path: string, init?: RequestInit): Promise<T | null> {
   if (typeof fetch !== 'function') return null;
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 400) : null;
+  const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 2500) : null;
   try {
     const res = await fetch(`${LOCAL_BRIDGE_HTTP}${path}`, {
       ...init,
@@ -378,6 +382,26 @@ export async function openNativeAsioControlPanel(deviceId: string): Promise<bool
   }
 
   return false;
+}
+
+export async function ensureLocalAsioBridge(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  const w = window as DesktopWindow;
+  if (!w.electronAPI?.asioBridge?.ensure) return;
+  try {
+    await w.electronAPI.asioBridge.ensure();
+  } catch {
+    // Ignore IPC errors outside desktop Electron runtime
+  }
+}
+
+export function subscribeAsioBridgeReady(cb: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const w = window as DesktopWindow;
+  const unsub = w.electronAPI?.asioBridge?.onReady?.(cb);
+  return () => {
+    if (typeof unsub === 'function') unsub();
+  };
 }
 
 export function subscribeNativeAsioDeviceChanges(cb: () => void): () => void {

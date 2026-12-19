@@ -14,6 +14,15 @@ exports.default = async function macAdhocSign(context) {
     return;
   }
 
+  const outDirName = path.basename(context.appOutDir || '');
+  if (
+    outDirName.includes('-temp') ||
+    outDirName.includes('universal-x64') ||
+    outDirName.includes('universal-arm64')
+  ) {
+    return;
+  }
+
   const productFilename = context.packager?.appInfo?.productFilename || 'EN Stage IV';
   const appPath = path.join(context.appOutDir, `${productFilename}.app`);
   if (!fs.existsSync(appPath)) {
@@ -38,7 +47,7 @@ exports.default = async function macAdhocSign(context) {
     // xattr cleanup is best-effort
   }
 
-  execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], {
+  execFileSync('codesign', ['--force', '--deep', '--sign', '-', '--timestamp=none', appPath], {
     stdio: 'inherit',
   });
 };

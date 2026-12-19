@@ -67,24 +67,52 @@ function resolveAsioBridgePath() {
   return path.resolve(__dirname, '..', 'scripts', 'asio-bridge.mjs');
 }
 
+let asioBridgeReady = false;
+
 function startAsioBridge() {
-  if (process.platform !== 'win32' || asioBridgeProc) return;
+  if (process.platform !== 'win32') return;
+  if (asioBridgeProc) {
+    if (asioBridgeReady && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('asio-bridge:ready');
+    }
+    return;
+  }
   const scriptPath = resolveAsioBridgePath();
   if (!fs.existsSync(scriptPath)) return;
 
   try {
+    asioBridgeReady = false;
     asioBridgeProc = spawn(process.execPath, [scriptPath], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    const notifyReady = () => {
+      if (asioBridgeReady) return;
+      asioBridgeReady = true;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('asio-bridge:ready');
+      }
+    };
+    asioBridgeProc.stdout?.on('data', (chunk) => {
+      const text = String(chunk || '');
+      if (text.includes('[ASIO Bridge] HTTP') || text.includes('[ASIO Bridge] Scan complete')) {
+        notifyReady();
+      }
+    });
+    asioBridgeProc.stderr?.on('data', () => {
+      // Drain stderr so child process pipe never blocks on Windows
+    });
     asioBridgeProc.on('error', () => {
+      asioBridgeReady = false;
       asioBridgeProc = null;
     });
     asioBridgeProc.on('exit', () => {
+      asioBridgeReady = false;
       asioBridgeProc = null;
     });
   } catch {
+    asioBridgeReady = false;
     asioBridgeProc = null;
   }
 }
@@ -184,6 +212,13 @@ function createWindow() {
     mainWindow?.show();
   });
 
+  mainWindow.webContents.on('did-finish-load', () => {
+    nativeMidiService?.refreshPorts();
+    if (asioBridgeReady && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('asio-bridge:ready');
+    }
+  });
+
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith(APP_ORIGIN)) {
@@ -264,6 +299,11 @@ if (!gotSingleInstanceLock) {
     ipcMain.on('native-midi:send', (_event, payload) => {
       if (!nativeMidiService || !payload) return;
       nativeMidiService.sendOutput(payload.portName, payload.bytes);
+    });
+
+    ipcMain.handle('asio-bridge:ensure', () => {
+      startAsioBridge();
+      return { started: Boolean(asioBridgeProc), ready: asioBridgeReady };
     });
 
     createWindow();

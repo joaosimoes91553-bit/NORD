@@ -55,6 +55,7 @@
     "icon": "electron/icon.png",
     "minimumSystemVersion": "11.0.0",
     "identity": null,
+    "hardenedRuntime": false,
     "gatekeeperAssess": false,
     "target": [
       {
