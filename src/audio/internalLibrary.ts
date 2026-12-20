@@ -302,6 +302,7 @@ export function isElectronLibraryRuntime(): boolean {
 export function cleanInstrumentDisplayName(fileName: string): string {
   return fileName
     .replace(/\.(npno|nsmp4|nsmp3|nsmp|ns4p|ns4|sf2|sf3|sfz|wav|ogg|flac|mp3|aif|aiff)$/i, '')
+    .replace(/_(\d+)_(\d+)$/, ' $1.$2') // versão no fim: "..._6_2" -> "... 6.2"
     .replace(/[_]+/g, ' ')
     .replace(/\s+(Sml|Med|Lrg|XL|V\d+(\.\d+)?)\b/gi, '')
     .replace(/\s{2,}/g, ' ')

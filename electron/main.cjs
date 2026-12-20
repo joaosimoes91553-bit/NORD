@@ -347,7 +347,10 @@ if (!gotSingleInstanceLock) {
     };
 
     const getUserLibraryDir = () => path.join(app.getPath('userData'), 'library');
-    const getFactoryLibraryDir = () => path.join(app.getPath('userData'), 'FactoryLibrary');
+    // Mesmo caminho que o instalador (build/installer.nsh) usa: %APPDATA%\EN Stage IV\FactoryLibrary.
+    // Fixo de propósito: não depende do nome que o Electron escolher para a pasta userData.
+    const getFactoryLibraryDir = () =>
+      path.join(app.getPath('appData'), 'EN Stage IV', 'FactoryLibrary');
 
     const ensureFolderTree = (rootDir) => {
       try {
@@ -394,6 +397,12 @@ if (!gotSingleInstanceLock) {
       return unique;
     };
 
+    // true só para a cópia embutida no pacote instalado (resources/library).
+    const isPackagedResourcesLibrary = (dir) =>
+      Boolean(app.isPackaged) &&
+      process.platform !== 'darwin' &&
+      path.resolve(dir) === path.resolve(process.resourcesPath || '', 'library');
+
     let factorySyncPromise = null;
     const syncFactoryLibraryToPluginDir = () => {
       if (factorySyncPromise) return factorySyncPromise;
@@ -432,6 +441,16 @@ if (!gotSingleInstanceLock) {
                   }
                   if (needsCopy) {
                     await fs.promises.copyFile(full, destFile);
+                  }
+                  // Destino conferido (mesmo tamanho): remove a cópia de dentro da pasta de
+                  // instalação para a biblioteca não ocupar o dobro do disco.
+                  if (isPackagedResourcesLibrary(srcRoot)) {
+                    try {
+                      const check = await fs.promises.stat(destFile);
+                      if (check.size === st.size) await fs.promises.unlink(full);
+                    } catch {
+                      // mantém o original se não der para confirmar
+                    }
                   }
                 } catch {
                   // Ignore single-file copy failures

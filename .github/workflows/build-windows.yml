@@ -22,7 +22,29 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
+      # Packs de Factory Content ficam numa release (limite do git: 100 MB por arquivo).
+      # Cada pack é um .zip com a estrutura PIANO/Upright/*.npno, PIANO/Grand/*.npno, ...
+      # Sem a release o build segue normalmente, só sem os packs extras.
+      - name: Download Factory Content packs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path _packs, factory-content | Out-Null
+          gh release download factory-content --repo "${{ github.repository }}" --pattern "*.zip" --dir _packs
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Release 'factory-content' não encontrada: compilando sem packs extras."
+            $global:LASTEXITCODE = 0
+            exit 0
+          }
+          Get-ChildItem _packs -Filter *.zip | ForEach-Object {
+            Write-Host "Extraindo $($_.Name)"
+            7z x -y "-ofactory-content" $_.FullName | Out-Null
+          }
+
       - name: Index Factory Library & build web app
+        env:
+          FACTORY_STRICT: '1'
         run: |
           npm run library:index
           npm run build

@@ -24,7 +24,26 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
+      # Packs de Factory Content ficam numa release (limite do git: 100 MB por arquivo).
+      # Sem a release o build segue normalmente, só sem os packs extras.
+      - name: Download Factory Content packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _packs factory-content
+          if ! gh release download factory-content --repo "${{ github.repository }}" --pattern "*.zip" --dir _packs; then
+            echo "::warning::Release 'factory-content' não encontrada: compilando sem packs extras."
+            exit 0
+          fi
+          for z in _packs/*.zip; do
+            [ -f "$z" ] || continue
+            echo "Extraindo $(basename "$z")"
+            unzip -oq "$z" -d factory-content
+          done
+
       - name: Index Factory Library & build web app
+        env:
+          FACTORY_STRICT: '1'
         run: |
           npm run library:index
           npm run build

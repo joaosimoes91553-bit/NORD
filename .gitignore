@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+.env.local
+
+# Factory Content: .npno têm dezenas/centenas de MB (o GitHub recusa arquivos > 100 MB)
+# e licença própria. Ficam fora do git; o CI baixa os packs de uma release (ver
+# .github/workflows/build-windows.yml e build-macos.yml). Para forçar um arquivo pequeno: git add -f
+factory-content/
+_packs/
+public/library/**/*.npno
