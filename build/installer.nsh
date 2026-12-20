@@ -29,6 +29,6 @@
 !macroend
 
 !macro customUnInstall
-  ; Remove extracted Factory Content while preserving user-imported files in library\
+  ; Remove extracted Factory Content while preserving user-imported files in library folder
   RMDir /r "$APPDATA\EN Stage IV\FactoryLibrary"
 !macroend
