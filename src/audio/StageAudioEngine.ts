@@ -34,6 +34,16 @@ import {
   parseAndroidSinkDeviceId,
 } from './androidAudioBridge';
 import { wxClampCutoff } from './wxStageDsp';
+import {
+  VOICE_ENGINE_HEADROOM,
+  buildTanhDriveCurve,
+  computeAmpDriveStaging,
+  computeLayerLevelGain,
+  computeMasterGainLinear,
+  computeUnisonCompensation,
+  computeVelocityGain,
+  shapeVelocity,
+} from './audioDynamics';
 
 interface ActiveVoice {
   note: number;
@@ -52,6 +62,7 @@ const MAX_ACTIVE_VOICES = IS_MOBILE_AUDIO ? 18 : 44;
 const MAX_RELEASING_VOICES = IS_MOBILE_AUDIO ? 8 : 24;
 const MAX_ZONES_PER_NOTE = IS_MOBILE_AUDIO ? 2 : 3;
 const FX_PARAM_TC = 0.008;
+const GAIN_SMOOTH_TC = 0.014;
 const FX_SWITCH_RAMP_SEC = 0.004;
 
 const FADED_NPNO_BUFFERS = new WeakSet<AudioBuffer>();
@@ -363,20 +374,7 @@ function makeDriveCurve(amount: number): Float32Array<ArrayBuffer> {
   const cached = DRIVE_CURVE_CACHE.get(key);
   if (cached) return cached;
 
-  const samples = 1024;
-  const buffer = new ArrayBuffer(samples * 4);
-  const curve = new Float32Array(buffer);
-  const k = (key / 100) * 28;
-  if (k <= 0.01) {
-    for (let i = 0; i < samples; i++) {
-      curve[i] = (i * 2) / samples - 1;
-    }
-  } else {
-    for (let i = 0; i < samples; i++) {
-      const x = (i * 2) / samples - 1;
-      curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
-    }
-  }
+  const curve = buildTanhDriveCurve(key / 100, 1024);
   if (DRIVE_CURVE_CACHE.size > 128) {
     const oldest = DRIVE_CURVE_CACHE.keys().next().value;
     if (oldest !== undefined) DRIVE_CURVE_CACHE.delete(oldest);
@@ -385,31 +383,6 @@ function makeDriveCurve(amount: number): Float32Array<ArrayBuffer> {
   return curve;
 }
 
-let MASTER_TAPE_CURVE: Float32Array<ArrayBuffer> | null = null;
-
-function getMasterTapeCurve(): Float32Array<ArrayBuffer> {
-  if (MASTER_TAPE_CURVE) return MASTER_TAPE_CURVE;
-  const samples = 2048;
-  const buf = new ArrayBuffer(samples * 4);
-  const curve = new Float32Array(buf);
-  // 100% transparent linear up to 0.78 (-2.1 dBFS), soft ceiling at 0.94 (-0.54 dBFS)
-  const knee = 0.78;
-  const ceiling = 0.94;
-  const head = ceiling - knee;
-  for (let i = 0; i < samples; i++) {
-    const x = (i * 2) / (samples - 1) - 1;
-    const ax = Math.abs(x);
-    if (ax <= knee) {
-      curve[i] = x;
-    } else {
-      const sign = x < 0 ? -1 : 1;
-      const excess = (ax - knee) / (1 - knee);
-      curve[i] = sign * (knee + head * Math.tanh(excess * 1.1));
-    }
-  }
-  MASTER_TAPE_CURVE = curve;
-  return curve;
-}
 
 const REVERB_IMPULSE_CACHE = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 
@@ -520,6 +493,7 @@ const ORGAN_WAVE_CACHE = new WeakMap<BaseAudioContext, Map<string, PeriodicWave>
 
 interface LayerFxNodes {
   inputNode: GainNode;
+  setLevel: (level: number) => void;
   update: (fx: FxRackParams, bpm: number, layerEnabled?: boolean, layer?: LayerConfig) => void;
   dispose: () => void;
 }
@@ -535,6 +509,11 @@ function buildLayerFxChain(
 ): LayerFxNodes {
   const inputNode = ctx.createGain();
   inputNode.gain.value = 1.0;
+
+  // Live per-layer channel fader GainNode so moving faders smoothly attenuates held/sustained audio in real time
+  const layerLevelGain = ctx.createGain();
+  layerLevelGain.gain.value = computeLayerLevelGain(initialLayer?.level ?? 0.8);
+  inputNode.connect(layerLevelGain);
 
   // Stage anchors enable TRUE zero-CPU bypass per FX module (no idle feedback loops, biquads, or waveshapers running!)
   const stage1In = ctx.createGain();
@@ -823,7 +802,7 @@ function buildLayerFxChain(
   const wireStage0 = (mode: 'piano' | 'organ' | 'direct') => {
     if (stageConnected.s0 === mode) return;
     try {
-      inputNode.disconnect();
+      layerLevelGain.disconnect();
       pianoVoicingGain.disconnect();
       orgBusTrem.disconnect();
     } catch {
@@ -832,15 +811,15 @@ function buildLayerFxChain(
     stageConnected.s0 = mode;
     if (mode === 'piano') {
       stopOrgBusLfo();
-      inputNode.connect(pianoBodyLow);
+      layerLevelGain.connect(pianoBodyLow);
       pianoVoicingGain.connect(stage1In);
     } else if (mode === 'organ') {
-      inputNode.connect(orgBusDry);
-      inputNode.connect(orgBusDelay);
+      layerLevelGain.connect(orgBusDry);
+      layerLevelGain.connect(orgBusDelay);
       orgBusTrem.connect(stage1In);
     } else {
       stopOrgBusLfo();
-      inputNode.connect(stage1In);
+      layerLevelGain.connect(stage1In);
     }
   };
 
@@ -993,7 +972,17 @@ function buildLayerFxChain(
     }
   };
 
+  const setLevel = (level: number) => {
+    const now = ctx.currentTime;
+    layerLevelGain.gain.setTargetAtTime(computeLayerLevelGain(level), now, GAIN_SMOOTH_TC);
+  };
+
   const update = (fx: FxRackParams, bpm: number, layerEnabled = true, layer?: LayerConfig) => {
+    const now = ctx.currentTime;
+    if (layer?.level !== undefined) {
+      layerLevelGain.gain.setTargetAtTime(computeLayerLevelGain(layer.level), now, GAIN_SMOOTH_TC);
+    }
+
     const masterOn = fx.masterEnabled !== false;
     const active = layerEnabled && masterOn;
     const pnoCfg = layer?.engine === 'piano' ? layer.piano : undefined;
@@ -1026,22 +1015,18 @@ function buildLayerFxChain(
     lastUpdateSig = updateSig;
     wasFxActive = active;
 
-    const now = ctx.currentTime;
-
     // 0. Stage 0: Piano voicing (Piano only), Shared Scanner/Rotary Bus (Organ only), or direct zero-CPU wire!
     if (pnoCfg) {
       wireStage0('piano');
-      const resBoost = (pnoCfg.stringResonance ?? 0.3) * 0.9;
-      const bodyGain = 0.9 + resBoost + (pnoCfg.timbre === 'Soft' ? 0.3 : 0);
+      const bodyGain = pnoCfg.timbre === 'Soft' ? 0.3 : 0;
       const presenceGain =
-        pnoCfg.timbre === 'Bright' ? 2.0 : pnoCfg.timbre === 'Soft' ? -3.2 : 0.8;
+        pnoCfg.timbre === 'Bright' ? 1.2 : pnoCfg.timbre === 'Soft' ? -3.0 : 0;
       const lpFreq =
-        pnoCfg.timbre === 'Soft' ? 3600 : pnoCfg.timbre === 'Bright' ? 18500 : 15500;
-      const dynLift = 1 + (pnoCfg.dynComp ?? 0) * 0.04;
+        pnoCfg.timbre === 'Soft' ? 3600 : pnoCfg.timbre === 'Bright' ? 18500 : 16500;
       pianoBodyLow.gain.setTargetAtTime(bodyGain, now, FX_PARAM_TC);
       pianoPresence.gain.setTargetAtTime(presenceGain, now, FX_PARAM_TC);
       pianoWarmLp.frequency.setTargetAtTime(lpFreq, now, FX_PARAM_TC);
-      pianoVoicingGain.gain.setTargetAtTime(dynLift, now, FX_PARAM_TC);
+      pianoVoicingGain.gain.setTargetAtTime(1.0, now, FX_PARAM_TC);
     } else if (orgCfg) {
       const rotaryActive = orgCfg.rotaryEnabled !== false && orgCfg.rotarySpeed !== 'Stop';
       const vibActive = Boolean(orgCfg.vibratoOn);
@@ -1202,18 +1187,16 @@ function buildLayerFxChain(
       eqMid.frequency.setTargetAtTime(safeMidHz, now, FX_PARAM_TC);
       const m = fx.ampEq.model;
       const isFilterModel = m === 'LP24' || m === 'HP24';
-      const varBoost = fx.ampEq.variation ? 0.18 : 0;
-      const driveBoost = (m === 'Small' ? 0.16 : m === 'Twin' ? 0.08 : m === 'ToRotary' ? 0.12 : 0) + varBoost;
-      const totalDrive = Math.min(1, fx.ampEq.drive + driveBoost);
-      const modelBass = m === 'Twin' ? 3.0 : m === 'Small' ? -1.5 : m === 'ToRotary' ? 2.0 : 0;
-      const modelMid = m === 'Small' ? 3.8 : m === 'JC' ? -1.0 : m === 'ToRotary' ? 2.2 : 0;
-      const modelTreb = m === 'JC' ? 3.2 : m === 'Twin' ? 2.4 : m === 'Small' ? -0.8 : m === 'ToRotary' ? -1.2 : 0;
-      const driveActive = totalDrive > 0.01;
-      shaper.oversample = !IS_MOBILE_AUDIO && driveActive ? '2x' : 'none';
-      shaper.curve = makeDriveCurve(totalDrive);
-      setAmp(shaperBypassGain.gain, driveActive ? 0 : 1);
-      setAmp(shaperWetGain.gain, driveActive ? 2.1 : 0);
-      setAmp(ampMakeup.gain, 1 + totalDrive * 0.2);
+      const driveStg = computeAmpDriveStaging(m, fx.ampEq.drive, Boolean(fx.ampEq.variation));
+      const modelBass = m === 'Twin' ? 1.5 : m === 'Small' ? -1.0 : m === 'ToRotary' ? 1.2 : 0;
+      const modelMid = m === 'Small' ? 2.2 : m === 'JC' ? -0.6 : m === 'ToRotary' ? 1.4 : 0;
+      const modelTreb = m === 'JC' ? 1.6 : m === 'Twin' ? 1.2 : m === 'Small' ? -0.6 : m === 'ToRotary' ? -0.8 : 0;
+      shaper.oversample = !IS_MOBILE_AUDIO && driveStg.driveActive ? '2x' : 'none';
+      shaper.curve = makeDriveCurve(driveStg.totalDrive);
+      setAmp(shaperPreAtten.gain, driveStg.preAtten);
+      setAmp(shaperBypassGain.gain, driveStg.bypassGain);
+      setAmp(shaperWetGain.gain, driveStg.wetGain);
+      setAmp(ampMakeup.gain, driveStg.makeupGain);
       if (isFilterModel) {
         const fType = m === 'HP24' ? 'highpass' : 'lowpass';
         const fFreq = safeMidHz;
@@ -1342,6 +1325,7 @@ function buildLayerFxChain(
 
   return {
     inputNode,
+    setLevel,
     update,
     dispose: () => {
       clearStageTimer('m1');
@@ -1363,6 +1347,7 @@ function buildLayerFxChain(
         disconnectOutput();
         if (convolver) convolver.buffer = null;
         inputNode.disconnect();
+        layerLevelGain.disconnect();
       } catch {
         // Ignore cleanup errors
       }
@@ -1376,6 +1361,8 @@ interface EngineBusGraph {
   analyserRight: AnalyserNode;
   masterBusInput: GainNode;
   tapNode: AudioNode;
+  setMasterLevel: (level: number) => void;
+  setLayerLevel: (layerId: LayerId, level: number) => void;
   updateFx: (program: StageProgram, audioSettings?: AudioSettings) => void;
   dispose: () => void;
 }
@@ -1402,17 +1389,17 @@ function buildFxGraph(
   masterDcBlocker.type = 'highpass';
   masterDcBlocker.frequency.value = 20;
   masterDcBlocker.Q.value = 0.707;
-  const masterTapeShaper = ctx.createWaveShaper();
-  masterTapeShaper.curve = getMasterTapeCurve();
-  masterTapeShaper.oversample = 'none';
-  // On mobile, masterTapeShaper acts as the zero-CPU soft-knee peak guard instead of a SECOND always-on DynamicsCompressorNode!
+  // Clean linear master output node (NO waveshaping saturation on the master bus!)
+  const masterOutNode = ctx.createGain();
+  masterOutNode.gain.value = 1.0;
+  // Transparent emergency-only peak guard (8ms attack avoids low-frequency intermodulation fuzz; bypassed when disabled)
   const safetyLimiter = isMobileGraph ? null : ctx.createDynamicsCompressor();
   if (safetyLimiter) {
-    safetyLimiter.threshold.value = -5.5;
-    safetyLimiter.knee.value = 6.0;
-    safetyLimiter.ratio.value = 20;
-    safetyLimiter.attack.value = 0.001;
-    safetyLimiter.release.value = 0.12;
+    safetyLimiter.threshold.value = -0.5;
+    safetyLimiter.knee.value = 4.0;
+    safetyLimiter.ratio.value = 6;
+    safetyLimiter.attack.value = 0.008;
+    safetyLimiter.release.value = 0.14;
   }
 
   const outSplitter = ctx.createChannelSplitter(2);
@@ -1450,18 +1437,32 @@ function buildFxGraph(
   };
   wireCompressor(false);
 
+  let limiterConnected: boolean | null = null;
+  const wireSafetyLimiter = (on: boolean) => {
+    const wantLimiter = Boolean(on && safetyLimiter);
+    if (limiterConnected === wantLimiter) return;
+    limiterConnected = wantLimiter;
+    try {
+      masterDcBlocker.disconnect();
+      safetyLimiter?.disconnect();
+    } catch {
+      // ignore
+    }
+    if (wantLimiter && safetyLimiter) {
+      masterDcBlocker.connect(safetyLimiter);
+      safetyLimiter.connect(masterOutNode);
+    } else {
+      masterDcBlocker.connect(masterOutNode);
+    }
+  };
+
   masterBusInput.connect(trimGain);
   masterGain.connect(trimGain);
   trimGain.connect(stereoToMono);
   stereoToMono.connect(masterDcBlocker);
-  if (safetyLimiter) {
-    masterDcBlocker.connect(safetyLimiter);
-    safetyLimiter.connect(masterTapeShaper);
-  } else {
-    masterDcBlocker.connect(masterTapeShaper);
-  }
-  masterTapeShaper.connect(destination);
-  masterTapeShaper.connect(outSplitter);
+  wireSafetyLimiter(initialAudioSettings.limiterEnabled);
+  masterOutNode.connect(destination);
+  masterOutNode.connect(outSplitter);
   outSplitter.connect(analyserLeft, 0);
   outSplitter.connect(analyserRight, 1);
 
@@ -1618,20 +1619,25 @@ function buildFxGraph(
       compressor.threshold.setTargetAtTime(p.masterCompThreshold, now, FX_PARAM_TC);
       compressor.ratio.setTargetAtTime(Math.max(1.2, p.masterCompRatio), now, FX_PARAM_TC);
       const makeupDb = Math.min(
-        1.8,
-        Math.max(0.2, (-p.masterCompThreshold - 4) * 0.08 + (p.masterCompRatio - 1) * 0.14)
+        1.2,
+        Math.max(0, (p.masterCompRatio - 1.5) * 0.16)
       );
       compMakeup.gain.setTargetAtTime(Math.pow(10, makeupDb / 20), now, FX_PARAM_TC);
     }
-    masterGain.gain.setTargetAtTime(p.masterLevel * 0.58, now, FX_PARAM_TC);
+    masterGain.gain.setTargetAtTime(computeMasterGainLinear(p.masterLevel), now, GAIN_SMOOTH_TC);
 
     const trimLinear = Math.pow(10, currentSettings.masterTrimDb / 20);
     trimGain.gain.setTargetAtTime(trimLinear, now, FX_PARAM_TC);
     stereoToMono.channelCount = currentSettings.stereoMode === 'Mono' ? 1 : 2;
-    if (safetyLimiter) {
-      safetyLimiter.ratio.setTargetAtTime(currentSettings.limiterEnabled ? 20 : 1, now, FX_PARAM_TC);
-      safetyLimiter.threshold.setTargetAtTime(currentSettings.limiterEnabled ? -5.5 : 0, now, FX_PARAM_TC);
-    }
+    wireSafetyLimiter(currentSettings.limiterEnabled);
+  };
+
+  const setMasterLevel = (level: number) => {
+    masterGain.gain.setTargetAtTime(computeMasterGainLinear(level), ctx.currentTime, GAIN_SMOOTH_TC);
+  };
+
+  const setLayerLevel = (layerId: LayerId, level: number) => {
+    layerChains[layerId]?.setLevel(level);
   };
 
   updateFx(program, initialAudioSettings);
@@ -1641,7 +1647,9 @@ function buildFxGraph(
     analyserLeft,
     analyserRight,
     masterBusInput,
-    tapNode: safetyLimiter ?? masterTapeShaper,
+    tapNode: masterOutNode,
+    setMasterLevel,
+    setLayerLevel,
     updateFx,
     dispose: () => {
       if (sharedRevIdleTimer !== null) {
@@ -1666,7 +1674,7 @@ function buildFxGraph(
         stereoToMono.disconnect();
         masterDcBlocker.disconnect();
         safetyLimiter?.disconnect();
-        masterTapeShaper.disconnect();
+        masterOutNode.disconnect();
       } catch {
         // Ignore
       }
@@ -1729,9 +1737,11 @@ function triggerLayerVoice(
   isRapidGlissando = false,
   isMultiLayer = false
 ): ActiveVoice | null {
-  const polyHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 1) * 0.22);
-  const effectiveGain = layer.level * zoneGain * (0.35 + (velocity / 127) * 0.65) * polyHeadroom;
-  if (effectiveGain <= 0.001) return null;
+  const polyHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 1) * 0.25);
+  const velGain = computeVelocityGain(velocity, layer);
+  // Layer channel fader gain is applied live on layerLevelGain inside buildLayerFxChain (real-time fading on active notes!)
+  const effectiveGain = zoneGain * velGain * polyHeadroom;
+  if (effectiveGain <= 0.0005) return null;
 
   const t0 = Math.max(ctx.currentTime, startTime ?? ctx.currentTime);
   const shiftedMidi = Math.max(12, Math.min(120, midiNote + layer.octave * 12));
@@ -1807,32 +1817,29 @@ function triggerLayerVoice(
         const chosenFineTune =
           fallbackHit && !exactCached?.buffer ? fallbackHit.fineTuneCents : pick.fineTuneCents;
 
-        const pno = layer.piano;
-        const vNorm = Math.max(0.01, Math.min(1, velocity / 127));
-        const velocityGain =
-          pno?.touch === 'Light'
-            ? 0.64 + Math.pow(vNorm, 0.72) * 0.38
-            : pno?.touch === 'Heavy'
-              ? 0.42 + Math.pow(vNorm, 1.1) * 0.62
-              : 0.54 + Math.pow(vNorm, 0.85) * 0.48;
-        // Calibrated studio gain + polyphony headroom prevents clipping on chords & mobile speakers
-        const npnoMakeup = 0.68;
-        const clampedStrokeGain = Math.min(2.2, pick.stroke.gainLinear);
-        const npnoHeadroom = 1 / Math.sqrt(1 + Math.max(0, activeVoiceCount - 1) * 0.22);
+        // Calibrated clean headroom + equal-energy unison compensation keep forte notes/chords 100% undistorted
+        const npnoMakeup = VOICE_ENGINE_HEADROOM.npno;
+        const clampedStrokeGain = Math.min(1.4, pick.stroke.gainLinear);
+        const unisonLvl = layer.piano?.unison ?? 0;
+        const allowUnison =
+          unisonLvl > 0 &&
+          !isRapidGlissando &&
+          (!IS_MOBILE_AUDIO || (!isMultiLayer && activeVoiceCount < 4));
+        const uniComp = computeUnisonCompensation(allowUnison ? unisonLvl : 0);
         const peakGain = Math.max(
           0.0001,
-          velocityGain * layer.level * zoneGain * clampedStrokeGain * npnoMakeup * npnoHeadroom
+          effectiveGain * clampedStrokeGain * npnoMakeup * uniComp.dryScale
         );
         const initRate = Math.pow(2, (shiftedMidi - chosenRootMidi) / 12);
         const hasLoop = pick.stroke.loopLenFrames > 0;
         const loopStartSec = pick.stroke.loopStartFrame / NORD_SAMPLE_RATE;
         const loopEndSec =
           (pick.stroke.loopStartFrame + pick.stroke.loopLenFrames) / NORD_SAMPLE_RATE;
-        const resTailBoost = 1 + (pno?.stringResonance ?? 0.3) * 0.55;
+        const resTailBoost = 1 + (layer.piano?.stringResonance ?? 0.3) * 0.55;
         const npnoReleaseSec =
           IS_MOBILE_AUDIO && isRapidGlissando
             ? 0.14
-            : pno?.softRelease
+            : layer.piano?.softRelease
               ? IS_MOBILE_AUDIO
                 ? 0.52
                 : 0.78
@@ -1888,12 +1895,7 @@ function triggerLayerVoice(
             }
 
             // Studio Piano Unison stereo shimmer (skipped on mobile multi-layer, rapid glissando, or >=4 active voices)
-            const unisonLvl = pno?.unison ?? 0;
-            if (
-              unisonLvl > 0 &&
-              !isRapidGlissando &&
-              (!IS_MOBILE_AUDIO || (!isMultiLayer && activeVoiceCount < 4))
-            ) {
+            if (allowUnison) {
               const uniSrc = ctx.createBufferSource();
               uniSrc.buffer = buffer;
               uniSrc.playbackRate.setValueAtTime(initRate, safeWhen);
@@ -1905,7 +1907,7 @@ function triggerLayerVoice(
                 uniSrc.loopEnd = Math.min(buffer.duration, loopEndSec);
               }
               const uniGain = ctx.createGain();
-              uniGain.gain.value = 0.22 + unisonLvl * 0.08;
+              uniGain.gain.value = uniComp.wetGain / Math.max(0.0001, uniComp.dryScale);
               const uniPan = ctx.createStereoPanner();
               uniPan.pan.value = midiNote % 2 === 0 ? 0.28 : -0.28;
               uniSrc.connect(uniGain);
@@ -2034,8 +2036,8 @@ function triggerLayerVoice(
     const zones = pickMatchingZones(customPreset.zones, shiftedMidi, velocity);
     if (zones.length > 0) {
       const z0 = zones[0];
-      // Match sample/synth loudness with .NPNO piano while polyHeadroom + master limiter prevent clipping
-      const peak = effectiveGain * 0.88;
+      // Clean headroom calibrated with .NPNO piano so forte chords stay completely linear
+      const peak = effectiveGain * VOICE_ENGINE_HEADROOM.sample;
       const att = Math.max(0.003, z0.attackSec);
       const dec = Math.max(0.03, z0.decaySec);
       const sust = Math.max(0.001, peak * z0.sustainLevel);
@@ -2231,7 +2233,7 @@ function triggerLayerVoice(
     osc.setPeriodicWave(wave);
     osc.frequency.setValueAtTime(baseOrganFreq, t0);
 
-    const peak = effectiveGain * 0.24;
+    const peak = effectiveGain * VOICE_ENGINE_HEADROOM.organ;
     voiceGain.gain.setValueAtTime(0.0001, t0);
     voiceGain.gain.linearRampToValueAtTime(peak * (1 + org.keyClick * 0.4), t0 + 0.004);
     voiceGain.gain.exponentialRampToValueAtTime(peak, t0 + 0.025);
@@ -2328,7 +2330,7 @@ function triggerLayerVoice(
                 { type: 'sawtooth', detune: syn.detune ?? 14, ratio: 1, gain: 0.34 },
               ];
 
-    const peak = effectiveGain * 0.56;
+    const peak = effectiveGain * VOICE_ENGINE_HEADROOM.ns4pSynth;
     voiceGain.gain.setValueAtTime(0.0001, t0);
     voiceGain.gain.linearRampToValueAtTime(peak, t0 + att);
     voiceGain.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * sustLvl), t0 + att + dec);
@@ -2415,7 +2417,7 @@ function triggerLayerVoice(
             { type: 'sawtooth', ratio: 3, gain: 0.08, decay: 0.65 },
           ];
 
-    const peak = effectiveGain * 0.72;
+    const peak = effectiveGain * VOICE_ENGINE_HEADROOM.ns4pPiano;
     const bodyDecay = Math.max(0.8, Math.min(8, pno.decay ?? 2.8));
     voiceGain.gain.setValueAtTime(0.0001, t0);
     voiceGain.gain.linearRampToValueAtTime(peak, t0 + 0.004);
@@ -2505,13 +2507,7 @@ function triggerLayerVoice(
   };
 }
 
-function shapeVelocity(vel: number, curve: VelocityCurve): number {
-  const norm = Math.max(0.01, Math.min(1, vel / 127));
-  if (curve === 'Fixed') return 100;
-  if (curve === 'Soft') return Math.round(Math.pow(norm, 0.65) * 127);
-  if (curve === 'Hard') return Math.round(Math.pow(norm, 1.45) * 127);
-  return vel;
-}
+// shapeVelocity is imported from ./audioDynamics
 
 type AudioContextWithSink = AudioContext & {
   setSinkId?: (sinkId: string) => Promise<void>;
@@ -3084,8 +3080,9 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
     osc.frequency.setValueAtTime(554.37, now + 0.18);
     osc.frequency.setValueAtTime(659.25, now + 0.36);
     pan.pan.value = channel === 'left' ? -1 : channel === 'right' ? 1 : 0;
+    const masterScalar = Math.max(0.03, computeMasterGainLinear(this.program.masterLevel));
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.linearRampToValueAtTime(0.24, now + 0.02);
+    g.gain.linearRampToValueAtTime(0.18 * masterScalar, now + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
     osc.connect(g);
     g.connect(pan);
@@ -3099,6 +3096,25 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
     if (this.graph) {
       this.graph.updateFx(program, this.audioSettings);
     }
+  }
+
+  public setMasterLevel(level: number) {
+    this.program = { ...this.program, masterLevel: level };
+    this.graph?.setMasterLevel(level);
+  }
+
+  public setLayerLevel(layerId: LayerId, level: number) {
+    const existing = this.program.layers[layerId];
+    if (existing) {
+      this.program = {
+        ...this.program,
+        layers: {
+          ...this.program.layers,
+          [layerId]: { ...existing, level },
+        },
+      };
+    }
+    this.graph?.setLayerLevel(layerId, level);
   }
 
   public setPitchBend(normalized: number) {
@@ -3449,13 +3465,13 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
       }
     }
 
+    const previewLayer: LayerConfig = { ...layer, enabled: true, level: Math.max(0.35, layer.level) };
     this.graph.layerChains[layerId].update(
       getLayerFx(this.program, layerId),
       this.program.bpm,
       true,
-      this.program.layers[layerId]
+      previewLayer
     );
-    const previewLayer: LayerConfig = { ...layer, enabled: true, level: Math.max(0.35, layer.level) };
     const voice = triggerLayerVoice(
       this.ctx,
       this.graph.layerChains[layerId].inputNode,
@@ -3470,12 +3486,14 @@ registerProcessor('enstage-pcm-tap', EnStagePcmTapProcessor);
       this.sampleLibrary
     );
     if (!voice) {
+      this.graph?.layerChains[layerId].setLevel(this.program.layers[layerId]?.level ?? layer.level);
       return { ok: false, reason: `Nenhuma voz gerada para ${layer.label}.` };
     }
     this.activeVoices.push(voice);
     window.setTimeout(() => {
       voice.stop(false);
       this.activeVoices = this.activeVoices.filter((v) => v !== voice);
+      this.graph?.layerChains[layerId].setLevel(this.program.layers[layerId]?.level ?? layer.level);
     }, 520);
     return { ok: true };
   }

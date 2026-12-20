@@ -107,6 +107,7 @@ const PROGRAMS_STORAGE_KEY = 'nd_stage4_programs_v4';
 const FAVS_CLEARED_KEY = 'nd_stage4_favs_cleared_v1';
 const NATIVE_PROGRAMS_CLEARED_KEY = 'nd_stage4_native_cleared_v1';
 const ORGAN_DEFAULT_OFF_KEY = 'nd_stage4_organ_off_v1';
+const AUDIO_CLEAN_MIGRATED_KEY = 'nd_stage4_audio_clean_v1';
 const AUDIO_SETTINGS_KEY = 'nd_stage4_audio_settings_v1';
 const MIDI_MAP_STORAGE_KEY = 'nd_stage4_midi_map_v1';
 
@@ -129,6 +130,13 @@ export default function App() {
     const needsOrganDefaultOff = (() => {
       try {
         return !localStorage.getItem(ORGAN_DEFAULT_OFF_KEY);
+      } catch {
+        return false;
+      }
+    })();
+    const needsAudioCleanMigration = (() => {
+      try {
+        return !localStorage.getItem(AUDIO_CLEAN_MIGRATED_KEY);
       } catch {
         return false;
       }
@@ -172,12 +180,64 @@ export default function App() {
       changed = true;
     }
 
+    if (needsAudioCleanMigration) {
+      const cleanFxRack = (fx: FxRackParams): FxRackParams => {
+        const hasLegacyTwinDrive =
+          fx.ampEq.enabled &&
+          fx.ampEq.model === 'Twin' &&
+          Math.abs((fx.ampEq.drive ?? 0) - 0.25) < 0.02;
+        if (!hasLegacyTwinDrive) return fx;
+        return {
+          ...fx,
+          ampEq: { ...fx.ampEq, enabled: false, drive: 0 },
+        };
+      };
+
+      baseList = baseList.map((p) => {
+        const hasLegacyComp = p.masterCompRatio >= 2.8 && p.masterCompThreshold <= -18;
+        const nextLayers = { ...p.layers };
+        for (const lid of ALL_LAYER_IDS) {
+          const layer = nextLayers[lid];
+          if (!layer) continue;
+          const nextPiano =
+            layer.piano && layer.piano.dynComp === 2
+              ? { ...layer.piano, dynComp: 0 }
+              : layer.piano;
+          nextLayers[lid] = {
+            ...layer,
+            piano: nextPiano,
+          };
+        }
+        let nextLayerFx = p.layerFx;
+        if (p.layerFx) {
+          const cleaned = { ...p.layerFx };
+          for (const lid of ALL_LAYER_IDS) {
+            if (cleaned[lid]) {
+              cleaned[lid] = cleanFxRack(cleaned[lid]);
+            }
+          }
+          nextLayerFx = cleaned;
+        }
+        return {
+          ...p,
+          masterLevel: p.masterLevel > 0.88 ? 0.78 : p.masterLevel,
+          masterCompRatio: hasLegacyComp ? 1.0 : p.masterCompRatio,
+          masterCompThreshold: hasLegacyComp ? -6 : p.masterCompThreshold,
+          fx: cleanFxRack(p.fx),
+          layerFx: nextLayerFx,
+          layers: nextLayers,
+        };
+      });
+      changed = true;
+    }
+
     if (changed) {
       try {
         localStorage.setItem(PROGRAMS_STORAGE_KEY, JSON.stringify(baseList));
         localStorage.setItem(NATIVE_PROGRAMS_CLEARED_KEY, '1');
         localStorage.setItem(FAVS_CLEARED_KEY, '1');
         localStorage.setItem(ORGAN_DEFAULT_OFF_KEY, '1');
+        localStorage.setItem(AUDIO_CLEAN_MIGRATED_KEY, '1');
       } catch {
         // Ignore storage errors
       }
@@ -1636,6 +1696,9 @@ export default function App() {
   );
 
   const handleUpdateLayer = useCallback((id: LayerId, patch: Partial<LayerConfig>) => {
+    if (patch.level !== undefined) {
+      engineRef.current?.setLayerLevel(id, patch.level);
+    }
     setProgram((prev) => ({
       ...prev,
       layers: {
@@ -2226,6 +2289,7 @@ export default function App() {
   }, []);
 
   const handleChangeMasterLevel = useCallback((masterLevel: number) => {
+    engineRef.current?.setMasterLevel(masterLevel);
     setProgram((p) => ({ ...p, masterLevel }));
   }, []);
 
@@ -2820,9 +2884,7 @@ export default function App() {
                         max={1}
                         step={0.02}
                         value={program.masterLevel}
-                        onChange={(e) =>
-                          setProgram((p) => ({ ...p, masterLevel: Number(e.target.value) }))
-                        }
+                        onChange={(e) => handleChangeMasterLevel(Number(e.target.value))}
                         className="accent-[#D92632]"
                       />
                       <span>{Math.round(program.masterLevel * 100)}%</span>

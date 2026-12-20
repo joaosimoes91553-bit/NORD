@@ -65,7 +65,7 @@
   "portable": {
     "artifactName": "ENStageIV-Windows10+-Portable-${arch}.${ext}"
   },
-  "afterSign": "scripts/mac-adhoc-sign.cjs",
+  "afterPack": "scripts/mac-adhoc-sign.cjs",
   "mac": {
     "category": "public.app-category.music",
     "icon": "electron/icon.png",

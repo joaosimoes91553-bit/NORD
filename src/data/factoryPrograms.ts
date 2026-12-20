@@ -11,7 +11,7 @@ export const DEFAULT_FX: FxRackParams = {
   masterEnabled: true,
   mod1: { enabled: false, type: 'A-Pan', rate: 1.8, amount: 0.45, variation: false },
   mod2: { enabled: false, type: 'Chorus', rate: 0.75, depth: 0.42, mix: 0.28, variation: false },
-  ampEq: { enabled: true, model: 'Twin', drive: 0.14, bass: 1.5, mid: 0, midFreq: 950, treble: 2.0 },
+  ampEq: { enabled: false, model: 'Twin', drive: 0, bass: 0, mid: 0, treble: 0, midFreq: 950 },
   delay: {
     enabled: false,
     sync: true,
@@ -124,7 +124,7 @@ function createBaseLayers(): Record<LayerId, LayerConfig> {
         softRelease: false,
         unison: 0,
         touch: 'Medium',
-        dynComp: 1,
+        dynComp: 0,
       },
     },
     pianoB: {
@@ -149,7 +149,7 @@ function createBaseLayers(): Record<LayerId, LayerConfig> {
         softRelease: true,
         unison: 1,
         touch: 'Medium',
-        dynComp: 1,
+        dynComp: 0,
       },
     },
     synthA: {
@@ -254,22 +254,22 @@ function createBaseLayers(): Record<LayerId, LayerConfig> {
 function createBaseLayerFx(baseFx: FxRackParams): Record<LayerId, FxRackParams> {
   return {
     organA: mergeFx(baseFx, {
-      ampEq: { enabled: true, model: 'Twin', drive: 0.34, bass: 2, mid: 2.5, treble: 1 },
+      ampEq: { enabled: true, model: 'Twin', drive: 0.14, bass: 1.0, mid: 1.0, treble: 0.5 },
       reverb: { enabled: true, type: 'Spring', size: 0.48, damp: 0.42, mix: 0.2 },
     }),
     organB: mergeFx(baseFx, {
-      ampEq: { enabled: true, model: 'Twin', drive: 0.26, bass: 1, mid: 2, treble: 2 },
+      ampEq: { enabled: true, model: 'Twin', drive: 0.1, bass: 0.5, mid: 1.0, treble: 1.0 },
       reverb: { enabled: true, type: 'Stage', size: 0.52, damp: 0.38, mix: 0.22 },
     }),
     pianoA: mergeFx(baseFx, {
       mod2: { enabled: false, type: 'Chorus', rate: 0.6, depth: 0.35, mix: 0.2 },
-      ampEq: { enabled: true, model: 'Twin', drive: 0.06, bass: 1.0, mid: 0, treble: 1.5 },
+      ampEq: { enabled: false, model: 'Twin', drive: 0, bass: 0, mid: 0, treble: 0 },
       reverb: { enabled: true, type: 'Hall', size: 0.72, damp: 0.32, mix: 0.26 },
     }),
     pianoB: mergeFx(baseFx, {
       mod1: { enabled: true, type: 'A-Pan', rate: 2.2, amount: 0.48 },
       mod2: { enabled: true, type: 'Chorus', rate: 0.7, depth: 0.45, mix: 0.32 },
-      ampEq: { enabled: true, model: 'JC', drive: 0.12, bass: 1.5, mid: 0.5, treble: 2.0 },
+      ampEq: { enabled: true, model: 'JC', drive: 0.04, bass: 0.5, mid: 0, treble: 1.0 },
       reverb: { enabled: true, type: 'Stage', size: 0.58, damp: 0.4, mix: 0.24 },
     }),
     synthA: mergeFx(baseFx, {
@@ -302,7 +302,7 @@ function createBaseLayerFx(baseFx: FxRackParams): Record<LayerId, FxRackParams> 
     }),
     synthC: mergeFx(baseFx, {
       mod2: { enabled: false, type: 'Chorus', rate: 0.5, depth: 0.2, mix: 0.1 },
-      ampEq: { enabled: true, model: 'LP24', drive: 0.18, bass: 3, mid: 0, treble: -2 },
+      ampEq: { enabled: true, model: 'LP24', drive: 0.06, bass: 1.5, mid: 0, treble: -1 },
       delay: {
         enabled: false,
         sync: true,
@@ -408,9 +408,9 @@ export function createEmptyProgram(): StageProgram {
     midiRouting: 'OmniSplit',
     splitPoints: [48, 60, 72],
     splitCrossfade: 'Small',
-    masterLevel: 0.85,
-    masterCompThreshold: -14,
-    masterCompRatio: 2.5,
+    masterLevel: 0.78,
+    masterCompThreshold: -12,
+    masterCompRatio: 1.0,
   });
 }
 

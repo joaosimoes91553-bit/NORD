@@ -344,7 +344,7 @@ const LandscapeKeybed = React.memo<KeybedProps>(
         e.stopPropagation();
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
         pointerNoteMapRef.current.set(e.pointerId, midi);
-        onNoteOn(midi, velocity);
+        onNoteOn(midi, Math.round(velocity * 127));
       },
       [onNoteOn, velocity]
     );
@@ -357,7 +357,7 @@ const LandscapeKeybed = React.memo<KeybedProps>(
         if (nextMidi !== null && nextMidi !== prevMidi) {
           if (prevMidi !== undefined) onNoteOff(prevMidi);
           pointerNoteMapRef.current.set(e.pointerId, nextMidi);
-          onNoteOn(nextMidi, velocity);
+          onNoteOn(nextMidi, Math.round(velocity * 127));
         }
       },
       [hitTestNote, onNoteOff, onNoteOn, velocity]

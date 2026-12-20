@@ -109,6 +109,12 @@ jobs:
       - name: Build macOS Universal .dmg and .zip (Intel + Apple Silicon)
         run: npx electron-builder --config electron-builder.json --mac --universal --publish never
 
+      - name: Verify Universal .app code signature
+        run: |
+          APP_BUNDLE="release/mac-universal/EN Stage IV.app"
+          test -d "$APP_BUNDLE"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
       - name: Upload macOS Universal installers
         uses: actions/upload-artifact@v4
         with:

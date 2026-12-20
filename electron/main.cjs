@@ -1,7 +1,7 @@
 'use strict';
 
 const { app, BrowserWindow, protocol, session, Menu, ipcMain, dialog, shell } = require('electron');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createNativeMidiService } = require('./native-midi.cjs');
@@ -36,6 +36,27 @@ const MIME_TYPES = {
 
 // Enable immediate audio playback and stable local storage on a secure custom scheme
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+// Pre-Metal Macs (e.g., 2011 MacBook Pro 8,x with Intel HD Graphics 3000 on OCLP Ventura)
+// crash or render blank windows with Chromium's Metal backend; force software rendering early.
+if (process.platform === 'darwin' && process.arch === 'x64') {
+  try {
+    const hwModel = execFileSync('sysctl', ['-n', 'hw.model'], {
+      encoding: 'utf8',
+      timeout: 500,
+    }).trim();
+    if (
+      /^(MacBookPro[1-8]|MacBookAir[1-4]|Macmini[1-5]|iMac([1-9]|1[0-2])|MacBook[1-7]|MacPro[1-4]),/.test(
+        hwModel
+      )
+    ) {
+      app.disableHardwareAcceleration();
+      app.commandLine.appendSwitch('disable-gpu');
+    }
+  } catch {
+    // Ignore hardware model probe failures
+  }
+}
 
 protocol.registerSchemesAsPrivileged([
   {
