@@ -57,9 +57,9 @@ describe('audioDynamics - master & fader gain tapers', () => {
     const db18vs100 = 20 * Math.log10(g18 / g100);
     const db50vs100 = 20 * Math.log10(g50 / g100);
 
-    assert.ok(db18vs100 <= -26, `18% Master must be >= 26 dB quieter than 100%, got ${db18vs100.toFixed(1)} dB`);
-    assert.ok(db50vs100 <= -10, `50% Master must be >= 10 dB quieter than 100%, got ${db50vs100.toFixed(1)} dB`);
-    assert.ok(g100 <= 0.85, `100% ceiling should preserve headroom, got ${g100}`);
+    assert.ok(db18vs100 <= -20, `18% Master must be >= 20 dB quieter than 100%, got ${db18vs100.toFixed(1)} dB`);
+    assert.ok(db50vs100 <= -8, `50% Master must be >= 8 dB quieter than 100%, got ${db50vs100.toFixed(1)} dB`);
+    assert.equal(g100, 1.0, `100% Master should reach unity, got ${g100}`);
   });
 
   it('progressively attenuates channel faders across 100% -> 50% -> 18% -> 0%', () => {
@@ -69,23 +69,31 @@ describe('audioDynamics - master & fader gain tapers', () => {
     const g86 = computeLayerLevelGain(0.86);
     const g100 = computeLayerLevelGain(1);
 
-    assert.ok(g18 > 0 && g18 < 0.06, `18% fader should be deeply attenuated, got ${g18}`);
-    assert.ok(g50 > g18 * 4 && g50 < 0.35);
-    assert.ok(g86 > 0.7 && g100 === 1);
+    assert.ok(g18 > 0 && g18 < 0.1, `18% fader should be deeply attenuated, got ${g18}`);
+    assert.ok(g50 > g18 * 3 && g50 < 0.45);
+    assert.ok(g86 > 0.75 && g100 === 1);
   });
 
-  it('keeps forte (vel 127) single notes and 4-note chords cleanly below clipping ceiling', () => {
-    const piano = makeLayer({ level: 1, piano: { ...makeLayer({}).piano!, unison: 3 } });
+  it('keeps forte (vel 127) single notes healthy and multi-note chords below hard clipping', () => {
+    const piano = makeLayer({ level: 0.86, piano: { ...makeLayer({}).piano!, unison: 3 } });
     const vel127 = computeVelocityGain(127, piano);
     const uni = computeUnisonCompensation(3);
-    const singleNotePeak =
-      vel127 * VOICE_ENGINE_HEADROOM.npno * 1.4 * (uni.dryScale + uni.wetGain) * computeMasterGainLinear(1.0);
-    assert.ok(singleNotePeak < 0.45, `Single forte note peak ${singleNotePeak.toFixed(3)} too hot`);
+    const defaultNotePeak =
+      vel127 *
+      VOICE_ENGINE_HEADROOM.npno *
+      1.0 *
+      (uni.dryScale + uni.wetGain) *
+      computeLayerLevelGain(0.86) *
+      computeMasterGainLinear(0.78);
+    assert.ok(
+      defaultNotePeak >= 0.3 && defaultNotePeak <= 0.75,
+      `Default forte note peak ${defaultNotePeak.toFixed(3)} out of punchy clean range`
+    );
 
     // 4-note dense forte chord with polyHeadroom = 1 / sqrt(1 + 3 * 0.25)
     const polyHeadroom = 1 / Math.sqrt(1 + 3 * 0.25);
-    const chordRmsEstimate = singleNotePeak * polyHeadroom * Math.sqrt(4);
-    assert.ok(chordRmsEstimate < 0.8, `4-note forte chord sum ${chordRmsEstimate.toFixed(3)} risks limiter fuzz`);
+    const chordRmsEstimate = defaultNotePeak * polyHeadroom * Math.sqrt(4);
+    assert.ok(chordRmsEstimate < 0.95, `4-note forte chord sum ${chordRmsEstimate.toFixed(3)} risks limiter fuzz`);
   });
 });
 

@@ -8,15 +8,15 @@ export function clamp01(v: number): number {
 
 /**
  * Clean linear voice engine headroom multipliers before layer/master buses.
- * Leaves ~12-14 dB headroom above single forte (vel 127) notes so dense chords
- * never hit waveshaping distortion or limiter pumping.
+ * Leaves comfortable headroom above single forte (vel 127) notes so chords stay
+ * undistorted while delivering full, punchy studio output loudness.
  */
 export const VOICE_ENGINE_HEADROOM = {
-  npno: 0.24,
-  sample: 0.26,
-  organ: 0.17,
-  ns4pSynth: 0.22,
-  ns4pPiano: 0.26,
+  npno: 0.62,
+  sample: 0.65,
+  organ: 0.42,
+  ns4pSynth: 0.55,
+  ns4pPiano: 0.65,
 } as const;
 
 export function computeUnisonCompensation(unisonLevel: number): {
@@ -34,23 +34,23 @@ export function computeUnisonCompensation(unisonLevel: number): {
 
 /**
  * Musical audio-taper curve for Master Level (0..1 -> linear gain).
- * Ensures 0% is true silence, 18% is ~-31.7 dB quieter than 100%,
- * and 100% sits cleanly at -1.9 dBFS with full chord headroom.
+ * Ensures 0% is true silence, 18% is ~-23 dB quieter than 100%,
+ * default 78% sits warmly at -3.3 dB, and 100% reaches full unity (0 dBFS ceiling).
  */
 export function computeMasterGainLinear(masterLevel: number): number {
   const safe = clamp01(masterLevel);
   if (safe <= 0.005) return 0;
-  return Math.pow(safe, 2.0) * 0.8;
+  return Math.pow(safe, 1.55);
 }
 
 /**
  * Musical audio-taper fader curve for per-layer channel volume (0..1 -> linear gain).
- * Ensures 0% is true silence, 18% is ~-26.8 dB quieter than 100%, and 100% is unity.
+ * Ensures 0% is true silence, 18% is ~-21.6 dB quieter than 100%, and 100% is unity.
  */
 export function computeLayerLevelGain(level: number): number {
   const safe = clamp01(level);
   if (safe <= 0.005) return 0;
-  return Math.pow(safe, 1.8);
+  return Math.pow(safe, 1.45);
 }
 
 /**

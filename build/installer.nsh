@@ -1,6 +1,6 @@
 ; ---------------------------------------------------------------------------
 ; EN Stage IV - Factory Content NSIS hooks
-; Extracts bundled resources\library (and optional sidecar FactoryLibrary\)
+; Extracts bundled resources\library (and optional sidecar FactoryLibrary)
 ; into %APPDATA%\EN Stage IV\FactoryLibrary, matching electron\main.cjs.
 ; ---------------------------------------------------------------------------
 !macro customInstall
