@@ -69,12 +69,17 @@ import {
 } from './audio/sampleFormats';
 import {
   InternalLibraryEntry,
+  LibraryCategoryId,
   NATIVE_ORGAN_LIBRARY_ENTRIES,
   discoverAutoLibrary,
+  importFilesToInternalLibrary,
   indexFilesFromWebInput,
   linkInternalLibraryFolder,
   matchLibraryEntriesForNs4p,
+  openDesktopLibraryFolder,
+  pickAndImportElectronFiles,
   readInternalLibraryEntryFile,
+  removeImportedLibraryEntry,
 } from './audio/internalLibrary';
 import {
   extractNs4pSampleReferences,
@@ -1854,6 +1859,7 @@ export default function App() {
     setLibraryError(null);
     try {
       const res = await linkInternalLibraryFolder();
+      if (res === 'fallback-input') return 'fallback-input';
       if (!res) return 'cancelled';
       setLibraryEntries(mergeWithNativeOrgans(res.entries));
       setLibraryFolderLabel(res.folderLabel);
@@ -1875,11 +1881,83 @@ export default function App() {
         const res = await indexFilesFromWebInput(files);
         setLibraryEntries(mergeWithNativeOrgans(res.entries));
         setLibraryFolderLabel(res.folderLabel);
-        setParamHint(`BIBLIOTECA · ${res.entries.length} arquivos indexados (${res.folderLabel})`);
+        setParamHint(
+          res.importedCount > 0
+            ? `BIBLIOTECA · ${res.importedCount} timbres salvos na memória do app`
+            : `BIBLIOTECA · Nenhum arquivo de timbre compatível encontrado`
+        );
       } catch (err) {
         setLibraryError(err instanceof Error ? err.message : 'Falha ao indexar pasta.');
       } finally {
         setLibraryScanning(false);
+      }
+    },
+    [mergeWithNativeOrgans]
+  );
+
+  const handleImportLibraryFiles = useCallback(
+    async (files: FileList | File[], targetCategory: LibraryCategoryId, targetSubcategory: string) => {
+      setLibraryScanning(true);
+      setLibraryError(null);
+      try {
+        const res = await importFilesToInternalLibrary(files, {
+          targetCategory,
+          targetSubcategory,
+          autoClassify: false,
+        });
+        setLibraryEntries(mergeWithNativeOrgans(res.entries));
+        setLibraryFolderLabel((prev) => prev ?? 'Memória Interna');
+        if (res.importedCount > 0) {
+          setParamHint(
+            `BIBLIOTECA · ${res.importedCount} arquivo(s) salvo(s) em ${targetCategory} / ${targetSubcategory}`
+          );
+        } else if (res.skippedEmpty > 0) {
+          setLibraryError('O arquivo selecionado está vazio (0 bytes). Importe o arquivo .npno/.nsmp original do seu PC/Mac.');
+        } else {
+          setLibraryError('Nenhum arquivo compatível (.npno, .nsmp, .ns4p, .sf2, .sf3, .sfz, .wav).');
+        }
+      } catch (err) {
+        setLibraryError(err instanceof Error ? err.message : 'Falha ao importar timbres.');
+      } finally {
+        setLibraryScanning(false);
+      }
+    },
+    [mergeWithNativeOrgans]
+  );
+
+  const handlePickDesktopLibraryFiles = useCallback(
+    async (targetCategory: LibraryCategoryId, targetSubcategory: string) => {
+      setLibraryScanning(true);
+      setLibraryError(null);
+      try {
+        const res = await pickAndImportElectronFiles(targetCategory, targetSubcategory);
+        if (!res) return;
+        setLibraryEntries(mergeWithNativeOrgans(res.entries));
+        setParamHint(
+          `BIBLIOTECA · ${res.importedCount} arquivo(s) copiado(s) para ${targetCategory} / ${targetSubcategory}`
+        );
+      } catch (err) {
+        setLibraryError(err instanceof Error ? err.message : 'Falha ao copiar arquivos.');
+      } finally {
+        setLibraryScanning(false);
+      }
+    },
+    [mergeWithNativeOrgans]
+  );
+
+  const handleOpenDesktopLibraryFolder = useCallback(() => {
+    void openDesktopLibraryFolder();
+  }, []);
+
+  const handleRemoveLibraryEntry = useCallback(
+    async (entry: InternalLibraryEntry) => {
+      setLibraryError(null);
+      try {
+        const updated = await removeImportedLibraryEntry(entry);
+        setLibraryEntries(mergeWithNativeOrgans(updated));
+        setParamHint(`BIBLIOTECA · "${entry.name}" removido`);
+      } catch (err) {
+        setLibraryError(err instanceof Error ? err.message : 'Erro ao remover timbre.');
       }
     },
     [mergeWithNativeOrgans]
@@ -2370,6 +2448,10 @@ export default function App() {
               errorMsg={libraryError}
               onLinkFolder={handleLinkLibraryFolder}
               onWebFilesSelected={(files) => void handleWebLibraryFiles(files)}
+              onImportFiles={(files, cat, sub) => void handleImportLibraryFiles(files, cat, sub)}
+              onPickDesktopFiles={(cat, sub) => void handlePickDesktopLibraryFiles(cat, sub)}
+              onOpenDesktopFolder={handleOpenDesktopLibraryFolder}
+              onRemoveEntry={(entry) => void handleRemoveLibraryEntry(entry)}
               onRefreshLibrary={() => void handleRefreshLibrary()}
               onSelectEntry={(entry, slot) => void handleSelectLibraryEntry(entry, slot)}
               onUnloadSlot={handleUnloadLibrarySlot}

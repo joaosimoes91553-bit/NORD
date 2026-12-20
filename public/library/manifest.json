@@ -1,5 +1,15 @@
 {
   "version": 1,
-  "description": "Pasta automática da Biblioteca Interna do EN Stage IV. Coloque arquivos .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz ou .wav/.ogg/.flac dentro das subpastas correspondentes (PIANO/Grand, PIANO/Digital, PIANO/Upright, SYNTH/Pads, etc.). Este manifest é gerado automaticamente.",
-  "entries": []
+  "factoryContent": true,
+  "totalBytes": 22553348,
+  "description": "Pasta automática da Factory Content / Biblioteca Interna do EN Stage IV. Todos os arquivos colocados aqui (.npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz, .wav) são incorporados ao pacote do aplicativo e carregados automaticamente.",
+  "entries": [
+    {
+      "path": "PIANO/Grand/EGrand 3 Sml 6.1.npno",
+      "name": "EGrand 3 6.1",
+      "size": 22553348,
+      "category": "PIANO",
+      "subcategory": "Grand"
+    }
+  ]
 }

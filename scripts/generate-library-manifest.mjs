@@ -104,6 +104,7 @@ function scanLibraryFiles(dir, rootDir, out = []) {
       const ext = path.extname(entry.name).toLowerCase();
       if (!SUPPORTED_EXTS.has(ext)) continue;
       const stat = fs.statSync(fullPath);
+      if (stat.size <= 0) continue;
       const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
       const { category, subcategory } = resolveCategoryFromRelPath(relPath);
       const item = {
@@ -121,15 +122,56 @@ function scanLibraryFiles(dir, rootDir, out = []) {
   return out;
 }
 
+function syncOptionalFactorySource(libraryRoot) {
+  const candidates = [
+    process.env.FACTORY_LIBRARY_DIR,
+    path.join(ROOT_DIR, 'factory-content'),
+  ].filter(Boolean);
+
+  for (const srcRoot of candidates) {
+    if (!fs.existsSync(srcRoot) || !fs.statSync(srcRoot).isDirectory()) continue;
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || entry.name === '__MACOSX') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!SUPPORTED_EXTS.has(ext)) continue;
+          const st = fs.statSync(full);
+          if (st.size <= 0) continue;
+          const rel = path.relative(srcRoot, full).split(path.sep).join('/');
+          const dest = path.join(libraryRoot, rel);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          const sameSize = fs.existsSync(dest) && fs.statSync(dest).size === st.size;
+          if (!sameSize) {
+            fs.copyFileSync(full, dest);
+          }
+        }
+      }
+    };
+    walk(srcRoot);
+  }
+}
+
 export function generateLibraryManifest(libraryRoot = LIBRARY_ROOT, manifestPath = MANIFEST_PATH) {
   ensureLibraryFolders(libraryRoot);
+  if (path.resolve(libraryRoot) === path.resolve(LIBRARY_ROOT)) {
+    syncOptionalFactorySource(libraryRoot);
+  }
+
   const entries = scanLibraryFiles(libraryRoot, libraryRoot).sort((a, b) =>
     a.path.localeCompare(b.path, 'pt-BR', { sensitivity: 'base' })
   );
+  const totalBytes = entries.reduce((acc, e) => acc + (e.size || 0), 0);
+
   const payload = {
     version: 1,
+    factoryContent: true,
+    totalBytes,
     description:
-      'Pasta automática da Biblioteca Interna do EN Stage IV. Coloque arquivos .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz ou .wav/.ogg/.flac dentro das subpastas correspondentes (PIANO/Grand, PIANO/Digital, PIANO/Upright, SYNTH/Pads, etc.). Este manifest é gerado automaticamente.',
+      'Pasta automática da Factory Content / Biblioteca Interna do EN Stage IV. Todos os arquivos colocados aqui (.npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz, .wav) são incorporados ao pacote do aplicativo e carregados automaticamente.',
     entries,
   };
   const nextJson = `${JSON.stringify(payload, null, 2)}\n`;
@@ -137,11 +179,22 @@ export function generateLibraryManifest(libraryRoot = LIBRARY_ROOT, manifestPath
   if (prevJson !== nextJson) {
     fs.writeFileSync(manifestPath, nextJson, 'utf8');
   }
+
+  const factoryManifestPath = path.join(path.dirname(manifestPath), 'factory-manifest.json');
+  const prevFactory = fs.existsSync(factoryManifestPath)
+    ? fs.readFileSync(factoryManifestPath, 'utf8')
+    : null;
+  if (prevFactory !== nextJson) {
+    fs.writeFileSync(factoryManifestPath, nextJson, 'utf8');
+  }
+
   return entries.length;
 }
 
 // Allow running directly via `node scripts/generate-library-manifest.mjs`
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const count = generateLibraryManifest();
-  console.log(`[library] Pastas verificadas e manifest atualizado (${count} arquivos encontrados).`);
+  const parsed = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  const mb = ((parsed.totalBytes || 0) / (1024 * 1024)).toFixed(1);
+  console.log(`[factory-library] ${count} instrumento(s) indexado(s) (${mb} MB).`);
 }

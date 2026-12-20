@@ -11,7 +11,8 @@ fi
 echo "[1/4] Instalando dependencias do projeto..."
 npm install --legacy-peer-deps
 
-echo "[2/4] Compilando a interface (Vite)..."
+echo "[2/4] Indexando Factory Library e compilando a interface (Vite)..."
+npm run library:index
 npm run build
 
 echo "[3/4] Instalando Electron 37, Builder e CoreMIDI nativo (@julusian/midi)..."

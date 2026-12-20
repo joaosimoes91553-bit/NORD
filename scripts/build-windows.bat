@@ -13,7 +13,9 @@ echo [1/4] Instalando dependencias do projeto...
 call npm install --legacy-peer-deps
 if errorlevel 1 goto :error
 
-echo [2/4] Compilando a interface (Vite)...
+echo [2/4] Indexando Factory Library e compilando a interface (Vite)...
+call npm run library:index
+if errorlevel 1 goto :error
 call npm run build
 if errorlevel 1 goto :error
 

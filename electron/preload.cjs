@@ -33,7 +33,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   library: {
     getDefaultFolder: () => ipcRenderer.invoke('library:default-folder'),
+    scanDefaultRoots: () => ipcRenderer.invoke('library:scan-default-roots'),
+    openFolder: (folderPath) => ipcRenderer.invoke('library:open-folder', folderPath),
     pickFolder: () => ipcRenderer.invoke('library:pick-folder'),
+    pickFiles: () => ipcRenderer.invoke('library:pick-files'),
+    importPaths: (filePaths, category, subcategory) =>
+      ipcRenderer.invoke('library:import-paths', { filePaths, category, subcategory }),
+    importBuffer: (fileName, data, category, subcategory) =>
+      ipcRenderer.invoke('library:import-buffer', { fileName, data, category, subcategory }),
+    deleteFile: (relPath) => ipcRenderer.invoke('library:delete-file', { relPath }),
     scanFolder: (folderPath) => ipcRenderer.invoke('library:scan-folder', folderPath),
     readFile: (folderPath, relPath) => ipcRenderer.invoke('library:read-file', { folderPath, relPath }),
   },

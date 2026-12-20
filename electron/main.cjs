@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, protocol, session, Menu, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, protocol, session, Menu, ipcMain, dialog, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -324,24 +324,155 @@ if (!gotSingleInstanceLock) {
       '.aiff',
     ]);
 
-    const resolveDefaultLibraryDir = () => {
+    const LIBRARY_FOLDER_TREE = {
+      PIANO: ['Clavinet', 'Digital', 'Electric', 'Grand', 'Misc', 'Upright'],
+      'OUTROS INSTRUMENTOS': [
+        'Accordion Harm',
+        'Bass',
+        'Brass Ensemble',
+        'Brass Solo',
+        'Choir',
+        'Guitar Plucked',
+        'Mellotron',
+        'Orchestral',
+        'Organ',
+        'Percussion Tuned',
+        'Strings Analog',
+        'Strings Ensemble',
+        'Strings Solo',
+        'Wind Ensemble',
+        'Wind Solo',
+      ],
+      SYNTH: ['Strings', 'Pads', 'Leads', 'Plucks', 'Basses'],
+    };
+
+    const getUserLibraryDir = () => path.join(app.getPath('userData'), 'library');
+    const getFactoryLibraryDir = () => path.join(app.getPath('userData'), 'FactoryLibrary');
+
+    const ensureFolderTree = (rootDir) => {
+      try {
+        fs.mkdirSync(rootDir, { recursive: true });
+        for (const [cat, subs] of Object.entries(LIBRARY_FOLDER_TREE)) {
+          for (const sub of subs) {
+            fs.mkdirSync(path.join(rootDir, cat, sub), { recursive: true });
+          }
+        }
+      } catch {
+        // Ignore directory creation failures on restricted volumes
+      }
+      return rootDir;
+    };
+
+    const ensureUserLibraryFolders = () => ensureFolderTree(getUserLibraryDir());
+    const ensureFactoryLibraryFolders = () => ensureFolderTree(getFactoryLibraryDir());
+
+    ensureUserLibraryFolders();
+    ensureFactoryLibraryFolders();
+
+    const getFactorySourceRoots = () => {
       const candidates = [
-        path.join(path.dirname(process.execPath), 'library'),
         path.join(process.resourcesPath || '', 'library'),
-        path.join(app.getPath('userData'), 'library'),
+        path.join(path.dirname(process.execPath), 'library'),
         path.resolve(__dirname, '..', 'public', 'library'),
         path.resolve(__dirname, '..', 'dist', 'library'),
       ];
+      const unique = [];
+      const seen = new Set();
       for (const dir of candidates) {
+        if (!dir) continue;
+        const resolved = path.resolve(dir);
+        if (seen.has(resolved)) continue;
         try {
-          if (dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
-            return dir;
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            seen.add(resolved);
+            unique.push(resolved);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return unique;
+    };
+
+    let factorySyncPromise = null;
+    const syncFactoryLibraryToPluginDir = () => {
+      if (factorySyncPromise) return factorySyncPromise;
+      factorySyncPromise = (async () => {
+        const destRoot = ensureFactoryLibraryFolders();
+        const sourceRoots = getFactorySourceRoots();
+        for (const srcRoot of sourceRoots) {
+          if (path.resolve(srcRoot) === path.resolve(destRoot)) continue;
+          const walk = async (dir) => {
+            let dirents = [];
+            try {
+              dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const entry of dirents) {
+              if (entry.name.startsWith('.') || entry.name === '__MACOSX') continue;
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                await walk(full);
+              } else if (entry.isFile()) {
+                const ext = path.extname(entry.name).toLowerCase();
+                if (!LIBRARY_EXTS.has(ext) && entry.name !== 'factory-manifest.json') continue;
+                try {
+                  const st = await fs.promises.stat(full);
+                  if (st.size <= 0) continue;
+                  const rel = path.relative(srcRoot, full);
+                  const destFile = path.join(destRoot, rel);
+                  await fs.promises.mkdir(path.dirname(destFile), { recursive: true });
+                  let needsCopy = true;
+                  try {
+                    const destSt = await fs.promises.stat(destFile);
+                    if (destSt.size === st.size) needsCopy = false;
+                  } catch {
+                    needsCopy = true;
+                  }
+                  if (needsCopy) {
+                    await fs.promises.copyFile(full, destFile);
+                  }
+                } catch {
+                  // Ignore single-file copy failures
+                }
+              }
+            }
+          };
+          await walk(srcRoot);
+        }
+        return destRoot;
+      })();
+      return factorySyncPromise;
+    };
+
+    // Start background Factory Content extraction immediately at plugin launch
+    void syncFactoryLibraryToPluginDir();
+
+    const getDefaultLibraryRoots = () => {
+      const factoryDir = getFactoryLibraryDir();
+      const userDir = getUserLibraryDir();
+      const raw = [
+        factoryDir,
+        ...getFactorySourceRoots(),
+        userDir,
+      ];
+      const unique = [];
+      const seen = new Set();
+      for (const dir of raw) {
+        if (!dir) continue;
+        const resolved = path.resolve(dir);
+        if (seen.has(resolved)) continue;
+        try {
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            seen.add(resolved);
+            unique.push(resolved);
           }
         } catch {
           // ignore inaccessible candidates
         }
       }
-      return null;
+      return unique;
     };
 
     const scanLibraryRecursive = async (rootDir) => {
@@ -371,8 +502,9 @@ if (!gotSingleInstanceLock) {
             } catch {
               size = 0;
             }
+            if (size <= 0) continue;
             const relPath = path.relative(rootDir, full).split(path.sep).join('/');
-            results.push({ relPath, fileName: entry.name, size, ext });
+            results.push({ relPath, fileName: entry.name, size, ext, folderPath: rootDir });
           }
         }
       };
@@ -381,7 +513,38 @@ if (!gotSingleInstanceLock) {
     };
 
     ipcMain.handle('library:default-folder', () => {
-      return resolveDefaultLibraryDir();
+      return ensureUserLibraryFolders();
+    });
+
+    ipcMain.handle('library:scan-default-roots', async () => {
+      await syncFactoryLibraryToPluginDir();
+      const userDir = ensureUserLibraryFolders();
+      const factoryDir = ensureFactoryLibraryFolders();
+      const roots = getDefaultLibraryRoots();
+      const allEntries = [];
+      for (const root of roots) {
+        const resolvedRoot = path.resolve(root);
+        const isUserManaged = resolvedRoot === path.resolve(userDir);
+        const isFactory = !isUserManaged;
+        const scanned = await scanLibraryRecursive(root);
+        for (const item of scanned) {
+          allEntries.push({
+            ...item,
+            isUserManaged,
+            isFactory,
+          });
+        }
+      }
+      return { userLibraryDir: userDir, factoryLibraryDir: factoryDir, roots, entries: allEntries };
+    });
+
+    ipcMain.handle('library:open-folder', async (_event, folderPath) => {
+      const target = folderPath && typeof folderPath === 'string' ? path.resolve(folderPath) : ensureUserLibraryFolders();
+      if (!fs.existsSync(target)) {
+        ensureUserLibraryFolders();
+      }
+      await shell.openPath(target);
+      return target;
     });
 
     ipcMain.handle('library:pick-folder', async () => {
@@ -391,6 +554,103 @@ if (!gotSingleInstanceLock) {
       });
       if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
       return res.filePaths[0];
+    });
+
+    ipcMain.handle('library:pick-files', async () => {
+      const res = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Importar Timbres para a Biblioteca Interna',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          {
+            name: 'Instrumentos & Samples',
+            extensions: ['npno', 'nsmp', 'nsmp3', 'nsmp4', 'ns4p', 'ns4', 'sf2', 'sf3', 'sfz', 'wav', 'ogg', 'flac', 'mp3', 'aif', 'aiff'],
+          },
+          { name: 'Todos os arquivos', extensions: ['*'] },
+        ],
+      });
+      if (res.canceled || !res.filePaths || res.filePaths.length === 0) return [];
+      return res.filePaths;
+    });
+
+    ipcMain.handle('library:import-paths', async (_event, payload) => {
+      if (!payload || !Array.isArray(payload.filePaths)) return [];
+      const userDir = ensureUserLibraryFolders();
+      const cat = typeof payload.category === 'string' ? payload.category : 'PIANO';
+      const sub = typeof payload.subcategory === 'string' ? payload.subcategory : 'Grand';
+      const destDir = path.resolve(userDir, cat, sub);
+      if (destDir !== userDir && !destDir.startsWith(userDir + path.sep)) {
+        throw new Error('Invalid destination category');
+      }
+      await fs.promises.mkdir(destDir, { recursive: true });
+      const imported = [];
+      for (const srcPath of payload.filePaths) {
+        if (typeof srcPath !== 'string') continue;
+        const base = path.basename(srcPath);
+        const ext = path.extname(base).toLowerCase();
+        if (!LIBRARY_EXTS.has(ext)) continue;
+        const st = await fs.promises.stat(srcPath);
+        if (!st.isFile() || st.size <= 0) continue;
+        const destFile = path.join(destDir, base);
+        if (path.resolve(srcPath) !== path.resolve(destFile)) {
+          await fs.promises.copyFile(srcPath, destFile);
+        }
+        imported.push({
+          relPath: path.relative(userDir, destFile).split(path.sep).join('/'),
+          fileName: base,
+          size: st.size,
+          ext,
+          folderPath: userDir,
+          isUserManaged: true,
+        });
+      }
+      return imported;
+    });
+
+    ipcMain.handle('library:import-buffer', async (_event, payload) => {
+      if (!payload || typeof payload.fileName !== 'string' || !payload.data) {
+        throw new Error('Invalid library import buffer');
+      }
+      const userDir = ensureUserLibraryFolders();
+      const cat = typeof payload.category === 'string' ? payload.category : 'PIANO';
+      const sub = typeof payload.subcategory === 'string' ? payload.subcategory : 'Grand';
+      const base = path.basename(payload.fileName);
+      const ext = path.extname(base).toLowerCase();
+      if (!LIBRARY_EXTS.has(ext)) {
+        throw new Error(`Formato não suportado: ${ext || base}`);
+      }
+      const destDir = path.resolve(userDir, cat, sub);
+      if (destDir !== userDir && !destDir.startsWith(userDir + path.sep)) {
+        throw new Error('Invalid destination category');
+      }
+      await fs.promises.mkdir(destDir, { recursive: true });
+      const destFile = path.join(destDir, base);
+      const buf = Buffer.from(payload.data);
+      if (buf.byteLength <= 0) {
+        throw new Error('Arquivo vazio.');
+      }
+      await fs.promises.writeFile(destFile, buf);
+      return {
+        relPath: path.relative(userDir, destFile).split(path.sep).join('/'),
+        fileName: base,
+        size: buf.byteLength,
+        ext,
+        folderPath: userDir,
+        isUserManaged: true,
+      };
+    });
+
+    ipcMain.handle('library:delete-file', async (_event, payload) => {
+      if (!payload || typeof payload.relPath !== 'string') return false;
+      const userDir = ensureUserLibraryFolders();
+      const target = path.resolve(userDir, payload.relPath);
+      if (!target.startsWith(userDir + path.sep)) {
+        throw new Error('Delete allowed only inside user library');
+      }
+      if (fs.existsSync(target)) {
+        await fs.promises.unlink(target);
+        return true;
+      }
+      return false;
     });
 
     ipcMain.handle('library:scan-folder', async (_event, folderPath) => {

@@ -76,7 +76,9 @@ export interface InternalLibraryEntry {
   subcategoryId: string;
   sectionEngine: LibrarySectionEngine;
   size: number;
-  source: 'bundled' | 'electron-fs' | 'web-handle' | 'web-files' | 'native-organ';
+  source: 'bundled' | 'electron-fs' | 'web-handle' | 'web-files' | 'web-idb' | 'native-organ';
+  origin?: 'factory' | 'user';
+  removable?: boolean;
   url?: string;
   folderPath?: string;
   file?: File;
@@ -103,6 +105,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'B3',
       drawbars: [8, 8, 8, 0, 0, 0, 0, 0, 3],
@@ -123,6 +126,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'B3',
       drawbars: [8, 8, 8, 6, 4, 4, 4, 4, 8],
@@ -143,6 +147,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'Vox',
       drawbars: [0, 0, 8, 6, 4, 6, 0, 2, 0],
@@ -163,6 +168,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'Farfisa',
       drawbars: [8, 8, 4, 8, 0, 4, 0, 0, 4],
@@ -183,6 +189,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'Pipe 1',
       drawbars: [8, 4, 8, 6, 5, 6, 4, 5, 6],
@@ -203,6 +210,7 @@ export const NATIVE_ORGAN_LIBRARY_ENTRIES: InternalLibraryEntry[] = [
     sectionEngine: 'organ',
     size: 0,
     source: 'native-organ',
+    origin: 'factory',
     organPreset: {
       model: 'B3 Bass',
       drawbars: [8, 8, 0, 0, 0, 0, 0, 0, 0],
@@ -233,17 +241,49 @@ const SUPPORTED_EXT_FORMAT: Record<string, InternalLibraryEntry['format']> = {
 
 export const LIBRARY_FOLDER_STORAGE_KEY = 'en_stage_iv_internal_library_path';
 const IDB_NAME = 'en_stage_internal_library_db';
+const IDB_VERSION = 2;
 const IDB_STORE = 'handles';
+const IDB_FILES_STORE = 'imported_files';
 const IDB_DIR_KEY = 'library_dir_handle';
+
+interface ElectronScannedItem {
+  relPath: string;
+  fileName: string;
+  size: number;
+  ext: string;
+  folderPath?: string;
+  isUserManaged?: boolean;
+  isFactory?: boolean;
+}
 
 interface ElectronLibraryApi {
   getDefaultFolder: () => Promise<string | null>;
+  scanDefaultRoots?: () => Promise<{
+    userLibraryDir: string;
+    factoryLibraryDir?: string;
+    roots: string[];
+    entries: ElectronScannedItem[];
+  }>;
+  openFolder?: (folderPath?: string) => Promise<string>;
   pickFolder: () => Promise<string | null>;
+  pickFiles?: () => Promise<string[]>;
+  importPaths?: (
+    filePaths: string[],
+    category: LibraryCategoryId,
+    subcategory: string
+  ) => Promise<ElectronScannedItem[]>;
+  importBuffer?: (
+    fileName: string,
+    data: ArrayBuffer,
+    category: LibraryCategoryId,
+    subcategory: string
+  ) => Promise<ElectronScannedItem>;
+  deleteFile?: (relPath: string) => Promise<boolean>;
   scanFolder: (
     folderPath: string
   ) => Promise<{
     folderPath: string | null;
-    entries: Array<{ relPath: string; fileName: string; size: number; ext: string }>;
+    entries: ElectronScannedItem[];
   }>;
   readFile: (folderPath: string, relPath: string) => Promise<ArrayBuffer>;
 }
@@ -253,6 +293,10 @@ function getElectronLibraryApi(): ElectronLibraryApi | null {
   const api = (window as Window & { electronAPI?: { library?: ElectronLibraryApi } }).electronAPI
     ?.library;
   return api ?? null;
+}
+
+export function isElectronLibraryRuntime(): boolean {
+  return Boolean(getElectronLibraryApi());
 }
 
 export function cleanInstrumentDisplayName(fileName: string): string {
@@ -438,20 +482,124 @@ function makeEntryFromMeta(
   };
 }
 
+interface StoredIdbLibraryFile {
+  key: string;
+  name: string;
+  fileName: string;
+  relPath: string;
+  format: InternalLibraryEntry['format'];
+  category: LibraryCategoryId;
+  subcategory: string;
+  subcategoryId: string;
+  sectionEngine: LibrarySectionEngine;
+  size: number;
+  blob: Blob;
+}
+
 function openHandleDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(IDB_STORE)) {
           req.result.createObjectStore(IDB_STORE);
+        }
+        if (!req.result.objectStoreNames.contains(IDB_FILES_STORE)) {
+          req.result.createObjectStore(IDB_FILES_STORE, { keyPath: 'key' });
         }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
+    }
+  });
+}
+
+async function loadImportedIdbEntries(): Promise<InternalLibraryEntry[]> {
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_FILES_STORE)) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_FILES_STORE, 'readonly');
+      const req = tx.objectStore(IDB_FILES_STORE).getAll();
+      req.onsuccess = () => {
+        const rows = (req.result as StoredIdbLibraryFile[] | undefined) ?? [];
+        const entries: InternalLibraryEntry[] = rows
+          .filter((r) => r && r.size > 0 && r.blob)
+          .map((r) => ({
+            id: `web-idb:${r.key}`,
+            name: r.name,
+            fileName: r.fileName,
+            relPath: r.relPath,
+            format: r.format,
+            category: r.category,
+            subcategory: r.subcategory,
+            subcategoryId: r.subcategoryId,
+            sectionEngine: r.sectionEngine,
+            size: r.size,
+            source: 'web-idb',
+            origin: 'user',
+            removable: true,
+          }));
+        resolve(entries);
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function readImportedIdbBlob(idbKey: string): Promise<File | null> {
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_FILES_STORE)) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_FILES_STORE, 'readonly');
+      const req = tx.objectStore(IDB_FILES_STORE).get(idbKey);
+      req.onsuccess = () => {
+        const row = req.result as StoredIdbLibraryFile | undefined;
+        if (!row || !row.blob) {
+          resolve(null);
+          return;
+        }
+        resolve(new File([row.blob], row.fileName));
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveImportedIdbRecord(record: StoredIdbLibraryFile): Promise<boolean> {
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_FILES_STORE)) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_FILES_STORE, 'readwrite');
+      tx.objectStore(IDB_FILES_STORE).put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function deleteImportedIdbRecord(idbKey: string): Promise<boolean> {
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_FILES_STORE)) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_FILES_STORE, 'readwrite');
+      tx.objectStore(IDB_FILES_STORE).delete(idbKey);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
     }
   });
 }
@@ -516,7 +664,10 @@ export async function discoverBundledLibraryEntries(): Promise<InternalLibraryEn
       typeof window !== 'undefined' && window.location.protocol === 'file:'
         ? './library'
         : '/library';
-    const res = await fetch(`${basePrefix}/manifest.json`, { cache: 'no-cache' });
+    let res = await fetch(`${basePrefix}/factory-manifest.json`, { cache: 'no-cache' });
+    if (!res.ok) {
+      res = await fetch(`${basePrefix}/manifest.json`, { cache: 'no-cache' });
+    }
     if (!res.ok) return [];
     const json = (await res.json()) as {
       entries?: Array<{
@@ -529,11 +680,12 @@ export async function discoverBundledLibraryEntries(): Promise<InternalLibraryEn
     };
     const out: InternalLibraryEntry[] = [];
     for (const item of json.entries ?? []) {
-      if (!item.path) continue;
+      if (!item.path || (item.size !== undefined && item.size <= 0)) continue;
       const cleanPath = item.path.replace(/^\/+/, '');
       const fileName = cleanPath.split('/').pop() ?? cleanPath;
       const entry = makeEntryFromMeta(cleanPath, fileName, item.size ?? 0, 'bundled', {
         url: `${basePrefix}/${cleanPath.split('/').map(encodeURIComponent).join('/')}`,
+        origin: 'factory',
       });
       if (!entry) continue;
       if (item.name) entry.name = item.name;
@@ -560,15 +712,17 @@ export async function discoverBundledLibraryEntries(): Promise<InternalLibraryEn
 
 function mergeLibraryEntriesByPath(
   primary: InternalLibraryEntry[],
-  secondary: InternalLibraryEntry[]
+  ...others: InternalLibraryEntry[][]
 ): InternalLibraryEntry[] {
   const seen = new Set<string>();
   const out: InternalLibraryEntry[] = [];
-  for (const e of [...primary, ...secondary]) {
-    const key = e.relPath.replace(/\\/g, '/').toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(e);
+  for (const list of [primary, ...others]) {
+    for (const e of list) {
+      const key = e.relPath.replace(/\\/g, '/').toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(e);
+    }
   }
   return out;
 }
@@ -577,37 +731,75 @@ export async function discoverAutoLibrary(): Promise<{
   folderLabel: string | null;
   entries: InternalLibraryEntry[];
 }> {
-  const bundled = await discoverBundledLibraryEntries();
+  const [bundled, idbEntries] = await Promise.all([
+    discoverBundledLibraryEntries(),
+    loadImportedIdbEntries(),
+  ]);
   const electronApi = getElectronLibraryApi();
 
   if (electronApi) {
+    const fsEntries: InternalLibraryEntry[] = [];
+    let label: string | null = null;
+
+    if (electronApi.scanDefaultRoots) {
+      try {
+        const res = await electronApi.scanDefaultRoots();
+        label = 'Biblioteca Interna';
+        for (const item of res.entries) {
+          const entry = makeEntryFromMeta(item.relPath, item.fileName, item.size, 'electron-fs', {
+            folderPath: item.folderPath ?? res.userLibraryDir,
+            removable: Boolean(item.isUserManaged),
+            origin: item.isFactory ? 'factory' : 'user',
+          });
+          if (entry) fsEntries.push(entry);
+        }
+      } catch {
+        // Fallback to single default folder scan
+      }
+    } else {
+      const defFolder = await electronApi.getDefaultFolder();
+      if (defFolder) {
+        const scan = await electronApi.scanFolder(defFolder);
+        if (scan.folderPath) {
+          label = scan.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? scan.folderPath;
+          for (const item of scan.entries) {
+            const entry = makeEntryFromMeta(item.relPath, item.fileName, item.size, 'electron-fs', {
+              folderPath: item.folderPath ?? scan.folderPath,
+            });
+            if (entry) fsEntries.push(entry);
+          }
+        }
+      }
+    }
+
     let savedPath: string | null = null;
     try {
       savedPath = localStorage.getItem(LIBRARY_FOLDER_STORAGE_KEY);
     } catch {
       savedPath = null;
     }
-    const targetFolder = savedPath || (await electronApi.getDefaultFolder());
-    if (targetFolder) {
-      const scan = await electronApi.scanFolder(targetFolder);
+    if (savedPath) {
+      const scan = await electronApi.scanFolder(savedPath);
       if (scan.folderPath) {
-        const fsEntries: InternalLibraryEntry[] = [];
+        label = scan.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? scan.folderPath;
         for (const item of scan.entries) {
           const entry = makeEntryFromMeta(item.relPath, item.fileName, item.size, 'electron-fs', {
-            folderPath: scan.folderPath,
+            folderPath: item.folderPath ?? scan.folderPath,
           });
           if (entry) fsEntries.push(entry);
         }
-        return {
-          folderLabel: scan.folderPath.split(/[\\/]/).filter(Boolean).pop() ?? scan.folderPath,
-          entries: mergeLibraryEntriesByPath(fsEntries, bundled),
-        };
       }
     }
-    return { folderLabel: bundled.length > 0 ? 'public/library' : null, entries: bundled };
+
+    return {
+      folderLabel: label ?? (bundled.length > 0 ? 'Biblioteca Interna' : null),
+      entries: mergeLibraryEntriesByPath(fsEntries, idbEntries, bundled),
+    };
   }
 
   // Web browser persisted handle (if previously linked and permission still granted)
+  let webEntries: InternalLibraryEntry[] = [];
+  let handleName: string | null = null;
   try {
     const handle = await loadSavedDirHandle();
     if (handle) {
@@ -618,24 +810,31 @@ export async function discoverAutoLibrary(): Promise<{
         ? await permApi.queryPermission({ mode: 'read' })
         : 'granted';
       if (state === 'granted') {
-        const webEntries = await walkWebDirectoryHandle(handle);
-        return {
-          folderLabel: handle.name,
-          entries: [...bundled, ...webEntries],
-        };
+        webEntries = await walkWebDirectoryHandle(handle);
+        handleName = handle.name;
       }
     }
   } catch {
     // Ignore permission errors on auto-restore
   }
 
-  return { folderLabel: bundled.length > 0 ? 'Biblioteca Interna' : null, entries: bundled };
+  const merged = mergeLibraryEntriesByPath(idbEntries, webEntries, bundled);
+  return {
+    folderLabel:
+      handleName ??
+      (idbEntries.length > 0 ? 'Memória Interna' : bundled.length > 0 ? 'Biblioteca Interna' : null),
+    entries: merged,
+  };
 }
 
-export async function linkInternalLibraryFolder(): Promise<{
-  folderLabel: string | null;
-  entries: InternalLibraryEntry[];
-} | null> {
+export async function linkInternalLibraryFolder(): Promise<
+  | {
+      folderLabel: string | null;
+      entries: InternalLibraryEntry[];
+    }
+  | 'fallback-input'
+  | null
+> {
   const electronApi = getElectronLibraryApi();
   if (electronApi) {
     const picked = await electronApi.pickFolder();
@@ -645,18 +844,10 @@ export async function linkInternalLibraryFolder(): Promise<{
     } catch {
       // ignore storage errors
     }
-    const scan = await electronApi.scanFolder(picked);
-    const bundled = await discoverBundledLibraryEntries();
-    const fsEntries: InternalLibraryEntry[] = [];
-    for (const item of scan.entries) {
-      const entry = makeEntryFromMeta(item.relPath, item.fileName, item.size, 'electron-fs', {
-        folderPath: scan.folderPath ?? picked,
-      });
-      if (entry) fsEntries.push(entry);
-    }
+    const res = await discoverAutoLibrary();
     return {
-      folderLabel: (scan.folderPath ?? picked).split(/[\\/]/).filter(Boolean).pop() ?? picked,
-      entries: [...bundled, ...fsEntries],
+      folderLabel: picked.split(/[\\/]/).filter(Boolean).pop() ?? res.folderLabel ?? picked,
+      entries: res.entries,
     };
   }
 
@@ -667,37 +858,162 @@ export async function linkInternalLibraryFolder(): Promise<{
     try {
       const handle = await win.showDirectoryPicker({ mode: 'read' });
       await saveDirHandle(handle);
-      const bundled = await discoverBundledLibraryEntries();
-      const webEntries = await walkWebDirectoryHandle(handle);
+      const [bundled, idbEntries, webEntries] = await Promise.all([
+        discoverBundledLibraryEntries(),
+        loadImportedIdbEntries(),
+        walkWebDirectoryHandle(handle),
+      ]);
       return {
         folderLabel: handle.name,
-        entries: [...bundled, ...webEntries],
+        entries: mergeLibraryEntriesByPath(idbEntries, webEntries, bundled),
       };
-    } catch {
-      return null;
+    } catch (err) {
+      // Inside cross-origin iframes, showDirectoryPicker throws SecurityError; fall back to input!
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return null;
+      }
+      return 'fallback-input';
     }
   }
 
-  return null;
+  return 'fallback-input';
+}
+
+function getSectionEngineForTarget(
+  format: InternalLibraryEntry['format'],
+  category: LibraryCategoryId,
+  subcategory: string
+): LibrarySectionEngine {
+  if (format === 'ns4p') return 'program';
+  if (category === 'PIANO') return 'piano';
+  if (subcategory === 'Organ') return 'organ';
+  return 'synth';
+}
+
+export async function importFilesToInternalLibrary(
+  fileList: FileList | File[],
+  options?: {
+    targetCategory?: LibraryCategoryId;
+    targetSubcategory?: string;
+    autoClassify?: boolean;
+  }
+): Promise<{ importedCount: number; skippedEmpty: number; entries: InternalLibraryEntry[] }> {
+  const files = Array.from(fileList);
+  const electronApi = getElectronLibraryApi();
+  let importedCount = 0;
+  let skippedEmpty = 0;
+
+  for (const file of files) {
+    if (file.size <= 0) {
+      skippedEmpty++;
+      continue;
+    }
+    const extMatch = /\.([a-z0-9]+)$/i.exec(file.name);
+    const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : '';
+    const format = SUPPORTED_EXT_FORMAT[ext];
+    if (!format) continue;
+
+    const relInput = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    let category: LibraryCategoryId;
+    let subcategory: string;
+    let sectionEngine: LibrarySectionEngine;
+
+    if (!options?.autoClassify && options?.targetCategory && options?.targetSubcategory) {
+      category = options.targetCategory;
+      subcategory = options.targetSubcategory;
+      sectionEngine = getSectionEngineForTarget(format, category, subcategory);
+    } else {
+      const cls = classifyLibraryEntry(relInput, file.name);
+      category = cls.category;
+      subcategory = cls.subcategory;
+      sectionEngine = cls.sectionEngine;
+    }
+
+    if (electronApi?.importBuffer) {
+      const fileWithPath = file as File & { path?: string };
+      if (fileWithPath.path && electronApi.importPaths) {
+        await electronApi.importPaths([fileWithPath.path], category, subcategory);
+      } else {
+        const ab = await file.arrayBuffer();
+        await electronApi.importBuffer(file.name, ab, category, subcategory);
+      }
+      importedCount++;
+    } else {
+      const relPath = `${category}/${subcategory}/${file.name}`;
+      const cleanName = cleanInstrumentDisplayName(file.name) || file.name;
+      const saved = await saveImportedIdbRecord({
+        key: relPath.toLowerCase(),
+        name: cleanName,
+        fileName: file.name,
+        relPath,
+        format,
+        category,
+        subcategory,
+        subcategoryId: `${category}/${subcategory}`,
+        sectionEngine,
+        size: file.size,
+        blob: file,
+      });
+      if (saved) importedCount++;
+    }
+  }
+
+  const refreshed = await discoverAutoLibrary();
+  return { importedCount, skippedEmpty, entries: refreshed.entries };
+}
+
+export async function pickAndImportElectronFiles(
+  targetCategory: LibraryCategoryId,
+  targetSubcategory: string
+): Promise<{ importedCount: number; entries: InternalLibraryEntry[] } | null> {
+  const api = getElectronLibraryApi();
+  if (!api?.pickFiles || !api.importPaths) return null;
+  const filePaths = await api.pickFiles();
+  if (!filePaths || filePaths.length === 0) return null;
+  const imported = await api.importPaths(filePaths, targetCategory, targetSubcategory);
+  const refreshed = await discoverAutoLibrary();
+  return { importedCount: imported.length, entries: refreshed.entries };
+}
+
+export async function removeImportedLibraryEntry(
+  entry: InternalLibraryEntry
+): Promise<InternalLibraryEntry[]> {
+  if (entry.source === 'web-idb') {
+    const key = entry.id.replace(/^web-idb:/, '');
+    await deleteImportedIdbRecord(key);
+  } else if (entry.source === 'electron-fs' && entry.removable) {
+    const api = getElectronLibraryApi();
+    if (api?.deleteFile) {
+      await api.deleteFile(entry.relPath);
+    }
+  }
+  const refreshed = await discoverAutoLibrary();
+  return refreshed.entries;
+}
+
+export async function openDesktopLibraryFolder(): Promise<string | null> {
+  const api = getElectronLibraryApi();
+  if (!api?.openFolder) return null;
+  return api.openFolder();
 }
 
 export async function indexFilesFromWebInput(
   fileList: FileList | File[]
-): Promise<{ folderLabel: string; entries: InternalLibraryEntry[] }> {
+): Promise<{ folderLabel: string; entries: InternalLibraryEntry[]; importedCount: number }> {
   const files = Array.from(fileList);
   const firstRel = (files[0] as File & { webkitRelativePath?: string } | undefined)?.webkitRelativePath;
-  const folderLabel = firstRel && firstRel.includes('/') ? firstRel.split('/')[0] : 'Pasta Vinculada';
-  const bundled = await discoverBundledLibraryEntries();
-  const out: InternalLibraryEntry[] = [];
-  for (const file of files) {
-    const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-    const entry = makeEntryFromMeta(relPath, file.name, file.size, 'web-files', { file });
-    if (entry) out.push(entry);
-  }
-  return { folderLabel, entries: [...bundled, ...out] };
+  const folderLabel = firstRel && firstRel.includes('/') ? firstRel.split('/')[0] : 'Memória Interna';
+  const imported = await importFilesToInternalLibrary(files, { autoClassify: true });
+  return { folderLabel, entries: imported.entries, importedCount: imported.importedCount };
 }
 
 export async function readInternalLibraryEntryFile(entry: InternalLibraryEntry): Promise<File> {
+  if (entry.source === 'web-idb') {
+    const key = entry.id.replace(/^web-idb:/, '');
+    const file = await readImportedIdbBlob(key);
+    if (!file) throw new Error(`Arquivo "${entry.fileName}" não encontrado no armazenamento local.`);
+    return file;
+  }
   if (entry.source === 'web-files' && entry.file) {
     return entry.file;
   }

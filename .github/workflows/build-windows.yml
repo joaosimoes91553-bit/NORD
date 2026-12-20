@@ -22,8 +22,10 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build web app
-        run: npm run build
+      - name: Index Factory Library & build web app
+        run: |
+          npm run library:index
+          npm run build
 
       - name: Install Electron (Windows 10+), Builder, and native WinMM MIDI
         run: npm install --no-save --legacy-peer-deps electron@^37.6.0 electron-builder@^26.0.12 @julusian/midi

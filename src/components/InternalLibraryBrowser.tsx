@@ -5,8 +5,10 @@ import {
   FolderOpen,
   Layers,
   Loader2,
+  Plus,
   RefreshCw,
   Search,
+  Trash2,
   Upload,
   X,
   AlertCircle,
@@ -19,6 +21,7 @@ import {
   LibraryCategoryId,
   formatLibraryBytes,
   getSectionSlots,
+  isElectronLibraryRuntime,
 } from '../audio/internalLibrary';
 
 interface InternalLibraryBrowserProps {
@@ -30,12 +33,26 @@ interface InternalLibraryBrowserProps {
   errorMsg: string | null;
   onLinkFolder: () => Promise<'linked' | 'cancelled' | 'fallback-input'>;
   onWebFilesSelected: (files: FileList) => void;
+  onImportFiles: (
+    files: FileList | File[],
+    targetCategory: LibraryCategoryId,
+    targetSubcategory: string
+  ) => void;
+  onPickDesktopFiles?: (
+    targetCategory: LibraryCategoryId,
+    targetSubcategory: string
+  ) => void;
+  onOpenDesktopFolder?: () => void;
+  onRemoveEntry?: (entry: InternalLibraryEntry) => void;
   onRefreshLibrary: () => void;
   onSelectEntry: (entry: InternalLibraryEntry, targetSlot?: LayerId) => void;
   onUnloadSlot: (layerId: LayerId) => void;
   onOpenExternalImport: () => void;
   onClose: () => void;
 }
+
+const IMPORT_ACCEPTED_EXT =
+  '.npno,.nsmp,.nsmp3,.nsmp4,.ns4p,.ns4,.sf2,.sf3,.sfz,.wav,.ogg,.flac,.mp3,.aif,.aiff';
 
 const FORMAT_BADGE_LABELS: Record<InternalLibraryEntry['format'], string> = {
   npno: 'NPNO',
@@ -109,6 +126,10 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
   errorMsg,
   onLinkFolder,
   onWebFilesSelected,
+  onImportFiles,
+  onPickDesktopFiles,
+  onOpenDesktopFolder,
+  onRemoveEntry,
   onRefreshLibrary,
   onSelectEntry,
   onUnloadSlot,
@@ -122,6 +143,7 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
   });
   const [selectedSubcategoryId, setSelectedSubcategoryId] = useState<string>('PIANO/Grand');
   const [searchQuery, setSearchQuery] = useState('');
+  const [isDragOver, setIsDragOver] = useState(false);
   const [replacePending, setReplacePending] = useState<{
     entry: InternalLibraryEntry;
     section: 'piano' | 'organ' | 'synth';
@@ -130,6 +152,8 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
   } | null>(null);
 
   const webFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const importFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const isElectron = useMemo(() => isElectronLibraryRuntime(), []);
 
   const countsBySubcategory = useMemo(() => {
     const map = new Map<string, number>();
@@ -268,6 +292,23 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
     }
   };
 
+  const handleImportClick = () => {
+    if (isElectron && onPickDesktopFiles) {
+      onPickDesktopFiles(selectedSubDef.category, selectedSubDef.label);
+    } else {
+      importFilesInputRef.current?.click();
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onImportFiles(e.dataTransfer.files, selectedSubDef.category, selectedSubDef.label);
+    }
+  };
+
   const sectionMeta = SECTION_META[activeSection];
   const slotAStatus = getSlotLabel(program, sectionMeta.slots[0]);
   const slotBStatus = getSlotLabel(program, sectionMeta.slots[1]);
@@ -276,7 +317,21 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
     synthCLayer && (synthCLayer.enabled || Boolean(synthCLayer.customInstrument));
 
   return (
-    <div className="mt-2 rounded-[5px] border border-[#2B2F3B] bg-[#111319] overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)]">
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDragOver(false);
+        }
+      }}
+      onDrop={handleDrop}
+      className={`relative mt-2 rounded-[5px] border overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] transition-colors ${
+        isDragOver ? 'border-[#E03946] bg-[#191419]' : 'border-[#2B2F3B] bg-[#111319]'
+      }`}
+    >
       {/* Hidden Web folder picker fallback */}
       <input
         ref={webFolderInputRef}
@@ -292,10 +347,38 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
         }}
       />
 
+      {/* Hidden multi-file importer saved directly into selected category */}
+      <input
+        ref={importFilesInputRef}
+        type="file"
+        multiple
+        accept={IMPORT_ACCEPTED_EXT}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onImportFiles(e.target.files, selectedSubDef.category, selectedSubDef.label);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Drag & Drop Overlay */}
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-0 z-20 bg-[#1B0D11]/88 backdrop-blur-[1px] border-2 border-dashed border-[#E03946] rounded-[5px] flex flex-col items-center justify-center text-center p-4">
+          <Upload className="w-8 h-8 text-[#FF8A93] mb-2" />
+          <p className="text-[13px] font-sans font-bold text-white">
+            Solte seus arquivos para salvar em {selectedSubDef.category} / {selectedSubDef.label}
+          </p>
+          <p className="text-[11px] font-sans text-[#D4B8BC] mt-1">
+            Suporta .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz, .wav (salvo permanentemente no app)
+          </p>
+        </div>
+      )}
+
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#161922] border-b border-[#262A35]">
         <div className="flex items-center gap-2 min-w-0 flex-1 max-w-md">
-          <div className="relative flex-1 min-w-[160px]">
+          <div className="relative flex-1 min-w-[150px]">
             <Search className="w-3.5 h-3.5 text-[#7A8190] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -317,8 +400,8 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
           </div>
           {folderLabel && (
             <span
-              title={`Pasta vinculada: ${folderLabel}`}
-              className="hidden md:inline-flex items-center gap-1 px-2 h-7 rounded-[4px] bg-[#0E1015] border border-[#272B37] text-[10px] font-mono text-[#98A0B0] truncate max-w-[180px]"
+              title={`Origem ativa: ${folderLabel}`}
+              className="hidden lg:inline-flex items-center gap-1 px-2 h-7 rounded-[4px] bg-[#0E1015] border border-[#272B37] text-[10px] font-mono text-[#98A0B0] truncate max-w-[170px]"
             >
               <FolderOpen className="w-3 h-3 text-[#F0A63C] shrink-0" />
               <span className="truncate">{folderLabel}</span>
@@ -326,16 +409,39 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+          <button
+            type="button"
+            disabled={isScanning}
+            onClick={handleImportClick}
+            title={`Importar seus arquivos direto para ${selectedSubDef.category} / ${selectedSubDef.label} e manter salvos no app`}
+            className="h-7 px-2.5 rounded-[4px] bg-[#8F1820] hover:bg-[#A92029] border border-[#C42B36] text-white text-[11px] font-sans font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{isScanning ? 'Salvando...' : `Importar em ${selectedSubDef.label}`}</span>
+          </button>
+
+          {isElectron && onOpenDesktopFolder && (
+            <button
+              type="button"
+              onClick={onOpenDesktopFolder}
+              title="Abrir a pasta real da biblioteca no Windows Explorer / macOS Finder"
+              className="h-7 px-2.5 rounded-[4px] bg-[#1F232F] hover:bg-[#2A3040] border border-[#353B4C] text-[#EAEFF7] text-[11px] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-[#F0A63C]" />
+              <span className="hidden sm:inline">Abrir Pasta</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={isScanning}
             onClick={() => void handleLinkClick()}
-            title="Vincular pasta local da biblioteca (.npno, .nsmp, .ns4p, .sf2, .sf3, .sfz, .wav)"
-            className="h-7 px-2.5 rounded-[4px] bg-[#1F232F] hover:bg-[#2A3040] border border-[#353B4C] text-[#EAEFF7] text-[11px] font-sans font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Importar ou vincular uma pasta completa do computador"
+            className="h-7 px-2.5 rounded-[4px] bg-[#1F232F] hover:bg-[#2A3040] border border-[#353B4C] text-[#EAEFF7] text-[11px] font-sans font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-[#F0A63C]" />
-            <span>{isScanning ? 'Indexando...' : 'Vincular Pasta'}</span>
+            <FolderOpen className="w-3.5 h-3.5 text-[#45E0C7]" />
+            <span className="hidden sm:inline">Importar Pasta</span>
           </button>
 
           <button
@@ -352,11 +458,11 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
           <button
             type="button"
             onClick={onOpenExternalImport}
-            title="Abrir importação externa de arquivos avulsos (LOAD)"
+            title="Abrir importação externa por canal (LOAD)"
             className="h-7 px-2.5 rounded-[4px] bg-[#191C25] hover:bg-[#252936] border border-[#2E3240] text-[#C8D0DF] hover:text-white text-[11px] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Importar Externo</span>
+            <span className="hidden md:inline">LOAD</span>
           </button>
 
           <button
@@ -570,31 +676,41 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
                   {trimmedQuery
                     ? 'Nenhum timbre encontrado para esta busca'
                     : sampleFileCount === 0
-                      ? 'Nenhuma pasta de samples vinculada ainda'
-                      : `Nenhum arquivo em ${selectedSubDef.category} / ${selectedSubDef.label}`}
+                      ? `Importe seus timbres direto para ${selectedSubDef.category} / ${selectedSubDef.label}`
+                      : `Nenhum timbre salvo em ${selectedSubDef.category} / ${selectedSubDef.label}`}
                 </p>
                 <p className="mt-1 text-[11px] font-sans text-[#7D8596] max-w-md">
                   {trimmedQuery
                     ? 'Tente outro nome ou limpe a busca para navegar pelas categorias.'
-                    : 'Vincule uma pasta com seus arquivos .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz ou .wav para carregamento automático ao clicar.'}
+                    : 'Arraste e solte seus arquivos .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz ou .wav aqui, ou clique abaixo para importar e deixar salvo no app sem limite de tamanho.'}
                 </p>
                 <div className="mt-3 flex items-center gap-2 flex-wrap justify-center">
                   <button
                     type="button"
-                    onClick={() => void handleLinkClick()}
+                    onClick={handleImportClick}
                     className="h-7 px-3 rounded-[4px] bg-[#8F1820] hover:bg-[#A8202A] border border-[#C42B36] text-white text-[11px] font-sans font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    Vincular Pasta
+                    <Plus className="w-3.5 h-3.5" />
+                    Importar em {selectedSubDef.label}
                   </button>
                   <button
                     type="button"
-                    onClick={onOpenExternalImport}
+                    onClick={() => void handleLinkClick()}
                     className="h-7 px-3 rounded-[4px] bg-[#1C202B] hover:bg-[#262C3A] border border-[#323849] text-[#D8DEE9] text-[11px] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Upload className="w-3.5 h-3.5" />
-                    Importar Externo (LOAD)
+                    <FolderOpen className="w-3.5 h-3.5 text-[#45E0C7]" />
+                    Importar Pasta
                   </button>
+                  {isElectron && onOpenDesktopFolder && (
+                    <button
+                      type="button"
+                      onClick={onOpenDesktopFolder}
+                      className="h-7 px-3 rounded-[4px] bg-[#1C202B] hover:bg-[#262C3A] border border-[#323849] text-[#D8DEE9] text-[11px] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-[#F0A63C]" />
+                      Abrir Pasta PC/Mac
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -608,12 +724,22 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
                   const badgeText = FORMAT_BADGE_LABELS[entry.format];
 
                   return (
-                    <button
+                    <div
                       key={entry.id}
-                      type="button"
-                      disabled={Boolean(loadingEntryId && !isLoading)}
-                      onClick={() => handleCardClick(entry)}
-                      className={`group text-left rounded-[5px] border px-2.5 py-2 transition-all cursor-pointer disabled:opacity-60 ${
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (!loadingEntryId || isLoading) handleCardClick(entry);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (!loadingEntryId || isLoading) handleCardClick(entry);
+                        }
+                      }}
+                      className={`group relative text-left rounded-[5px] border px-2.5 py-2 transition-all cursor-pointer ${
+                        loadingEntryId && !isLoading ? 'opacity-60 pointer-events-none' : ''
+                      } ${
                         isLoaded
                           ? 'bg-[#251A1F] border-[#B8323B] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
                           : 'bg-[#181B24] border-[#282D3A] hover:bg-[#212532] hover:border-[#41495E]'
@@ -623,37 +749,60 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
                         <span className="text-[12px] font-sans font-semibold text-[#F0F3F8] group-hover:text-white leading-snug line-clamp-2 min-w-0">
                           {entry.name}
                         </span>
-                        {isLoading ? (
-                          <Loader2 className="w-3.5 h-3.5 text-[#FF8A93] animate-spin shrink-0 mt-0.5" />
-                        ) : (
-                          loadedBadges.length > 0 && (
-                            <span className="flex items-center gap-0.5 shrink-0">
-                              {loadedBadges.map((sid) => (
-                                <span
-                                  key={sid}
-                                  className="px-1.5 py-0.5 rounded-[3px] bg-[#8F1820] text-white text-[9px] font-mono font-bold leading-none"
-                                >
-                                  {sid.endsWith('A') ? 'A' : 'B'}
-                                </span>
-                              ))}
-                            </span>
-                          )
-                        )}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 text-[#FF8A93] animate-spin mt-0.5" />
+                          ) : (
+                            loadedBadges.length > 0 && (
+                              <span className="flex items-center gap-0.5">
+                                {loadedBadges.map((sid) => (
+                                  <span
+                                    key={sid}
+                                    className="px-1.5 py-0.5 rounded-[3px] bg-[#8F1820] text-white text-[9px] font-mono font-bold leading-none"
+                                  >
+                                    {sid.endsWith('A') ? 'A' : 'B'}
+                                  </span>
+                                ))}
+                              </span>
+                            )
+                          )}
+                          {entry.removable && onRemoveEntry && !isLoading && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRemoveEntry(entry);
+                              }}
+                              title="Remover timbre importado da biblioteca"
+                              aria-label={`Remover ${entry.name}`}
+                              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#3A1E24] text-[#7D8596] hover:text-[#FF9AA2] transition-opacity cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded-[3px] border text-[9px] font-mono font-bold tracking-wide leading-none ${badgeStyle}`}
-                        >
-                          {badgeText}
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <span
+                            className={`px-1.5 py-0.5 rounded-[3px] border text-[9px] font-mono font-bold tracking-wide leading-none ${badgeStyle}`}
+                          >
+                            {badgeText}
+                          </span>
+                          {entry.origin === 'factory' && (
+                            <span className="px-1 py-0.5 rounded-[3px] bg-[#1F222C] border border-[#313646] text-[#9EA8BC] text-[8px] font-mono font-semibold tracking-wider leading-none">
+                              FÁBRICA
+                            </span>
+                          )}
+                        </div>
                         <span className="text-[10px] font-mono text-[#7C8598] truncate">
                           {trimmedQuery
                             ? entry.subcategory
                             : sizeLabel || (entry.source === 'native-organ' ? 'Motor interno' : '')}
                         </span>
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
