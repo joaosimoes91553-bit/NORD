@@ -1,0 +1,45 @@
+BIBLIOTECA INTERNA DE TIMBRES — EN STAGE IV
+===========================================
+
+Coloque seus arquivos (.npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz,
+.wav, .ogg, .flac, .mp3, .aif) diretamente dentro da pasta da categoria
+correspondente:
+
+PIANO/
+  Clavinet/
+  Digital/
+  Electric/
+  Grand/
+  Misc/
+  Upright/
+
+OUTROS INSTRUMENTOS/
+  Accordion Harm/
+  Bass/
+  Brass Ensemble/
+  Brass Solo/
+  Choir/
+  Guitar Plucked/
+  Mellotron/
+  Orchestral/
+  Organ/
+  Percussion Tuned/
+  Strings Analog/
+  Strings Ensemble/
+  Strings Solo/
+  Wind Ensemble/
+  Wind Solo/
+
+SYNTH/
+  Strings/
+  Pads/
+  Leads/
+  Plucks/
+  Basses/
+
+Não precisa editar o manifest.json manualmente:
+- Ao iniciar ou compilar o projeto (`npm run dev` / `npm run build`), o índice
+  `manifest.json` é atualizado automaticamente com todos os arquivos encontrados.
+- Cada arquivo aparecerá automaticamente na sua categoria e subcategoria dentro
+  da aba BIBLIOTECA do EN Stage IV (botão de seta ao lado de TECLADO 88).
+- Você também pode rodar manualmente: `npm run library:index`.

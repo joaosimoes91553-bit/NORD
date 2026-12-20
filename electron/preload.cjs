@@ -31,4 +31,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.removeListener('asio-bridge:ready', listener);
     },
   },
+  library: {
+    getDefaultFolder: () => ipcRenderer.invoke('library:default-folder'),
+    pickFolder: () => ipcRenderer.invoke('library:pick-folder'),
+    scanFolder: (folderPath) => ipcRenderer.invoke('library:scan-folder', folderPath),
+    readFile: (folderPath, relPath) => ipcRenderer.invoke('library:read-file', { folderPath, relPath }),
+  },
 });

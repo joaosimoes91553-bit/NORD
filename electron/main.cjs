@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, protocol, session, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, protocol, session, Menu, ipcMain, dialog } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -304,6 +304,119 @@ if (!gotSingleInstanceLock) {
     ipcMain.handle('asio-bridge:ensure', () => {
       startAsioBridge();
       return { started: Boolean(asioBridgeProc), ready: asioBridgeReady };
+    });
+
+    const LIBRARY_EXTS = new Set([
+      '.npno',
+      '.nsmp',
+      '.nsmp3',
+      '.nsmp4',
+      '.ns4p',
+      '.ns4',
+      '.sf2',
+      '.sf3',
+      '.sfz',
+      '.wav',
+      '.ogg',
+      '.flac',
+      '.mp3',
+      '.aif',
+      '.aiff',
+    ]);
+
+    const resolveDefaultLibraryDir = () => {
+      const candidates = [
+        path.join(path.dirname(process.execPath), 'library'),
+        path.join(process.resourcesPath || '', 'library'),
+        path.join(app.getPath('userData'), 'library'),
+        path.resolve(__dirname, '..', 'public', 'library'),
+        path.resolve(__dirname, '..', 'dist', 'library'),
+      ];
+      for (const dir of candidates) {
+        try {
+          if (dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+            return dir;
+          }
+        } catch {
+          // ignore inaccessible candidates
+        }
+      }
+      return null;
+    };
+
+    const scanLibraryRecursive = async (rootDir) => {
+      const results = [];
+      const MAX_ENTRIES = 10000;
+      const walk = async (dir) => {
+        if (results.length >= MAX_ENTRIES) return;
+        let dirents = [];
+        try {
+          dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of dirents) {
+          if (results.length >= MAX_ENTRIES) break;
+          if (entry.name.startsWith('.') || entry.name === '__MACOSX') continue;
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            await walk(full);
+          } else if (entry.isFile()) {
+            const ext = path.extname(entry.name).toLowerCase();
+            if (!LIBRARY_EXTS.has(ext)) continue;
+            let size = 0;
+            try {
+              const st = await fs.promises.stat(full);
+              size = st.size;
+            } catch {
+              size = 0;
+            }
+            const relPath = path.relative(rootDir, full).split(path.sep).join('/');
+            results.push({ relPath, fileName: entry.name, size, ext });
+          }
+        }
+      };
+      await walk(rootDir);
+      return results;
+    };
+
+    ipcMain.handle('library:default-folder', () => {
+      return resolveDefaultLibraryDir();
+    });
+
+    ipcMain.handle('library:pick-folder', async () => {
+      const res = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Selecionar pasta da Biblioteca Interna de Timbres',
+        properties: ['openDirectory'],
+      });
+      if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+      return res.filePaths[0];
+    });
+
+    ipcMain.handle('library:scan-folder', async (_event, folderPath) => {
+      if (!folderPath || typeof folderPath !== 'string') return { folderPath: null, entries: [] };
+      const resolved = path.resolve(folderPath);
+      try {
+        const st = await fs.promises.stat(resolved);
+        if (!st.isDirectory()) return { folderPath: null, entries: [] };
+      } catch {
+        return { folderPath: null, entries: [] };
+      }
+      const entries = await scanLibraryRecursive(resolved);
+      return { folderPath: resolved, entries };
+    });
+
+    ipcMain.handle('library:read-file', async (_event, payload) => {
+      if (!payload || typeof payload.folderPath !== 'string' || typeof payload.relPath !== 'string') {
+        throw new Error('Invalid library read payload');
+      }
+      const root = path.resolve(payload.folderPath);
+      const target = path.resolve(root, payload.relPath);
+      if (target !== root && !target.startsWith(root + path.sep)) {
+        throw new Error('Path outside library root');
+      }
+      const data = await fs.promises.readFile(target);
+      return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
     });
 
     createWindow();

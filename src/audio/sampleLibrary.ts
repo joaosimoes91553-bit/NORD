@@ -6,6 +6,7 @@ import {
   createNpnoPresetFromBuffer,
   parseNordLibraryFile,
   parseNpnoFile,
+  parseNs4pFile,
   parseNsmpFile,
   parseSfzFile,
   parseSoundFontFile,
@@ -236,6 +237,30 @@ export class ChannelSampleLibrary {
     return target;
   }
 
+  public setPresetForChannel(
+    layerId: LayerId,
+    preset: ParsedInstrumentPreset,
+    ctx?: BaseAudioContext | null,
+    folderName?: string | null
+  ) {
+    const prev = this.getChannelState(layerId);
+    const exists = prev.presets.some((p) => p.id === preset.id);
+    const nextPresets = exists
+      ? prev.presets.map((p) => (p.id === preset.id ? preset : p))
+      : [preset];
+    this.channels.set(layerId, {
+      layerId,
+      folderName: folderName ?? prev.folderName,
+      presets: nextPresets,
+      activePresetId: preset.id,
+      warnings: [],
+    });
+    if (ctx && preset.isPlayableSample && !preset.ns4pProgram) {
+      void this.prewarmPreset(ctx, preset);
+    }
+    this.emit();
+  }
+
   public clearChannel(layerId: LayerId) {
     this.channels.delete(layerId);
     void deleteNpnoLayerFromIdb(layerId);
@@ -308,6 +333,9 @@ export class ChannelSampleLibrary {
         ) {
           const nsmpPreset = await parseNsmpFile(file, idPrefix, ctx);
           parsedPresets.push(nsmpPreset);
+        } else if (lower.endsWith('.ns4p') || lower.endsWith('.ns4')) {
+          const ns4pPreset = await parseNs4pFile(file, idPrefix);
+          parsedPresets.push(ns4pPreset);
         } else if (
           !hasSfzInBatch &&
           /\.(wav|ogg|flac|mp3|aif|aiff)$/i.test(lower)

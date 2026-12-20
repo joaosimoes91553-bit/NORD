@@ -111,7 +111,7 @@ export interface LayerConfig {
     id: string;
     name: string;
     presetName?: string;
-    format: 'sf2' | 'sf3' | 'sfz' | 'npno' | 'nsmp' | 'nsmp3' | 'nsmp4' | 'audio';
+    format: 'sf2' | 'sf3' | 'sfz' | 'npno' | 'nsmp' | 'nsmp3' | 'nsmp4' | 'ns4p' | 'audio';
     fileName: string;
     zoneCount?: number;
   } | null;

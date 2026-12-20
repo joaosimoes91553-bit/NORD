@@ -54,11 +54,32 @@ import { BayFocusMode, NdMatrixPanel } from './components/NdMatrixPanel';
 import { BottomBar, PanelViewPreset } from './components/BottomBar';
 import { AudioMidiModal, MediaAudioDevice } from './components/AudioMidiModal';
 import { Ns4ToolkitPanel } from './components/Ns4ToolkitPanel';
-import { ProgramBankGrid } from './components/ProgramBankGrid';
+import { BankDrawerTab, ProgramBankGrid } from './components/ProgramBankGrid';
+import { InternalLibraryBrowser } from './components/InternalLibraryBrowser';
 import { SplitRouterPanel } from './components/SplitRouterPanel';
 import { ChannelBanksPanel } from './components/ChannelBanksPanel';
 import { SavePresetModal } from './components/SavePresetModal';
-import { ParsedInstrumentPreset } from './audio/sampleFormats';
+import {
+  ParsedInstrumentPreset,
+  createAudioFilePreset,
+  parseNpnoFile,
+  parseNsmpFile,
+  parseSfzFile,
+  parseSoundFontFile,
+} from './audio/sampleFormats';
+import {
+  InternalLibraryEntry,
+  NATIVE_ORGAN_LIBRARY_ENTRIES,
+  discoverAutoLibrary,
+  indexFilesFromWebInput,
+  linkInternalLibraryFolder,
+  matchLibraryEntriesForNs4p,
+  readInternalLibraryEntryFile,
+} from './audio/internalLibrary';
+import {
+  extractNs4pSampleReferences,
+  parseNs4pBytesToProgram,
+} from './utils/ns4Inspector';
 import {
   ButtonStyleMode,
   PanelColorTheme,
@@ -202,6 +223,14 @@ export default function App() {
   const [showPresetGrid, setShowPresetGrid] = useState(() =>
     typeof window === 'undefined' ? true : window.innerHeight >= 580 && window.innerWidth >= 768
   );
+  const [drawerTab, setDrawerTab] = useState<BankDrawerTab>('library');
+  const [libraryEntries, setLibraryEntries] = useState<InternalLibraryEntry[]>(
+    NATIVE_ORGAN_LIBRARY_ENTRIES
+  );
+  const [libraryFolderLabel, setLibraryFolderLabel] = useState<string | null>(null);
+  const [libraryScanning, setLibraryScanning] = useState(false);
+  const [libraryLoadingId, setLibraryLoadingId] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
   const [isSaveModalOpen, setIsSaveModalOpen] = useState(false);
   const [zoomScale, setZoomScale] = useState(1.0);
@@ -1782,7 +1811,254 @@ export default function App() {
     URL.revokeObjectURL(url);
   }, []);
 
-  const handleImportPatch = (patch: StageProgram) => {
+  const libraryEntriesRef = useRef<InternalLibraryEntry[]>(libraryEntries);
+  libraryEntriesRef.current = libraryEntries;
+  const libraryFolderLabelRef = useRef<string | null>(libraryFolderLabel);
+  libraryFolderLabelRef.current = libraryFolderLabel;
+
+  const mergeWithNativeOrgans = useCallback((discovered: InternalLibraryEntry[]) => {
+    const nativeIds = new Set(NATIVE_ORGAN_LIBRARY_ENTRIES.map((e) => e.id));
+    const filtered = discovered.filter((e) => !nativeIds.has(e.id));
+    return [...NATIVE_ORGAN_LIBRARY_ENTRIES, ...filtered];
+  }, []);
+
+  const handleRefreshLibrary = useCallback(async () => {
+    setLibraryScanning(true);
+    setLibraryError(null);
+    try {
+      const res = await discoverAutoLibrary();
+      setLibraryEntries(mergeWithNativeOrgans(res.entries));
+      setLibraryFolderLabel(res.folderLabel);
+    } catch (err) {
+      setLibraryError(err instanceof Error ? err.message : 'Erro ao atualizar biblioteca.');
+    } finally {
+      setLibraryScanning(false);
+    }
+  }, [mergeWithNativeOrgans]);
+
+  useEffect(() => {
+    void handleRefreshLibrary();
+  }, [handleRefreshLibrary]);
+
+  const handleLinkLibraryFolder = useCallback(async (): Promise<'linked' | 'cancelled' | 'fallback-input'> => {
+    const win = window as Window & {
+      electronAPI?: { library?: unknown };
+      showDirectoryPicker?: unknown;
+    };
+    const hasNativePicker =
+      Boolean(win.electronAPI?.library) || typeof win.showDirectoryPicker === 'function';
+    if (!hasNativePicker) {
+      return 'fallback-input';
+    }
+    setLibraryScanning(true);
+    setLibraryError(null);
+    try {
+      const res = await linkInternalLibraryFolder();
+      if (!res) return 'cancelled';
+      setLibraryEntries(mergeWithNativeOrgans(res.entries));
+      setLibraryFolderLabel(res.folderLabel);
+      setParamHint(`BIBLIOTECA · ${res.entries.length} arquivos indexados (${res.folderLabel ?? 'pasta'})`);
+      return 'linked';
+    } catch (err) {
+      setLibraryError(err instanceof Error ? err.message : 'Falha ao vincular pasta.');
+      return 'cancelled';
+    } finally {
+      setLibraryScanning(false);
+    }
+  }, [mergeWithNativeOrgans]);
+
+  const handleWebLibraryFiles = useCallback(
+    async (files: FileList) => {
+      setLibraryScanning(true);
+      setLibraryError(null);
+      try {
+        const res = await indexFilesFromWebInput(files);
+        setLibraryEntries(mergeWithNativeOrgans(res.entries));
+        setLibraryFolderLabel(res.folderLabel);
+        setParamHint(`BIBLIOTECA · ${res.entries.length} arquivos indexados (${res.folderLabel})`);
+      } catch (err) {
+        setLibraryError(err instanceof Error ? err.message : 'Falha ao indexar pasta.');
+      } finally {
+        setLibraryScanning(false);
+      }
+    },
+    [mergeWithNativeOrgans]
+  );
+
+  const loadSampleEntryIntoSlot = useCallback(
+    async (entry: InternalLibraryEntry, slot: LayerId) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      await eng.ensureStarted().catch(() => false);
+      const ctx = eng.getContext();
+      const file = await readInternalLibraryEntryFile(entry);
+      const lower = file.name.toLowerCase();
+      const idPrefix = `lib-${slot}-${Date.now().toString(36)}`;
+      let preset: ParsedInstrumentPreset | null = null;
+
+      if (lower.endsWith('.npno')) {
+        preset = await parseNpnoFile(file, idPrefix, ctx);
+      } else if (
+        lower.endsWith('.nsmp4') ||
+        lower.endsWith('.nsmp3') ||
+        lower.endsWith('.nsmp')
+      ) {
+        preset = await parseNsmpFile(file, idPrefix, ctx);
+      } else if (lower.endsWith('.sf2') || lower.endsWith('.sf3')) {
+        const list = await parseSoundFontFile(file, idPrefix);
+        preset = list[0] ?? null;
+      } else if (lower.endsWith('.sfz')) {
+        const sfzText = await file.text();
+        const folderMap = new Map<string, File>();
+        const relDir = entry.relPath.includes('/')
+          ? entry.relPath.slice(0, entry.relPath.lastIndexOf('/')).toLowerCase()
+          : '';
+        const referencedNames = Array.from(
+          new Set(
+            Array.from(sfzText.matchAll(/sample\s*=\s*([^\r\n]+)/gi)).map((m) =>
+              m[1].trim().replace(/\\/g, '/').toLowerCase()
+            )
+          )
+        );
+        const candidates = libraryEntriesRef.current.filter(
+          (e) =>
+            e.source !== 'native-organ' &&
+            /\.(wav|ogg|flac|mp3|aif|aiff)$/i.test(e.fileName) &&
+            (e.relPath.toLowerCase().startsWith(relDir) ||
+              referencedNames.some((r) => r.endsWith(e.fileName.toLowerCase())))
+        );
+        for (const cand of candidates) {
+          const matchRef = referencedNames.some(
+            (r) =>
+              r === cand.fileName.toLowerCase() ||
+              r.endsWith(`/${cand.fileName.toLowerCase()}`) ||
+              cand.relPath.toLowerCase().endsWith(r)
+          );
+          if (!matchRef) continue;
+          try {
+            const sfFile = cand.file ?? (await readInternalLibraryEntryFile(cand));
+            folderMap.set(cand.fileName.toLowerCase(), sfFile);
+            folderMap.set(cand.relPath.replace(/\\/g, '/').toLowerCase(), sfFile);
+          } catch {
+            // Skip unreadable sibling
+          }
+        }
+        preset = await parseSfzFile(file, folderMap, idPrefix);
+      } else if (/\.(wav|ogg|flac|mp3|aif|aiff)$/i.test(lower)) {
+        preset = createAudioFilePreset(file, idPrefix);
+      }
+
+      if (!preset) {
+        throw new Error(`Não foi possível decodificar "${entry.fileName}".`);
+      }
+
+      eng.sampleLibrary.setPresetForChannel(slot, preset, ctx, libraryFolderLabelRef.current);
+      handleUpdateLayer(slot, {
+        enabled: true,
+        customInstrument: {
+          id: preset.id,
+          name: preset.name,
+          presetName: preset.presetName,
+          format: preset.format,
+          fileName: preset.fileName,
+          zoneCount: preset.zones.length,
+        },
+      });
+      if (slot === 'pianoA' || slot === 'pianoB') setActivePianoLayer(slot);
+      else if (slot === 'organA' || slot === 'organB') setActiveOrganLayer(slot);
+      else setActiveSynthLayer(slot);
+    },
+    [handleUpdateLayer]
+  );
+
+  const autoMatchNs4pSamples = useCallback(
+    async (refs: string[]) => {
+      if (refs.length === 0 || libraryEntriesRef.current.length === 0) return;
+      const { pianoEntry, synthEntry } = matchLibraryEntriesForNs4p(
+        refs,
+        libraryEntriesRef.current
+      );
+      const tasks: Promise<void>[] = [];
+      if (pianoEntry) {
+        tasks.push(
+          loadSampleEntryIntoSlot(pianoEntry, 'pianoA').catch(() => undefined)
+        );
+      }
+      if (synthEntry) {
+        tasks.push(
+          loadSampleEntryIntoSlot(synthEntry, 'synthA').catch(() => undefined)
+        );
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+      }
+    },
+    [loadSampleEntryIntoSlot]
+  );
+
+  const handleUnloadLibrarySlot = useCallback(
+    (layerId: LayerId) => {
+      engineRef.current?.sampleLibrary.clearChannel(layerId);
+      handleUpdateLayer(layerId, { customInstrument: null, enabled: false });
+      setParamHint(`${layerId.toUpperCase()} · Slot descarregado`);
+    },
+    [handleUpdateLayer]
+  );
+
+  const handleSelectLibraryEntry = useCallback(
+    async (entry: InternalLibraryEntry, targetSlot?: LayerId) => {
+      setLibraryError(null);
+      if (entry.source === 'native-organ' && entry.organPreset) {
+        const slot: 'organA' | 'organB' =
+          targetSlot === 'organB' ? 'organB' : 'organA';
+        engineRef.current?.sampleLibrary.clearChannel(slot);
+        handleUpdateOrgan(slot, entry.organPreset);
+        handleUpdateLayer(slot, { enabled: true, customInstrument: null });
+        setActiveOrganLayer(slot);
+        setParamHint(`${slot.toUpperCase()} · ${entry.name} (Motor Organ)`);
+        return;
+      }
+
+      setLibraryLoadingId(entry.id);
+      try {
+        if (entry.format === 'ns4p') {
+          const file = await readInternalLibraryEntryFile(entry);
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const refs = extractNs4pSampleReferences(bytes, file.name);
+          const parsedProgram = parseNs4pBytesToProgram(bytes, file.name, 0);
+          const cloned = cloneProgram(parsedProgram);
+          programRef.current = cloned;
+          engineRef.current?.updateProgram(cloned);
+          setProgram(cloned);
+          setSelectedProgramId(cloned.id);
+          setParamHint(`NS4P · ${cloned.name} carregado`);
+          if (refs.length > 0) {
+            void autoMatchNs4pSamples(refs);
+          }
+          return;
+        }
+
+        const slot: LayerId =
+          targetSlot ??
+          (entry.sectionEngine === 'piano'
+            ? 'pianoA'
+            : entry.sectionEngine === 'organ'
+              ? 'organA'
+              : 'synthA');
+        await loadSampleEntryIntoSlot(entry, slot);
+        setParamHint(`${slot.toUpperCase()} · ${entry.name} (${entry.format.toUpperCase()})`);
+      } catch (err) {
+        setLibraryError(
+          err instanceof Error ? err.message : `Erro ao carregar "${entry.name}".`
+        );
+      } finally {
+        setLibraryLoadingId(null);
+      }
+    },
+    [autoMatchNs4pSamples, handleUpdateLayer, handleUpdateOrgan, loadSampleEntryIntoSlot]
+  );
+
+  const handleImportPatch = (patch: StageProgram, refs?: string[]) => {
     handlePanic();
     const cloned = cloneProgram(patch);
     setPrograms((prev) => {
@@ -1794,6 +2070,16 @@ export default function App() {
     setSelectedProgramId(cloned.id);
     setProgram(cloned);
     setActiveModal('none');
+    const inferredRefs =
+      refs && refs.length > 0
+        ? refs
+        : cloned.layers.pianoA.customInstrument?.format === 'ns4p' ||
+            cloned.layers.synthA.customInstrument?.format === 'ns4p'
+          ? [cloned.name]
+          : [];
+    if (inferredRefs.length > 0) {
+      void autoMatchNs4pSamples(inferredRefs);
+    }
   };
 
   const handleImportBank = (patches: StageProgram[]) => {
@@ -2072,6 +2358,25 @@ export default function App() {
           selectedProgramId={selectedProgramId}
           expanded={showPresetGrid}
           showKeybed={showKeybed}
+          drawerTab={drawerTab}
+          onChangeDrawerTab={setDrawerTab}
+          libraryBrowserNode={
+            <InternalLibraryBrowser
+              program={program}
+              entries={libraryEntries}
+              folderLabel={libraryFolderLabel}
+              isScanning={libraryScanning}
+              loadingEntryId={libraryLoadingId}
+              errorMsg={libraryError}
+              onLinkFolder={handleLinkLibraryFolder}
+              onWebFilesSelected={(files) => void handleWebLibraryFiles(files)}
+              onRefreshLibrary={() => void handleRefreshLibrary()}
+              onSelectEntry={(entry, slot) => void handleSelectLibraryEntry(entry, slot)}
+              onUnloadSlot={handleUnloadLibrarySlot}
+              onOpenExternalImport={() => setActiveModal('sonido')}
+              onClose={() => setShowPresetGrid(false)}
+            />
+          }
           onToggleExpanded={handleTogglePresetGrid}
           onToggleKeybed={handleToggleKeybed}
           onSelectProgram={handleSelectProgram}
@@ -2172,6 +2477,7 @@ export default function App() {
                       audioEngine={engineRef.current}
                       onUpdateLayer={handleUpdateLayer}
                       onApplyNordHint={handleApplyNordHint}
+                      onImportNs4pProgram={handleImportPatch}
                     />
                   ) : (
                     <>

@@ -10,6 +10,7 @@
   },
   "files": [
     "dist/**/*",
+    "!dist/library/**/*",
     "electron/**/*",
     "scripts/asio-bridge.mjs",
     "package.json",
@@ -24,6 +25,12 @@
     "node_modules/@julusian/midi/**/*",
     "node_modules/pkg-prebuilds/**/*",
     "node_modules/node-addon-api/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "public/library",
+      "to": "library"
+    }
   ],
   "asarUnpack": [
     "scripts/asio-bridge.mjs",

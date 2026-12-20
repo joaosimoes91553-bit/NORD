@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "asio:bridge": "node scripts/asio-bridge.mjs"
+    "asio:bridge": "node scripts/asio-bridge.mjs",
+    "library:index": "node scripts/generate-library-manifest.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

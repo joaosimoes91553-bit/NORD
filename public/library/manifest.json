@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Pasta automática da Biblioteca Interna do EN Stage IV. Coloque arquivos .npno, .nsmp, .nsmp3, .nsmp4, .ns4p, .sf2, .sf3, .sfz ou .wav/.ogg/.flac dentro das subpastas correspondentes (PIANO/Grand, PIANO/Digital, PIANO/Upright, SYNTH/Pads, etc.). Este manifest é gerado automaticamente.",
+  "entries": []
+}

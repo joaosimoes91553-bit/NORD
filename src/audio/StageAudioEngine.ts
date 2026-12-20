@@ -56,18 +56,35 @@ const FX_SWITCH_RAMP_SEC = 0.004;
 
 const FADED_NPNO_BUFFERS = new WeakSet<AudioBuffer>();
 
-/** Ensures non-looped .NPNO buffers end strictly at zero to eliminate tail clicks/pops. */
+/** Ensures non-looped buffers end cleanly at zero, applying a longer musical taper if the tail is still audible. */
 function ensureCleanNonLoopedTail(buffer: AudioBuffer, hasLoop: boolean) {
   if (hasLoop || FADED_NPNO_BUFFERS.has(buffer)) return;
   FADED_NPNO_BUFFERS.add(buffer);
   const len = buffer.length;
   if (len <= 256) return;
-  const fadeSamples = Math.min(96, Math.floor(len * 0.05));
+
+  // Measure RMS energy near the very end to detect truncated (abruptly ending) tails
+  const probeCount = Math.min(2048, Math.floor(len * 0.1));
+  let tailSumSq = 0;
+  let totalSamples = 0;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    const probeStart = len - probeCount;
+    for (let i = probeStart; i < len; i++) {
+      const s = data[i];
+      tailSumSq += s * s;
+    }
+    totalSamples += probeCount;
+  }
+  const tailRms = totalSamples > 0 ? Math.sqrt(tailSumSq / totalSamples) : 0;
+
+  // Already silent tail -> tiny anti-click zero taper; audible tail -> smooth fade-out up to ~240ms
+  const maxAudibleFade = Math.min(Math.floor(buffer.sampleRate * 0.24), Math.floor(len * 0.35));
+  const fadeSamples = tailRms > 0.004 ? Math.max(96, maxAudibleFade) : Math.min(96, Math.floor(len * 0.05));
   const start = len - fadeSamples;
   for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
     const data = buffer.getChannelData(ch);
     for (let i = 0; i < fadeSamples; i++) {
-      // Smooth raised-cosine taper from 1 down to exact 0
       const w = 0.5 * (1 + Math.cos((Math.PI * (i + 1)) / fadeSamples));
       data[start + i] *= w;
     }
@@ -77,27 +94,35 @@ function ensureCleanNonLoopedTail(buffer: AudioBuffer, hasLoop: boolean) {
 
 const SMOOTHED_LOOP_BUFFERS = new WeakMap<AudioBuffer, string>();
 
-/** Applies a short equal-power crossfade at the sustain loop seam once per buffer to eliminate audible cuts/clicks. */
-function ensureSmoothLoopSeam(buffer: AudioBuffer, loopStartSec: number, loopEndSec: number) {
+/** Applies an equal-power crossfade at the sustain loop seam once per buffer to eliminate audible cuts/clicks. */
+function ensureSmoothLoopSeam(
+  buffer: AudioBuffer,
+  loopStartSec: number,
+  loopEndSec: number,
+  forceBlend = false
+) {
   const sr = buffer.sampleRate;
   const len = buffer.length;
   const startIdx = Math.max(0, Math.min(len - 1, Math.round(loopStartSec * sr)));
   const endIdx = Math.max(startIdx + 1, Math.min(len, Math.round(loopEndSec * sr)));
   const loopLen = endIdx - startIdx;
-  if (loopLen < 2048 || startIdx < 64) return;
-  const sig = `${startIdx}:${endIdx}`;
+  if (loopLen < 1024 || startIdx < 64) return;
+  const sig = `${startIdx}:${endIdx}:${forceBlend ? 'f' : 'n'}`;
   if (SMOOTHED_LOOP_BUFFERS.get(buffer) === sig) return;
   SMOOTHED_LOOP_BUFFERS.set(buffer, sig);
 
-  let maxJump = 0;
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const data = buffer.getChannelData(ch);
-    const jump = Math.abs(data[endIdx - 1] - data[startIdx]);
-    if (jump > maxJump) maxJump = jump;
+  if (!forceBlend) {
+    let maxJump = 0;
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const data = buffer.getChannelData(ch);
+      const jump = Math.abs(data[endIdx - 1] - data[startIdx]);
+      if (jump > maxJump) maxJump = jump;
+    }
+    if (maxJump <= 0.02) return;
   }
-  if (maxJump <= 0.03) return;
 
-  const xfLen = Math.min(256, Math.floor(loopLen * 0.1), startIdx);
+  const maxXf = forceBlend ? 4096 : 1024;
+  const xfLen = Math.min(maxXf, Math.floor(loopLen * 0.2), startIdx);
   if (xfLen < 32) return;
   for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
     const data = buffer.getChannelData(ch);
@@ -110,6 +135,117 @@ function ensureSmoothLoopSeam(buffer: AudioBuffer, loopStartSec: number, loopEnd
       data[tailPos] = data[tailPos] * wOut + data[leadPos] * wIn;
     }
   }
+}
+
+/** Measures RMS energy over a normalized time window [startRatio..endRatio] of an AudioBuffer. */
+function measureBufferRegionRms(buffer: AudioBuffer, startRatio: number, endRatio: number): number {
+  const len = buffer.length;
+  const s = Math.max(0, Math.min(len - 1, Math.floor(len * startRatio)));
+  const e = Math.max(s + 1, Math.min(len, Math.floor(len * endRatio)));
+  const span = e - s;
+  const step = Math.max(1, Math.floor(span / 256));
+  const data = buffer.getChannelData(0);
+  let sumSq = 0;
+  let count = 0;
+  for (let i = s; i < e; i += step) {
+    const v = data[i];
+    sumSq += v * v;
+    count++;
+  }
+  return count > 0 ? Math.sqrt(sumSq / count) : 0;
+}
+
+/**
+ * Configures seamless looping for sample/synth playback.
+ * Sustaining buffers get a crossfaded interior loop (never restarting from the attack),
+ * while decaying or one-shot buffers get a smooth non-looped tail taper so they never cut off dead.
+ */
+function configureSampleZoneLoop(src: AudioBufferSourceNode, buf: AudioBuffer, zone: SampleZoneSpec): boolean {
+  const dur = buf.duration;
+  if (dur <= 0.002) return false;
+
+  if (zone.loopMode !== 'continuous' && zone.loopMode !== 'sustain') {
+    ensureCleanNonLoopedTail(buf, false);
+    return false;
+  }
+
+  const rawLoopStart =
+    zone.loopStartSec ??
+    (zone.loopStartFrames !== undefined ? zone.loopStartFrames / buf.sampleRate : undefined);
+  const rawLoopEnd =
+    zone.loopEndSec ??
+    (zone.loopEndFrames !== undefined ? zone.loopEndFrames / buf.sampleRate : undefined);
+
+  const hasUsableBounds =
+    rawLoopStart !== undefined &&
+    rawLoopEnd !== undefined &&
+    rawLoopStart >= 0 &&
+    rawLoopEnd > rawLoopStart + 0.002 &&
+    rawLoopStart < dur - 0.008;
+
+  if (hasUsableBounds && rawLoopStart !== undefined && rawLoopEnd !== undefined) {
+    const clampedStart = rawLoopStart;
+    const clampedEnd = Math.min(dur, rawLoopEnd);
+    const isFullFileLoop =
+      clampedStart <= 0.01 &&
+      clampedEnd >= dur - 0.03 &&
+      dur > 0.4;
+
+    if (!isFullFileLoop && clampedEnd - clampedStart > 0.002) {
+      ensureSmoothLoopSeam(buf, clampedStart, clampedEnd, false);
+      src.loop = true;
+      src.loopStart = clampedStart;
+      src.loopEnd = clampedEnd;
+      return true;
+    }
+
+    if (isFullFileLoop) {
+      const bodyRms = measureBufferRegionRms(buf, 0.08, 0.48);
+      const tailRms = measureBufferRegionRms(buf, 0.72, 0.96);
+      if (tailRms >= bodyRms * 0.18 && tailRms > 0.005) {
+        // Loop steady interior sustain body with a long equal-power crossfade instead of restarting attack
+        const sStart = Math.max(0.08, dur * 0.30);
+        const sEnd = Math.min(dur - 0.005, dur * 0.90);
+        if (sEnd - sStart > 0.08) {
+          ensureSmoothLoopSeam(buf, sStart, sEnd, true);
+          src.loop = true;
+          src.loopStart = sStart;
+          src.loopEnd = sEnd;
+          return true;
+        }
+      }
+      // Decaying sample -> fade out gracefully rather than pumping the attack
+      ensureCleanNonLoopedTail(buf, false);
+      return false;
+    }
+  }
+
+  // Missing or out-of-range loop points on a loop-enabled zone
+  if (dur <= 0.08) {
+    src.loop = true;
+    src.loopStart = 0;
+    src.loopEnd = dur;
+    return true;
+  }
+
+  if (dur > 0.25) {
+    const bodyRms = measureBufferRegionRms(buf, 0.08, 0.48);
+    const tailRms = measureBufferRegionRms(buf, 0.72, 0.96);
+    if (tailRms >= bodyRms * 0.18 && tailRms > 0.005) {
+      const sStart = Math.max(0.08, dur * 0.30);
+      const sEnd = Math.min(dur - 0.005, dur * 0.90);
+      if (sEnd - sStart > 0.08) {
+        ensureSmoothLoopSeam(buf, sStart, sEnd, true);
+        src.loop = true;
+        src.loopStart = sStart;
+        src.loopEnd = sEnd;
+        return true;
+      }
+    }
+  }
+
+  ensureCleanNonLoopedTail(buf, false);
+  return false;
 }
 
 function snapParam(param: AudioParam, target: number, now: number, rampSec = FX_SWITCH_RAMP_SEC) {
@@ -1719,7 +1855,7 @@ function triggerLayerVoice(
           src.playbackRate.setValueAtTime(initRate, safeWhen);
           src.detune.value = chosenFineTune;
 
-          if (!shortGrace && hasLoop && loopEndSec > loopStartSec) {
+          if (!shortGrace && hasLoop && loopEndSec > loopStartSec && loopStartSec < buffer.duration - 0.005) {
             src.loop = true;
             src.loopStart = loopStartSec;
             src.loopEnd = Math.min(buffer.duration, loopEndSec);
@@ -1763,7 +1899,7 @@ function triggerLayerVoice(
               uniSrc.playbackRate.setValueAtTime(initRate, safeWhen);
               const detuneSpread = unisonLvl === 1 ? 5.5 : unisonLvl === 2 ? 9.5 : 14;
               uniSrc.detune.value = chosenFineTune + (midiNote % 2 === 0 ? detuneSpread : -detuneSpread);
-              if (hasLoop && loopEndSec > loopStartSec) {
+              if (hasLoop && loopEndSec > loopStartSec && loopStartSec < buffer.duration - 0.005) {
                 uniSrc.loop = true;
                 uniSrc.loopStart = loopStartSec;
                 uniSrc.loopEnd = Math.min(buffer.duration, loopEndSec);
@@ -1916,6 +2052,7 @@ function triggerLayerVoice(
 
       let cancelled = false;
       let stoppedSample = false;
+      let endedNaturally = false;
       let remainingSources = 0;
       const startZoneSource = (zone: SampleZoneSpec, buf: AudioBuffer) => {
         if (cancelled) return;
@@ -1925,41 +2062,7 @@ function triggerLayerVoice(
           const semitones = shiftedMidi - zone.rootKey + zone.tuneCents / 100;
           src.playbackRate.setValueAtTime(Math.pow(2, semitones / 12), Math.max(t0, ctx.currentTime));
 
-          if (zone.loopMode === 'continuous' || zone.loopMode === 'sustain') {
-            const rawLoopStart =
-              zone.loopStartSec ??
-              (zone.loopStartFrames !== undefined ? zone.loopStartFrames / buf.sampleRate : undefined);
-            const rawLoopEnd =
-              zone.loopEndSec ??
-              (zone.loopEndFrames !== undefined ? zone.loopEndFrames / buf.sampleRate : undefined);
-
-            if (
-              rawLoopStart !== undefined &&
-              rawLoopEnd !== undefined &&
-              rawLoopStart >= 0 &&
-              rawLoopEnd > rawLoopStart &&
-              rawLoopStart < buf.duration - 0.005 &&
-              rawLoopEnd <= buf.duration + 0.15
-            ) {
-              const clampedStart = rawLoopStart;
-              const clampedEnd = Math.min(buf.duration, rawLoopEnd);
-              const isBrokenFullFileLoop =
-                clampedStart <= 0.005 &&
-                clampedEnd >= buf.duration - 0.02 &&
-                buf.duration > 0.5;
-              if (!isBrokenFullFileLoop && clampedEnd - clampedStart > 0.002) {
-                ensureSmoothLoopSeam(buf, clampedStart, clampedEnd);
-                src.loop = true;
-                src.loopStart = clampedStart;
-                src.loopEnd = clampedEnd;
-              }
-            } else if (zone.loopMode === 'continuous' && buf.duration > 0.002 && buf.duration <= 0.08) {
-              // Allow full-buffer looping only for tiny single-cycle wavetables (never normal instrument samples)
-              src.loop = true;
-              src.loopStart = 0;
-              src.loopEnd = buf.duration;
-            }
-          }
+          configureSampleZoneLoop(src, buf, zone);
 
           // RMS scaling prevents stereo L+R SF2/SF3 zone pairs from dropping by -6 dB
           const gainVal = zone.gain / Math.sqrt(Math.max(1, zones.length));
@@ -1989,7 +2092,8 @@ function triggerLayerVoice(
               // ignore
             }
             remainingSources = Math.max(0, remainingSources - 1);
-            if (remainingSources === 0 && (stoppedSample || cancelled)) {
+            if (remainingSources === 0) {
+              endedNaturally = true;
               cleanupVoiceNodes();
             }
           };
@@ -2055,9 +2159,9 @@ function triggerLayerVoice(
         channel,
         layerId: layer.id,
         sustained: false,
-        isStopped: () => stoppedSample,
+        isStopped: () => stoppedSample || endedNaturally,
         setPitchBend: (cents: number) => {
-          if (stoppedSample) return;
+          if (stoppedSample || endedNaturally) return;
           const now = ctx.currentTime;
           bendTargets.forEach((t) => {
             try {
@@ -2180,8 +2284,185 @@ function triggerLayerVoice(
     }
 
     releaseSec = 0.036;
+  } else if (
+    layer.customInstrument?.format === 'ns4p' &&
+    layer.engine === 'synth' &&
+    layer.synth
+  ) {
+    const syn = layer.synth;
+    const filter = ctx.createBiquadFilter();
+    filter.type = syn.filterType === 'HP24' ? 'highpass' : syn.filterType === 'BP12' ? 'bandpass' : 'lowpass';
+    const baseCutoff = wxClampCutoff(Math.max(120, Math.min(16000, syn.cutoff || 2800)), ctx.sampleRate);
+    filter.Q.value = Math.max(0.4, Math.min(10, syn.resonance || 1.2));
+    const envPeakCut = wxClampCutoff(
+      Math.min(18000, baseCutoff + (syn.envAmount ?? 0.3) * 6500 * (0.35 + (velocity / 127) * 0.65)),
+      ctx.sampleRate
+    );
+    const att = Math.max(0.004, syn.attack ?? 0.04);
+    const dec = Math.max(0.04, syn.decay ?? 0.5);
+    const sustLvl = Math.max(0.02, Math.min(1, syn.sustain ?? 0.7));
+    filter.frequency.setValueAtTime(Math.max(100, baseCutoff * 0.65), t0);
+    filter.frequency.linearRampToValueAtTime(envPeakCut, t0 + att);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(120, baseCutoff), t0 + att + dec);
+    filter.connect(voiceGain);
+
+    const oscSpecs: Array<{ type: OscillatorType; detune: number; ratio: number; gain: number }> =
+      syn.waveform === 'FM Bell'
+        ? [
+            { type: 'sine', detune: 0, ratio: 1, gain: 0.72 },
+            { type: 'triangle', detune: 3, ratio: 2, gain: 0.28 },
+          ]
+        : syn.waveform === 'Square'
+          ? [
+              { type: 'square', detune: -(syn.detune ?? 6) * 0.5, ratio: 1, gain: 0.42 },
+              { type: 'sawtooth', detune: (syn.detune ?? 6) * 0.5, ratio: 1, gain: 0.28 },
+            ]
+          : syn.waveform === 'Saw'
+            ? [
+                { type: 'sawtooth', detune: -(syn.detune ?? 8) * 0.5, ratio: 1, gain: 0.45 },
+                { type: 'triangle', detune: (syn.detune ?? 8) * 0.5, ratio: 0.5, gain: 0.25 },
+              ]
+            : [
+                { type: 'sawtooth', detune: -(syn.detune ?? 14), ratio: 1, gain: 0.34 },
+                { type: 'sawtooth', detune: 0, ratio: 1, gain: 0.36 },
+                { type: 'sawtooth', detune: syn.detune ?? 14, ratio: 1, gain: 0.34 },
+              ];
+
+    const peak = effectiveGain * 0.56;
+    voiceGain.gain.setValueAtTime(0.0001, t0);
+    voiceGain.gain.linearRampToValueAtTime(peak, t0 + att);
+    voiceGain.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * sustLvl), t0 + att + dec);
+
+    let activeOscs = 0;
+    oscSpecs.forEach((spec) => {
+      const osc = ctx.createOscillator();
+      osc.type = spec.type;
+      osc.frequency.setValueAtTime(freq * spec.ratio, t0);
+      osc.detune.setValueAtTime(spec.detune, t0);
+      const oGain = ctx.createGain();
+      oGain.gain.value = spec.gain;
+      osc.connect(oGain);
+      oGain.connect(filter);
+      activeOscs++;
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          oGain.disconnect();
+        } catch {
+          // ignore
+        }
+        activeOscs = Math.max(0, activeOscs - 1);
+        if (activeOscs === 0) {
+          try {
+            filter.disconnect();
+          } catch {
+            // ignore
+          }
+          cleanupVoiceNodes();
+        }
+      };
+      osc.start(t0);
+      bendTargets.push({ param: osc.detune, baseDetune: spec.detune });
+      stopCallbacks.push((tStop) => {
+        try {
+          osc.stop(tStop);
+        } catch {
+          // ignore
+        }
+      });
+    });
+
+    modWheelHandler = (amt: number) => {
+      const now = ctx.currentTime;
+      filter.frequency.setTargetAtTime(wxClampCutoff(baseCutoff + amt * 4800, ctx.sampleRate), now, 0.02);
+    };
+    releaseSec = Math.max(0.08, Math.min(4.0, syn.release ?? 0.55));
+  } else if (
+    layer.customInstrument?.format === 'ns4p' &&
+    layer.engine === 'piano' &&
+    layer.piano
+  ) {
+    const pno = layer.piano;
+    const isEp = pno.model === 'Rhodes EP' || pno.model === 'Wurlitzer' || pno.model === 'Digital Piano';
+    const isClav = pno.model === 'Clavinet';
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    const velBright = 0.4 + (velocity / 127) * 0.6;
+    const startCut = wxClampCutoff(
+      (isClav ? 5800 : isEp ? 3400 : 4600) * (0.55 + (pno.brightness ?? 0.7) * 0.75) * velBright,
+      ctx.sampleRate
+    );
+    const tailCut = wxClampCutoff(isEp ? 950 : isClav ? 1200 : 880, ctx.sampleRate);
+    lp.frequency.setValueAtTime(startCut, t0);
+    lp.frequency.exponentialRampToValueAtTime(tailCut, t0 + (isClav ? 0.45 : 1.4));
+    lp.Q.value = isClav ? 2.2 : 0.7;
+    lp.connect(voiceGain);
+
+    const harmonics: Array<{ type: OscillatorType; ratio: number; gain: number; decay: number }> = isEp
+      ? [
+          { type: 'sine', ratio: 1, gain: 0.72, decay: pno.decay ?? 2.6 },
+          { type: 'triangle', ratio: 2, gain: 0.24, decay: (pno.decay ?? 2.6) * 0.6 },
+          { type: 'sine', ratio: 4, gain: 0.14, decay: 0.45 },
+        ]
+      : isClav
+        ? [
+            { type: 'sawtooth', ratio: 1, gain: 0.48, decay: 0.9 },
+            { type: 'square', ratio: 2, gain: 0.22, decay: 0.55 },
+          ]
+        : [
+            { type: 'triangle', ratio: 1, gain: 0.68, decay: pno.decay ?? 3.2 },
+            { type: 'sine', ratio: 2, gain: 0.26, decay: (pno.decay ?? 3.2) * 0.7 },
+            { type: 'sawtooth', ratio: 3, gain: 0.08, decay: 0.65 },
+          ];
+
+    const peak = effectiveGain * 0.72;
+    const bodyDecay = Math.max(0.8, Math.min(8, pno.decay ?? 2.8));
+    voiceGain.gain.setValueAtTime(0.0001, t0);
+    voiceGain.gain.linearRampToValueAtTime(peak, t0 + 0.004);
+    voiceGain.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * 0.08), t0 + bodyDecay);
+
+    let activeOscs = 0;
+    harmonics.forEach((h) => {
+      const osc = ctx.createOscillator();
+      osc.type = h.type;
+      osc.frequency.setValueAtTime(freq * h.ratio, t0);
+      const oGain = ctx.createGain();
+      oGain.gain.setValueAtTime(h.gain, t0);
+      oGain.gain.exponentialRampToValueAtTime(0.0005, t0 + Math.max(0.25, h.decay));
+      osc.connect(oGain);
+      oGain.connect(lp);
+      activeOscs++;
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          oGain.disconnect();
+        } catch {
+          // ignore
+        }
+        activeOscs = Math.max(0, activeOscs - 1);
+        if (activeOscs === 0) {
+          try {
+            lp.disconnect();
+          } catch {
+            // ignore
+          }
+          cleanupVoiceNodes();
+        }
+      };
+      osc.start(t0);
+      bendTargets.push({ param: osc.detune, baseDetune: 0 });
+      stopCallbacks.push((tStop) => {
+        try {
+          osc.stop(tStop);
+        } catch {
+          // ignore
+        }
+      });
+    });
+
+    releaseSec = pno.softRelease ? 0.65 : 0.24;
   } else {
-    // Somente Organ usa síntese nativa; Piano e Synth tocam exclusivamente via timbres carregados em LOAD (.sf2, .sf3, .sfz, áudio).
+    // Somente Organ (e programas .ns4p sem sample vinculado) usam síntese nativa; demais Piano/Synth usam amostras carregadas em LOAD / Biblioteca.
     cleanupVoiceNodes();
     return null;
   }

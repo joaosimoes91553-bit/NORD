@@ -21,6 +21,7 @@ interface ChannelBanksPanelProps {
   audioEngine: StageAudioEngine;
   onUpdateLayer: (id: LayerId, patch: Partial<LayerConfig>) => void;
   onApplyNordHint: (layerId: LayerId, preset: ParsedInstrumentPreset) => void;
+  onImportNs4pProgram?: (program: StageProgram, refs?: string[]) => void;
 }
 
 interface ChannelMeta {
@@ -60,7 +61,7 @@ const CHANNEL_GROUPS: Array<{ title: string; subtitle: string; items: ChannelMet
 ];
 
 const ACCEPTED_EXTENSIONS =
-  '.sf2,.sf3,.sfz,.npno,.nsmp4,.nsmp3,.nsmp,.wav,.ogg,.flac,.mp3,.aif,.aiff';
+  '.sf2,.sf3,.sfz,.npno,.nsmp4,.nsmp3,.nsmp,.ns4p,.ns4,.wav,.ogg,.flac,.mp3,.aif,.aiff';
 
 const isAndroidOrTouchPicker = (): boolean => {
   if (typeof navigator === 'undefined') return false;
@@ -76,6 +77,7 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
   audioEngine,
   onUpdateLayer,
   onApplyNordHint,
+  onImportNs4pProgram,
 }) => {
   const [, setVersion] = useState(0);
   const [loadingLayer, setLoadingLayer] = useState<LayerId | null>(null);
@@ -90,6 +92,10 @@ export const ChannelBanksPanel: React.FC<ChannelBanksPanelProps> = ({
   const syncActivePresetToLayer = (layerId: LayerId, preset: ParsedInstrumentPreset | null) => {
     if (!preset) {
       onUpdateLayer(layerId, { customInstrument: null });
+      return;
+    }
+    if (preset.ns4pProgram && onImportNs4pProgram) {
+      onImportNs4pProgram(preset.ns4pProgram, preset.ns4pRefs);
       return;
     }
     onUpdateLayer(layerId, {

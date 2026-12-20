@@ -1,5 +1,9 @@
-import { readFileSlice } from '../utils/ns4Inspector';
-import { OrganParams, PianoParams, SynthParams } from '../types/synth';
+import {
+  extractNs4pSampleReferences,
+  parseNs4pBytesToProgram,
+  readFileSlice,
+} from '../utils/ns4Inspector';
+import { OrganParams, PianoParams, StageProgram, SynthParams } from '../types/synth';
 import {
   NORD_SAMPLE_RATE,
   NpnoRuntimeBank,
@@ -29,6 +33,7 @@ export type SampleFormatType =
   | 'nsmp'
   | 'nsmp3'
   | 'nsmp4'
+  | 'ns4p'
   | 'audio';
 
 export interface SampleZoneSpec {
@@ -64,11 +69,34 @@ export interface ParsedInstrumentPreset {
   zones: SampleZoneSpec[];
   npnoBank?: NpnoRuntimeBank;
   nsmpBank?: NsmpRuntimeBank;
+  ns4pProgram?: StageProgram;
+  ns4pRefs?: string[];
   nordFallbackHint?: {
     category: 'piano' | 'organ' | 'synth';
     pianoModel?: PianoParams['model'];
     organModel?: OrganParams['model'];
     synthPreset?: Partial<SynthParams>;
+  };
+}
+
+export async function parseNs4pFile(
+  file: File,
+  idPrefix: string
+): Promise<ParsedInstrumentPreset> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const program = parseNs4pBytesToProgram(bytes, file.name, 0);
+  const refs = extractNs4pSampleReferences(bytes, file.name);
+  return {
+    id: `${idPrefix}:ns4p:${program.name}`,
+    name: program.name,
+    presetName: `${program.name} (.ns4p)`,
+    bankLabel: `Nord Stage 4 Program (${program.category})`,
+    format: 'ns4p',
+    fileName: file.name,
+    isPlayableSample: true,
+    zones: [],
+    ns4pProgram: program,
+    ns4pRefs: refs,
   };
 }
 

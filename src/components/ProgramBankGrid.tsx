@@ -1,12 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Piano, Star } from 'lucide-react';
+import { ChevronDown, ChevronRight, Library, Piano, Star } from 'lucide-react';
 import { StageProgram } from '../types/synth';
+
+export type BankDrawerTab = 'library' | 'programs';
 
 interface ProgramBankGridProps {
   programs: StageProgram[];
   selectedProgramId: string;
   expanded: boolean;
   showKeybed: boolean;
+  drawerTab?: BankDrawerTab;
+  onChangeDrawerTab?: (tab: BankDrawerTab) => void;
+  libraryBrowserNode?: React.ReactNode;
   onToggleExpanded: () => void;
   onToggleKeybed: () => void;
   onSelectProgram: (id: string) => void;
@@ -23,6 +28,9 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
   selectedProgramId,
   expanded,
   showKeybed,
+  drawerTab = 'library',
+  onChangeDrawerTab,
+  libraryBrowserNode,
   onToggleExpanded,
   onToggleKeybed,
   onSelectProgram,
@@ -69,20 +77,26 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
       )
     : 0;
 
+  const isLibraryActive = Boolean(libraryBrowserNode) && drawerTab === 'library';
+
   return (
     <section className="safe-px shrink-0 bg-[#0D0F13] px-4 pt-1 pb-1.5 select-none">
-      {/* Control Strip: Minimal [v] arrow when collapsed (matching screenshot), full filter strip when expanded */}
+      {/* Control Strip */}
       {!expanded ? (
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={onToggleExpanded}
-              aria-label="Expandir grade de favoritos e presets"
-              title="Mostrar Favoritos & Presets"
-              className="w-6 h-5 flex items-center justify-center rounded-[3px] bg-[#191B22] border border-white/12 text-zinc-300 hover:text-white hover:bg-[#232630] cursor-pointer"
+              onClick={() => {
+                onChangeDrawerTab?.('library');
+                onToggleExpanded();
+              }}
+              aria-label="Abrir biblioteca interna de timbres"
+              title="Biblioteca Interna de Timbres"
+              className="h-5 px-1.5 flex items-center gap-1 rounded-[3px] bg-[#191B22] border border-white/12 text-zinc-200 hover:text-white hover:bg-[#232630] cursor-pointer"
             >
               <ChevronDown className="w-3.5 h-3.5" />
+              <Library className="w-3 h-3 text-[#F0A63C]" />
             </button>
             <button
               type="button"
@@ -98,43 +112,74 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
             </button>
           </div>
           <span className="text-[10px] font-sans text-[#6D7583] truncate">
-            {programs.length} presets | {activeProg ? `Programa cargado | ${activeProg.id}` : 'Banco vazio (Init Program)'} | Muestras al soltar disponibles en Piano / RESONANCIA; nivel independiente de los apagadores.
+            {programs.length} presets | {activeProg ? `Programa carregado | ${activeProg.id}` : 'Banco vazio (Init Program)'} | Biblioteca interna ao lado de TECLADO 88.
           </span>
         </div>
       ) : (
         <div className="touch-scroll-x flex items-center justify-between gap-3 border-t border-[#20222A] pt-2 overflow-x-auto">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onToggleExpanded}
-              aria-label="Recolher grade de programas"
+              aria-label="Recolher biblioteca e programas"
+              title="Recolher"
               className="w-7 h-7 flex items-center justify-center rounded-[4px] bg-[#1C1D23] border border-[#2F323D] text-zinc-300 hover:text-white hover:bg-[#262831] cursor-pointer"
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
 
-            <select
-              aria-label="Filtro do Banco de Programas"
-              value={filter}
-              onChange={(e) => {
-                setFilter(e.target.value as BankFilter);
-                setBankPage(0);
-              }}
-              className="h-8 min-w-[180px] px-3 bg-[#191A20] text-[#E6E9EF] text-[12px] font-sans font-medium rounded-[4px] border border-[#2E313B] focus:outline-none focus:border-[#9A2029] cursor-pointer"
-            >
-              <option value="Favoritos">Favoritos</option>
-              <option value="Todos">Todos os Programas</option>
-              <option value="Electric Piano">Electric Piano</option>
-              <option value="Acoustic">Acoustic Piano</option>
-              <option value="Organ">Organ</option>
-              <option value="Synth">Synth</option>
-              <option value="Performance">Performance</option>
-            </select>
+            {libraryBrowserNode && (
+              <div className="flex items-center rounded-[4px] border border-[#2E313B] bg-[#14161D] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => onChangeDrawerTab?.('library')}
+                  className={`h-7 px-2.5 flex items-center gap-1.5 text-[11px] font-sans font-bold tracking-wider uppercase rounded-[3px] transition-colors cursor-pointer ${
+                    isLibraryActive
+                      ? 'bg-[#8F1820] text-white'
+                      : 'text-[#A6AEBE] hover:text-white'
+                  }`}
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  BIBLIOTECA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeDrawerTab?.('programs')}
+                  className={`h-7 px-2.5 flex items-center gap-1.5 text-[11px] font-sans font-bold tracking-wider uppercase rounded-[3px] transition-colors cursor-pointer ${
+                    !isLibraryActive
+                      ? 'bg-[#8F1820] text-white'
+                      : 'text-[#A6AEBE] hover:text-white'
+                  }`}
+                >
+                  PROGRAMAS
+                </button>
+              </div>
+            )}
+
+            {!isLibraryActive && (
+              <select
+                aria-label="Filtro do Banco de Programas"
+                value={filter}
+                onChange={(e) => {
+                  setFilter(e.target.value as BankFilter);
+                  setBankPage(0);
+                }}
+                className="h-8 min-w-[168px] px-3 bg-[#191A20] text-[#E6E9EF] text-[12px] font-sans font-medium rounded-[4px] border border-[#2E313B] focus:outline-none focus:border-[#9A2029] cursor-pointer"
+              >
+                <option value="Favoritos">Favoritos</option>
+                <option value="Todos">Todos os Programas</option>
+                <option value="Electric Piano">Electric Piano</option>
+                <option value="Acoustic">Acoustic Piano</option>
+                <option value="Organ">Organ</option>
+                <option value="Synth">Synth</option>
+                <option value="Performance">Performance</option>
+              </select>
+            )}
 
             <button
               type="button"
               onClick={onToggleKeybed}
-              className={`h-8 px-3 flex items-center gap-1.5 text-[11px] font-sans font-semibold tracking-wider uppercase rounded-[4px] border transition-colors cursor-pointer ${
+              className={`h-8 px-3 flex items-center gap-1.5 text-[11px] font-sans font-semibold tracking-wider uppercase rounded-[4px] border transition-colors cursor-pointer whitespace-nowrap ${
                 showKeybed
                   ? 'bg-[#8F1820] text-white border-[#C42B36]'
                   : 'bg-[#1A1B21] text-[#C8CDD8] border-[#2E313B] hover:bg-[#252730] hover:text-white'
@@ -145,8 +190,8 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            {totalPages > 1 && (
+          <div className="flex items-center gap-2.5 shrink-0">
+            {!isLibraryActive && totalPages > 1 && (
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -169,7 +214,7 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
                 </button>
               </div>
             )}
-            {filter === 'Favoritos' && filtered.length > 0 && onClearFavorites && (
+            {!isLibraryActive && filter === 'Favoritos' && filtered.length > 0 && onClearFavorites && (
               <button
                 type="button"
                 onClick={onClearFavorites}
@@ -179,30 +224,40 @@ const ProgramBankGridInner: React.FC<ProgramBankGridProps> = ({
                 LIMPAR FAVS
               </button>
             )}
-            <button
-              type="button"
-              onClick={onSaveCurrentToActiveSlot}
-              title="Salvar alterações atuais neste programa"
-              className="h-8 px-3 text-[11px] font-sans font-semibold tracking-wider uppercase bg-[#1C1D24] text-[#F0C869] border border-[#473B20] rounded-[4px] hover:bg-[#2A261B] hover:text-[#FFE08C] cursor-pointer"
-            >
-              SALVAR NO SLOT
-            </button>
-            <button
-              type="button"
-              onClick={onOpenBankModal}
-              className="h-8 px-3.5 text-[11px] font-sans font-semibold tracking-wider uppercase bg-[#1C1D24] text-[#D8DCE3] border border-[#2F323D] rounded-[4px] hover:bg-[#262832] hover:text-white cursor-pointer"
-            >
-              BANCOS...
-            </button>
-            <span className="text-[12px] font-mono text-[#9096A2] tabular-nums">
-              {populatedCount} / 16
-            </span>
+            {!isLibraryActive && (
+              <>
+                <button
+                  type="button"
+                  onClick={onSaveCurrentToActiveSlot}
+                  title="Salvar alterações atuais neste programa"
+                  className="h-8 px-3 text-[11px] font-sans font-semibold tracking-wider uppercase bg-[#1C1D24] text-[#F0C869] border border-[#473B20] rounded-[4px] hover:bg-[#2A261B] hover:text-[#FFE08C] cursor-pointer"
+                >
+                  SALVAR NO SLOT
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenBankModal}
+                  className="h-8 px-3.5 text-[11px] font-sans font-semibold tracking-wider uppercase bg-[#1C1D24] text-[#D8DCE3] border border-[#2F323D] rounded-[4px] hover:bg-[#262832] hover:text-white cursor-pointer"
+                >
+                  BANCOS...
+                </button>
+                <span className="text-[12px] font-mono text-[#9096A2] tabular-nums">
+                  {populatedCount} / 16
+                </span>
+              </>
+            )}
+            {isLibraryActive && (
+              <span className="text-[11px] font-mono text-[#7E8697] truncate hidden sm:inline">
+                Até 2 timbres por seção · Clique para carregar
+              </span>
+            )}
           </div>
         </div>
       )}
 
-      {/* Collapsible 4x4 Performance Slot Grid */}
-      {expanded && (
+      {/* Expanded Body: Internal Library Browser OR 4x4 Performance Slot Grid */}
+      {expanded && isLibraryActive && libraryBrowserNode}
+      {expanded && !isLibraryActive && (
         <>
           <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {slots.map(({ slotNum, program }) => {

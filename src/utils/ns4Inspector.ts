@@ -505,12 +505,33 @@ function detectSynthProfile(textBlob: string): {
   return { detected: false, waveform: 'Supersaw', cutoff: 3500, attack: 0.02, release: 0.5 };
 }
 
+export function extractNs4pSampleReferences(bytes: Uint8Array, sourcePath = ''): string[] {
+  const strings = extractAsciiStrings(bytes, 160, Math.min(bytes.length, 256 * 1024));
+  const refs = new Set<string>();
+  const pathBase = sourcePath.split(/[\\/]/).pop()?.replace(/\.(ns4p|ns4b|ns4)$/i, '').trim() ?? '';
+  if (pathBase.length >= 3) refs.add(pathBase);
+  for (const s of strings) {
+    if (/^CBIN$/i.test(s)) continue;
+    if (/^[A-Za-z0-9][A-Za-z0-9 _\-.#()]{2,48}$/.test(s)) {
+      if (
+        /\.(npno|nsmp4?|sf2|sf3|sfz)/i.test(s) ||
+        /grand|upright|rhodes|wurli|clav|dx7|cp80|ep\d|b3|vox|farfisa|pipe|string|brass|horn|pad|choir|bell|flute|cello|violin|guitar|bass|lead|pluck|mellotron|accord|marimba|kalimba|organ/i.test(
+          s
+        )
+      ) {
+        refs.add(s.replace(/\.(npno|nsmp4?|sf2|sf3|sfz)$/i, '').trim());
+      }
+    }
+  }
+  return Array.from(refs).slice(0, 16);
+}
+
 export function parseNs4pBytesToProgram(
   bytes: Uint8Array,
   sourcePath: string,
   index = 0
 ): StageProgram {
-  const strings = extractAsciiStrings(bytes, 128, Math.min(bytes.length, 256 * 1024));
+  const strings = extractAsciiStrings(bytes, 160, Math.min(bytes.length, 256 * 1024));
   const { id, name, slotIndex } = parseProgramIdentity(sourcePath, index);
   const textBlob = `${sourcePath} ${strings.join(' ')}`;
 
@@ -621,6 +642,16 @@ export function parseNs4pBytesToProgram(
         octave: 0,
         zone: enableOrgan && enableSynth ? 'Zone2' : 'All',
         outputBus: '1-2',
+        customInstrument: enablePiano
+          ? {
+              id: `ns4p:${id}:pianoA`,
+              name: pianoModel ?? name,
+              presetName: name,
+              format: 'ns4p',
+              fileName: sourcePath.split(/[\\/]/).pop() || `${name}.ns4p`,
+              zoneCount: 0,
+            }
+          : null,
         piano: {
           model: pianoModel ?? 'White Grand',
           timbre: pianoModel === 'Rhodes EP' || pianoModel === 'Clavinet' ? 'Bright' : 'Mid',
@@ -667,6 +698,16 @@ export function parseNs4pBytesToProgram(
         octave: 0,
         zone: enableOrgan && enablePiano ? 'Zone3-4' : 'All',
         outputBus: '1-2',
+        customInstrument: enableSynth
+          ? {
+              id: `ns4p:${id}:synthA`,
+              name,
+              presetName: name,
+              format: 'ns4p',
+              fileName: sourcePath.split(/[\\/]/).pop() || `${name}.ns4p`,
+              zoneCount: 0,
+            }
+          : null,
         synth: {
           waveform: synthProfile.waveform,
           sampleName: name,

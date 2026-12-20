@@ -3,12 +3,33 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {generateLibraryManifest} from './scripts/generate-library-manifest.mjs';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'auto-index-internal-library',
+        buildStart(): void {
+          try {
+            generateLibraryManifest();
+          } catch (err) {
+            console.warn('[library] Falha ao atualizar manifest.json:', err);
+          }
+        },
+        configureServer(server): void {
+          server.middlewares.use('/library/manifest.json', (_req, res, next) => {
+            try {
+              generateLibraryManifest();
+            } catch {
+              // ignore transient fs errors while files are being copied
+            }
+            next();
+          });
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
