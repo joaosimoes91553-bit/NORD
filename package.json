@@ -1,5 +1,7 @@
 {
   "name": "react-example",
+  "description": "EN Stage IV Workstation - 3-engine, 7-layer stage synthesizer workstation.",
+  "author": "EN Stage IV",
   "private": true,
   "version": "0.0.0",
   "type": "module",

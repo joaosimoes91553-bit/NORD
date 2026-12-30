@@ -368,7 +368,7 @@ if (!gotSingleInstanceLock) {
     };
 
     const getUserLibraryDir = () => path.join(app.getPath('userData'), 'library');
-    // Mesmo caminho que o instalador (build/installer.nsh) usa: %APPDATA%\EN Stage IV\FactoryLibrary.
+    // Caminho fixo da biblioteca de fábrica no Windows: %APPDATA%\EN Stage IV\FactoryLibrary.
     // Fixo de propósito: não depende do nome que o Electron escolher para a pasta userData.
     const getFactoryLibraryDir = () =>
       path.join(app.getPath('appData'), 'EN Stage IV', 'FactoryLibrary');

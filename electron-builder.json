@@ -51,7 +51,6 @@
     ]
   },
   "nsis": {
-    "include": "build/installer.nsh",
     "artifactName": "ENStageIV-Windows10+-Setup-${arch}.${ext}",
     "oneClick": false,
     "perMachine": false,
