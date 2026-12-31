@@ -195,6 +195,142 @@ function extractAsciiStrings(bytes: Uint8Array, maxStrings = 36, scanLimitBytes 
   return found;
 }
 
+function isReadableLatinCharCode(code: number): boolean {
+  return (code >= 32 && code <= 126) || (code >= 192 && code <= 255);
+}
+
+function extractUtf16Strings(
+  bytes: Uint8Array,
+  maxStrings = 48,
+  scanLimitBytes = 512 * 1024
+): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const scanLimit = Math.min(bytes.length, scanLimitBytes);
+
+  for (const littleEndian of [true, false]) {
+    for (const align of [0, 1]) {
+      let current = '';
+      for (let i = align; i + 1 < scanLimit; i += 2) {
+        const code = littleEndian
+          ? bytes[i] | (bytes[i + 1] << 8)
+          : (bytes[i] << 8) | bytes[i + 1];
+        if (isReadableLatinCharCode(code)) {
+          current += String.fromCharCode(code);
+        } else {
+          if (current.length >= 4 && current.length <= 64 && /[A-Za-zÀ-ÿ]/.test(current)) {
+            const trimmed = current.trim();
+            if (trimmed.length >= 4 && /[A-Za-zÀ-ÿ]{2,}/.test(trimmed) && !seen.has(trimmed)) {
+              seen.add(trimmed);
+              found.push(trimmed);
+              if (found.length >= maxStrings) return found;
+            }
+          }
+          current = '';
+        }
+      }
+      if (
+        found.length < maxStrings &&
+        current.length >= 4 &&
+        current.length <= 64 &&
+        /[A-Za-zÀ-ÿ]{2,}/.test(current)
+      ) {
+        const trimmed = current.trim();
+        if (trimmed.length >= 4 && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          found.push(trimmed);
+          if (found.length >= maxStrings) return found;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function extractAllTextStringsSync(
+  bytes: Uint8Array,
+  maxStrings = 180,
+  scanLimitBytes = 1024 * 1024
+): string[] {
+  const ascii = extractAsciiStrings(bytes, maxStrings, scanLimitBytes);
+  const utf16 = extractUtf16Strings(bytes, Math.min(64, maxStrings), Math.min(scanLimitBytes, 512 * 1024));
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const s of [...ascii, ...utf16]) {
+    if (!seen.has(s)) {
+      seen.add(s);
+      merged.push(s);
+      if (merged.length >= maxStrings) break;
+    }
+  }
+  return merged;
+}
+
+async function tryInflateZlibSlice(slice: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof DecompressionStream === 'undefined' || slice.length < 6) return null;
+  try {
+    const copy = new Uint8Array(slice.byteLength);
+    copy.set(slice);
+    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('deflate'));
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const MAX_OUT = 512 * 1024;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_OUT) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractNs4pExtraStringsAsync(bytes: Uint8Array): Promise<string[]> {
+  const limit = Math.min(bytes.length - 6, 512 * 1024);
+  if (limit <= 0) return [];
+  const extra: string[] = [];
+  const seen = new Set<string>();
+  let attempts = 0;
+  for (let i = 0; i < limit && attempts < 12; i++) {
+    const cmf = bytes[i];
+    const flg = bytes[i + 1];
+    // Valid zlib header check: CMF=0x78 and (CMF*256 + FLG) % 31 === 0 and no preset dict
+    if (
+      cmf === 0x78 &&
+      (flg === 0x01 || flg === 0x5e || flg === 0x9c || flg === 0xda) &&
+      ((cmf << 8) + flg) % 31 === 0
+    ) {
+      attempts++;
+      const inflated = await tryInflateZlibSlice(bytes.subarray(i, Math.min(bytes.length, i + 256 * 1024)));
+      if (inflated && inflated.length >= 8) {
+        for (const s of extractAllTextStringsSync(inflated, 96, 256 * 1024)) {
+          if (!seen.has(s)) {
+            seen.add(s);
+            extra.push(s);
+          }
+        }
+        if (extra.length >= 120) break;
+      }
+    }
+  }
+  return extra;
+}
+
 function buildHexPreview(bytes: Uint8Array, maxBytes = 192): string[] {
   const lines: string[] = [];
   const limit = Math.min(bytes.length, maxBytes);
@@ -455,6 +591,23 @@ function parseProgramIdentity(pathOrName: string, index: number): { id: string; 
   };
 }
 
+function isGenericNs4pFileName(name: string): boolean {
+  return /^(program|patch|preset|sound|backup|untitled|new|ns4p|test|\d+|ns4-\d+)$/i.test(name.trim());
+}
+
+function pickEmbeddedProgramName(strings: string[]): string | null {
+  for (const raw of strings) {
+    const s = raw.trim();
+    if (s.length < 4 || s.length > 32) continue;
+    if (/^(CBIN|4n4p|ns4p|nsp4|s4pr|nord|clavia|head|data|prog|body|meta|ctrl|fx|zone|slot)$/i.test(s)) continue;
+    if (/\.(npno|nsmp4?|ns4p|ns4s|ns4o|sf2|sf3|sfz|wav)$/i.test(s)) continue;
+    if (!/^[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9 _\-.#()/+]*$/.test(s)) continue;
+    if (!/[A-Za-zÀ-ÿ]{3,}/.test(s)) continue;
+    return s.slice(0, 24).trim();
+  }
+  return null;
+}
+
 function detectPianoModel(textBlob: string): PianoParams['model'] | null {
   if (/white grand/i.test(textBlob)) return 'White Grand';
   if (/imperial/i.test(textBlob)) return 'Imperial Grand';
@@ -505,17 +658,30 @@ function detectSynthProfile(textBlob: string): {
   return { detected: false, waveform: 'Supersaw', cutoff: 3500, attack: 0.02, release: 0.5 };
 }
 
-export function extractNs4pSampleReferences(bytes: Uint8Array, sourcePath = ''): string[] {
-  const strings = extractAsciiStrings(bytes, 160, Math.min(bytes.length, 256 * 1024));
+export function extractNs4pSampleReferences(
+  bytes: Uint8Array,
+  sourcePath = '',
+  extraStrings: string[] = []
+): string[] {
+  const strings = [
+    ...extractAllTextStringsSync(bytes, 180, Math.min(bytes.length, 1024 * 1024)),
+    ...extraStrings,
+  ];
   const refs = new Set<string>();
   const pathBase = sourcePath.split(/[\\/]/).pop()?.replace(/\.(ns4p|ns4b|ns4)$/i, '').trim() ?? '';
+  const cleanedPathBase = pathBase
+    .replace(/^[A-Ha-h][:\-_ ]?[1-8][1-8][\s\-_.:]+/, '')
+    .replace(/^\d{1,3}[\s\-_.:]+/, '')
+    .trim();
+  if (cleanedPathBase.length >= 3) refs.add(cleanedPathBase);
   if (pathBase.length >= 3) refs.add(pathBase);
+
   for (const s of strings) {
-    if (/^CBIN$/i.test(s)) continue;
-    if (/^[A-Za-z0-9][A-Za-z0-9 _\-.#()]{2,48}$/.test(s)) {
+    if (/^(CBIN|4n4p|ns4p|nsp4|s4pr)$/i.test(s)) continue;
+    if (/^[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9 _\-.#()]{2,56}$/.test(s)) {
       if (
         /\.(npno|nsmp4?|sf2|sf3|sfz)/i.test(s) ||
-        /grand|upright|rhodes|wurli|clav|dx7|cp80|ep\d|b3|vox|farfisa|pipe|string|brass|horn|pad|choir|bell|flute|cello|violin|guitar|bass|lead|pluck|mellotron|accord|marimba|kalimba|organ/i.test(
+        /grand|upright|rhodes|wurli|clav|dx7|cp80|ep\d|b3|vox|farfisa|pipe|string|brass|horn|pad|choir|bell|flute|cello|violin|guitar|bass|lead|pluck|mellotron|accord|marimba|kalimba|organ|suit|velvet|royal|imperial|silver|amber|white|italian|sparkle|nefertiti|cathedral/i.test(
           s
         )
       ) {
@@ -523,17 +689,42 @@ export function extractNs4pSampleReferences(bytes: Uint8Array, sourcePath = ''):
       }
     }
   }
-  return Array.from(refs).slice(0, 16);
+  return Array.from(refs).slice(0, 24);
+}
+
+export async function extractNs4pSampleReferencesAsync(
+  bytes: Uint8Array,
+  sourcePath = ''
+): Promise<string[]> {
+  const extraStrings = await extractNs4pExtraStringsAsync(bytes);
+  return extractNs4pSampleReferences(bytes, sourcePath, extraStrings);
+}
+
+export async function parseNs4pBytesToProgramAsync(
+  bytes: Uint8Array,
+  sourcePath: string,
+  index = 0
+): Promise<{ program: StageProgram; refs: string[]; extraStrings: string[] }> {
+  const extraStrings = await extractNs4pExtraStringsAsync(bytes);
+  const program = parseNs4pBytesToProgram(bytes, sourcePath, index, extraStrings);
+  const refs = extractNs4pSampleReferences(bytes, sourcePath, extraStrings);
+  return { program, refs, extraStrings };
 }
 
 export function parseNs4pBytesToProgram(
   bytes: Uint8Array,
   sourcePath: string,
-  index = 0
+  index = 0,
+  extraStrings: string[] = []
 ): StageProgram {
-  const strings = extractAsciiStrings(bytes, 160, Math.min(bytes.length, 256 * 1024));
-  const { id, name, slotIndex } = parseProgramIdentity(sourcePath, index);
-  const textBlob = `${sourcePath} ${strings.join(' ')}`;
+  const baseStrings = extractAllTextStringsSync(bytes, 180, Math.min(bytes.length, 1024 * 1024));
+  const strings = Array.from(new Set([...baseStrings, ...extraStrings])).slice(0, 220);
+  const identity = parseProgramIdentity(sourcePath, index);
+  const embeddedName = isGenericNs4pFileName(identity.name) ? pickEmbeddedProgramName(strings) : null;
+  const id = identity.id;
+  const name = embeddedName || identity.name;
+  const slotIndex = identity.slotIndex;
+  const textBlob = `${sourcePath} ${name} ${strings.join(' ')}`;
 
   const pianoModel = detectPianoModel(textBlob);
   const organModel = detectOrganModel(textBlob);
@@ -564,7 +755,7 @@ export function parseNs4pBytesToProgram(
   const enableSynth = synthProfile.detected || (!pianoModel && !organModel);
 
   const sampleRefs = strings
-    .filter((s) => !/^CBIN$/i.test(s) && s.length >= 4)
+    .filter((s) => !/^(CBIN|4n4p|ns4p|nsp4|s4pr)$/i.test(s) && s.length >= 4)
     .slice(0, 6)
     .join(', ');
 
@@ -582,7 +773,7 @@ export function parseNs4pBytesToProgram(
     splitCrossfade: 'Small',
     masterLevel: 0.78,
     masterCompThreshold: -12,
-    masterCompRatio: 4,
+    masterCompRatio: 1.0,
     layers: {
       organA: {
         id: 'organA',
@@ -594,7 +785,7 @@ export function parseNs4pBytesToProgram(
         level: 0.72,
         pan: 0,
         octave: 0,
-        zone: enablePiano || enableSynth ? 'Zone1' : 'All',
+        zone: 'All',
         outputBus: '1-2',
         organ: {
           model: organModel ?? 'B3',
@@ -618,7 +809,7 @@ export function parseNs4pBytesToProgram(
         level: 0.5,
         pan: 0,
         octave: 0,
-        zone: 'Zone2',
+        zone: 'All',
         outputBus: '1-2',
         organ: {
           model: 'Vox',
@@ -640,7 +831,7 @@ export function parseNs4pBytesToProgram(
         level: 0.84,
         pan: 0,
         octave: 0,
-        zone: enableOrgan && enableSynth ? 'Zone2' : 'All',
+        zone: 'All',
         outputBus: '1-2',
         customInstrument: enablePiano
           ? {
@@ -675,7 +866,7 @@ export function parseNs4pBytesToProgram(
         level: 0.5,
         pan: 0,
         octave: 0,
-        zone: 'Zone3',
+        zone: 'All',
         outputBus: '1-2',
         piano: {
           model: 'Rhodes EP',
@@ -696,7 +887,7 @@ export function parseNs4pBytesToProgram(
         level: enablePiano ? 0.56 : 0.78,
         pan: 0,
         octave: 0,
-        zone: enableOrgan && enablePiano ? 'Zone3-4' : 'All',
+        zone: 'All',
         outputBus: '1-2',
         customInstrument: enableSynth
           ? {
@@ -737,7 +928,7 @@ export function parseNs4pBytesToProgram(
         level: 0.5,
         pan: 0,
         octave: 0,
-        zone: 'Zone4',
+        zone: 'All',
         outputBus: '1-2',
         synth: {
           waveform: 'Square',
@@ -761,7 +952,7 @@ export function parseNs4pBytesToProgram(
         level: 0.5,
         pan: 0,
         octave: 0,
-        zone: 'Zone4',
+        zone: 'All',
         outputBus: '1-2',
         synth: {
           waveform: 'FM Bell',
@@ -868,7 +1059,7 @@ export async function inspectPresetOrBinaryFile(
         }
         try {
           const entryBytes = await extractZipEntryBytes(file, entry);
-          const prog = parseNs4pBytesToProgram(entryBytes, entry.path, i);
+          const { program: prog } = await parseNs4pBytesToProgramAsync(entryBytes, entry.path, i);
           extracted.push(prog);
         } catch {
           // Even if an individual entry uses an unsupported compression method, still register metadata
@@ -881,7 +1072,9 @@ export async function inspectPresetOrBinaryFile(
       extraStrings = cdEntries.slice(0, 36).map((e) => e.fileName);
     } else if (lowerName.endsWith('.ns4b')) {
       // Non-ZIP .ns4b fallback: inspect header metadata only
-      parsedPatch = parseNs4pBytesToProgram(headerBytes, file.name, 0);
+      const parsed = await parseNs4pBytesToProgramAsync(headerBytes, file.name, 0);
+      parsedPatch = parsed.program;
+      extraStrings = parsed.extraStrings;
     }
   } else if (
     lowerName.endsWith('.ns4p') ||
@@ -891,7 +1084,9 @@ export async function inspectPresetOrBinaryFile(
       headerBytes[2] === 0x49 &&
       headerBytes[3] === 0x4e)
   ) {
-    parsedPatch = parseNs4pBytesToProgram(fullOrSampledBytes, file.name, 0);
+    const parsed = await parseNs4pBytesToProgramAsync(fullOrSampledBytes, file.name, 0);
+    parsedPatch = parsed.program;
+    extraStrings = parsed.extraStrings;
   }
 
   onProgress?.({
@@ -910,7 +1105,7 @@ export async function inspectPresetOrBinaryFile(
   }
 
   const sha256 = await computeSha256Hex(hashInput);
-  const headerStrings = extractAsciiStrings(fullOrSampledBytes);
+  const headerStrings = extractAllTextStringsSync(fullOrSampledBytes, 48, 256 * 1024);
   const mergedStrings =
     extraStrings.length > 0
       ? Array.from(new Set([...extraStrings, ...headerStrings])).slice(0, 48)

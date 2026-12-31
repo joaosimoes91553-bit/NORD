@@ -1,6 +1,5 @@
 import {
-  extractNs4pSampleReferences,
-  parseNs4pBytesToProgram,
+  parseNs4pBytesToProgramAsync,
   readFileSlice,
 } from '../utils/ns4Inspector';
 import { OrganParams, PianoParams, StageProgram, SynthParams } from '../types/synth';
@@ -84,8 +83,7 @@ export async function parseNs4pFile(
   idPrefix: string
 ): Promise<ParsedInstrumentPreset> {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const program = parseNs4pBytesToProgram(bytes, file.name, 0);
-  const refs = extractNs4pSampleReferences(bytes, file.name);
+  const { program, refs } = await parseNs4pBytesToProgramAsync(bytes, file.name, 0);
   return {
     id: `${idPrefix}:ns4p:${program.name}`,
     name: program.name,

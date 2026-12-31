@@ -11,9 +11,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     sendOutput: (portName, bytes) => ipcRenderer.send('native-midi:send', { portName, bytes }),
     onMessage: (cb) => {
       if (typeof cb !== 'function') return () => {};
-      const listener = (_event, payload) => cb(payload);
-      ipcRenderer.on('native-midi:message', listener);
-      return () => ipcRenderer.removeListener('native-midi:message', listener);
+      const singleListener = (_event, payload) => cb(payload);
+      const batchListener = (_event, batch) => {
+        if (!Array.isArray(batch)) return;
+        for (let i = 0; i < batch.length; i++) {
+          cb(batch[i]);
+        }
+      };
+      ipcRenderer.on('native-midi:message', singleListener);
+      ipcRenderer.on('native-midi:messages', batchListener);
+      return () => {
+        ipcRenderer.removeListener('native-midi:message', singleListener);
+        ipcRenderer.removeListener('native-midi:messages', batchListener);
+      };
     },
     onPortsChanged: (cb) => {
       if (typeof cb !== 'function') return () => {};

@@ -1057,17 +1057,33 @@ export function matchLibraryEntriesForNs4p(
     return { pianoEntry: null, synthEntry: null };
   }
 
-  const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/\b(sml|med|lrg|xl)\b/g, ' ')
+      .replace(/[_.-]?\d+[_.-]\d+\b/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  const compact = (s: string) => s.replace(/\s+/g, '');
+
   const scoreEntry = (entry: InternalLibraryEntry, refTokens: string[]) => {
     const target = normalize(`${entry.name} ${entry.fileName}`);
+    const targetCompact = compact(target);
     let best = 0;
     for (const ref of refTokens) {
       if (!ref || ref.length < 3) continue;
-      if (target === ref) best = Math.max(best, 100);
-      else if (target.includes(ref)) best = Math.max(best, 60 + Math.min(25, ref.length));
-      else {
+      const refCompact = compact(ref);
+      if (target === ref || (refCompact.length >= 4 && targetCompact === refCompact)) {
+        best = Math.max(best, 100);
+      } else if (
+        target.includes(ref) ||
+        (refCompact.length >= 5 && targetCompact.includes(refCompact))
+      ) {
+        best = Math.max(best, 60 + Math.min(25, ref.length));
+      } else {
         const words = ref.split(' ').filter((w) => w.length >= 3);
-        const hits = words.filter((w) => target.includes(w)).length;
+        const hits = words.filter((w) => target.includes(w) || targetCompact.includes(w)).length;
         if (hits > 0) best = Math.max(best, hits * 18);
       }
     }

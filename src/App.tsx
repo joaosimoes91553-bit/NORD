@@ -82,8 +82,7 @@ import {
   removeImportedLibraryEntry,
 } from './audio/internalLibrary';
 import {
-  extractNs4pSampleReferences,
-  parseNs4pBytesToProgram,
+  parseNs4pBytesToProgramAsync,
 } from './utils/ns4Inspector';
 import {
   ButtonStyleMode,
@@ -102,12 +101,18 @@ import {
   MidiMessageType,
   formatMidiMappingBadge,
 } from './types/midiAudio';
+import {
+  buildMidiMappingIndex,
+  lookupMidiMappings,
+  shouldProbeWindowsAsioBridge,
+} from './utils/performanceHelpers';
 
 const PROGRAMS_STORAGE_KEY = 'nd_stage4_programs_v4';
 const FAVS_CLEARED_KEY = 'nd_stage4_favs_cleared_v1';
 const NATIVE_PROGRAMS_CLEARED_KEY = 'nd_stage4_native_cleared_v1';
 const ORGAN_DEFAULT_OFF_KEY = 'nd_stage4_organ_off_v1';
 const AUDIO_CLEAN_MIGRATED_KEY = 'nd_stage4_audio_clean_v1';
+const FULL_RANGE_ZONES_MIGRATED_KEY = 'nd_stage4_full_zones_v1';
 const AUDIO_SETTINGS_KEY = 'nd_stage4_audio_settings_v1';
 const MIDI_MAP_STORAGE_KEY = 'nd_stage4_midi_map_v1';
 
@@ -137,6 +142,13 @@ export default function App() {
     const needsAudioCleanMigration = (() => {
       try {
         return !localStorage.getItem(AUDIO_CLEAN_MIGRATED_KEY);
+      } catch {
+        return false;
+      }
+    })();
+    const needsFullRangeZonesMigration = (() => {
+      try {
+        return !localStorage.getItem(FULL_RANGE_ZONES_MIGRATED_KEY);
       } catch {
         return false;
       }
@@ -231,6 +243,21 @@ export default function App() {
       changed = true;
     }
 
+    if (needsFullRangeZonesMigration) {
+      baseList = baseList.map((p) => {
+        const nextLayers = { ...p.layers };
+        for (const lid of ALL_LAYER_IDS) {
+          const layer = nextLayers[lid];
+          if (!layer) continue;
+          if (layer.zone !== 'All') {
+            nextLayers[lid] = { ...layer, zone: 'All' };
+          }
+        }
+        return { ...p, layers: nextLayers };
+      });
+      changed = true;
+    }
+
     if (changed) {
       try {
         localStorage.setItem(PROGRAMS_STORAGE_KEY, JSON.stringify(baseList));
@@ -238,6 +265,7 @@ export default function App() {
         localStorage.setItem(FAVS_CLEARED_KEY, '1');
         localStorage.setItem(ORGAN_DEFAULT_OFF_KEY, '1');
         localStorage.setItem(AUDIO_CLEAN_MIGRATED_KEY, '1');
+        localStorage.setItem(FULL_RANGE_ZONES_MIGRATED_KEY, '1');
       } catch {
         // Ignore storage errors
       }
@@ -301,9 +329,49 @@ export default function App() {
   const [zoomScale, setZoomScale] = useState(1.0);
   const [textScale, setTextScale] = useState(1.0);
   const [paramHint, setParamHint] = useState<string | null>(null);
+  const lastPanelHintTsRef = useRef(0);
+  const pendingPanelHintRef = useRef<string | null>(null);
+  const panelHintTimerRef = useRef<number | null>(null);
+
+  const handlePanelParamHint = useCallback((hint: string | null) => {
+    if (hint === null) {
+      if (panelHintTimerRef.current !== null) {
+        window.clearTimeout(panelHintTimerRef.current);
+        panelHintTimerRef.current = null;
+      }
+      pendingPanelHintRef.current = null;
+      lastPanelHintTsRef.current = 0;
+      setParamHint(null);
+      return;
+    }
+    const now = performance.now();
+    if (now - lastPanelHintTsRef.current >= 90) {
+      lastPanelHintTsRef.current = now;
+      if (panelHintTimerRef.current !== null) {
+        window.clearTimeout(panelHintTimerRef.current);
+        panelHintTimerRef.current = null;
+      }
+      pendingPanelHintRef.current = null;
+      setParamHint((prev) => (prev === hint ? prev : hint));
+      return;
+    }
+    pendingPanelHintRef.current = hint;
+    if (panelHintTimerRef.current === null) {
+      panelHintTimerRef.current = window.setTimeout(() => {
+        panelHintTimerRef.current = null;
+        lastPanelHintTsRef.current = performance.now();
+        const queued = pendingPanelHintRef.current;
+        pendingPanelHintRef.current = null;
+        if (queued !== null) {
+          setParamHint((prev) => (prev === queued ? prev : queued));
+        }
+      }, 90);
+    }
+  }, []);
 
   const [audioActive, setAudioActive] = useState(false);
-  const [sustainDown, setSustainDown] = useState(false);
+  const audioActiveRef = useRef(false);
+  audioActiveRef.current = audioActive;
 
   const [midiSupported, setMidiSupported] = useState(false);
   const [midiBackend, setMidiBackend] = useState<string>('Web MIDI');
@@ -487,12 +555,28 @@ export default function App() {
     }) | undefined;
     const isAndroid = isAndroidRuntime();
 
+    const electronPlatform = (window as Window & { electronAPI?: { platform?: string } }).electronAPI
+      ?.platform;
+    const shouldProbeAsio = shouldProbeWindowsAsioBridge({
+      electronPlatform,
+      navigatorPlatform: typeof navigator !== 'undefined' ? navigator.platform : '',
+      isAndroid,
+      isDesktopOrLocal: isDesktopOrLocalRuntime(),
+    });
+
     const androidPromise = isAndroid
       ? discoverNativeAndroidAudioDevices()
       : Promise.resolve({ available: false, devices: [], activeUsb: null, hardwareInfo: null });
-    const asioPromise = !isAndroid
+    const asioPromise = shouldProbeAsio
       ? discoverNativeAsioDevices()
-      : Promise.resolve({ bridgeAvailable: false, bridgeSource: null, devices: [] });
+      : Promise.resolve({
+          isDesktopOrLocal: false,
+          bridgeAvailable: false,
+          bridgeSource: null,
+          devices: [],
+          activeDeviceId: null,
+          streamingAvailable: false,
+        });
 
     let webOuts: MediaAudioDevice[] = [];
 
@@ -684,7 +768,16 @@ export default function App() {
   }, [refreshDiagnostics, syncAndroidDirectUsb]);
 
   useEffect(() => {
-    void ensureLocalAsioBridge();
+    const isWinAsioEnv = shouldProbeWindowsAsioBridge({
+      electronPlatform: (window as Window & { electronAPI?: { platform?: string } }).electronAPI
+        ?.platform,
+      navigatorPlatform: typeof navigator !== 'undefined' ? navigator.platform : '',
+      isAndroid: isAndroidRuntime(),
+      isDesktopOrLocal: isDesktopOrLocalRuntime(),
+    });
+    if (isWinAsioEnv) {
+      void ensureLocalAsioBridge();
+    }
     void refreshAudioDevices(false);
     refreshDiagnostics();
     const md = navigator.mediaDevices;
@@ -694,8 +787,8 @@ export default function App() {
     if (md?.addEventListener) {
       md.addEventListener('devicechange', onDeviceChange);
     }
-    const unsubNative = subscribeNativeAsioDeviceChanges(onDeviceChange);
-    const unsubAsioReady = subscribeAsioBridgeReady(onDeviceChange);
+    const unsubNative = isWinAsioEnv ? subscribeNativeAsioDeviceChanges(onDeviceChange) : () => {};
+    const unsubAsioReady = isWinAsioEnv ? subscribeAsioBridgeReady(onDeviceChange) : () => {};
     const unsubAndroid = subscribeNativeAndroidAudioChanges(() => {
       void refreshAudioDevices(false).then(() => {
         void engineRef.current?.ensureStarted();
@@ -703,7 +796,7 @@ export default function App() {
     });
 
     const retryTimers: number[] = [];
-    if (!isAndroidRuntime() && isDesktopOrLocalRuntime()) {
+    if (isWinAsioEnv) {
       for (const delay of [700, 1800, 3500, 6000]) {
         retryTimers.push(
           window.setTimeout(() => {
@@ -867,9 +960,12 @@ export default function App() {
   const ensureAudio = useCallback(async () => {
     if (!engineRef.current) return;
     const running = await engineRef.current.ensureStarted();
+    audioActiveRef.current = running;
     setAudioActive(running);
     refreshDiagnostics();
   }, [refreshDiagnostics]);
+  const ensureAudioRef = useRef(ensureAudio);
+  ensureAudioRef.current = ensureAudio;
 
   // Unlock AudioContext on the very first user click or key press anywhere in the app
   useEffect(() => {
@@ -912,6 +1008,10 @@ export default function App() {
         window.cancelAnimationFrame(activeNotesRafRef.current);
         activeNotesRafRef.current = null;
       }
+      if (panelHintTimerRef.current !== null) {
+        window.clearTimeout(panelHintTimerRef.current);
+        panelHintTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -923,8 +1023,8 @@ export default function App() {
 
   const handleNoteOn = useCallback(
     (midi: number, velocity = 100, channel = 1) => {
-      if (!audioActive) {
-        void ensureAudio();
+      if (!audioActiveRef.current) {
+        void ensureAudioRef.current();
       }
       engineRef.current?.noteOn(midi, velocity, channel);
       if (!activeNotesRef.current.has(midi)) {
@@ -932,7 +1032,7 @@ export default function App() {
         scheduleActiveNotesFlush();
       }
     },
-    [audioActive, ensureAudio, scheduleActiveNotesFlush]
+    [scheduleActiveNotesFlush]
   );
 
   const handleNoteOff = useCallback(
@@ -946,7 +1046,6 @@ export default function App() {
   );
 
   const handleToggleSustain = useCallback((down: boolean) => {
-    setSustainDown(down);
     engineRef.current?.setSustain(down);
   }, []);
 
@@ -959,7 +1058,6 @@ export default function App() {
     }
     const empty = new Set<number>();
     activeNoteListenersRef.current.forEach((listener) => listener(empty));
-    setSustainDown(false);
   }, []);
 
   const handleUpsertMidiMapping = useCallback(
@@ -1053,10 +1151,13 @@ export default function App() {
     setParamHint(next === 'fit' ? 'VISÃO: PANEL COMPLETO' : 'MÓDULO: ORGAN');
   }, []);
 
+  const midiMappingIndex = useMemo(() => buildMidiMappingIndex(midiMappings), [midiMappings]);
+
   const midiStateRef = useRef({
     selectedMidiInput,
     audioSettings,
     midiMappings,
+    midiMappingIndex,
     armedMidiControlId,
     programs,
     midiRouting: program.midiRouting,
@@ -1066,10 +1167,30 @@ export default function App() {
     selectedMidiInput,
     audioSettings,
     midiMappings,
+    midiMappingIndex,
     armedMidiControlId,
     programs,
     midiRouting: program.midiRouting,
     activeModal,
+  };
+
+  const midiHandlersRef = useRef({
+    handleNoteOn,
+    handleNoteOff,
+    handleToggleSustain,
+    handlePanic,
+    handleUpsertMidiMapping,
+    stepModuleFocus,
+    toggleFullPanelView,
+  });
+  midiHandlersRef.current = {
+    handleNoteOn,
+    handleNoteOff,
+    handleToggleSustain,
+    handlePanic,
+    handleUpsertMidiMapping,
+    stepModuleFocus,
+    toggleFullPanelView,
   };
 
   useEffect(() => {
@@ -1087,12 +1208,17 @@ export default function App() {
       onPortsChanged: (cb: (status: NativeMidiStatus) => void) => () => void;
     }
 
+    let logFlushTimer: number | null = null;
     const pushLog = (
       deviceName: string,
       channel: number,
       summary: string,
       matchedControl?: string
     ) => {
+      const isDebugOpen = midiStateRef.current.activeModal === 'debug';
+      if (!isDebugOpen) {
+        return;
+      }
       const now = new Date();
       const timestamp = now.toTimeString().slice(0, 8);
       const nextBuf = [
@@ -1100,8 +1226,13 @@ export default function App() {
         ...midiLogBufRef.current.slice(0, 24),
       ];
       midiLogBufRef.current = nextBuf;
-      if (midiStateRef.current.activeModal === 'debug') {
-        setMidiLogs(nextBuf);
+      if (logFlushTimer === null) {
+        logFlushTimer = window.setTimeout(() => {
+          logFlushTimer = null;
+          if (midiStateRef.current.activeModal === 'debug') {
+            setMidiLogs([...midiLogBufRef.current]);
+          }
+        }, 140);
       }
     };
 
@@ -1111,6 +1242,7 @@ export default function App() {
       sendThru: (bytes: number[], outId: string) => void
     ) => {
       const st = midiStateRef.current;
+      const handlers = midiHandlersRef.current;
       if (st.selectedMidiInput !== 'all' && devName !== st.selectedMidiInput) return;
       if (!data || data.length < 2) return;
 
@@ -1163,7 +1295,7 @@ export default function App() {
                       ? 'toggle'
                       : 'absolute',
               };
-              handleUpsertMidiMapping(newMapping);
+              handlers.handleUpsertMidiMapping(newMapping);
               setArmedMidiControlId(null);
               if (singleShotLearnRef.current) {
                 singleShotLearnRef.current = false;
@@ -1177,26 +1309,23 @@ export default function App() {
           }
 
           // 2. AUTO-FILTER DISABLED MODULATION (CC 1) / PITCH BEND (0xE0)
-          const isModWheelMsg = status === 0xb0 && d1 === 1;
-          const isPitchBendMsg = status === 0xe0;
-          if (st.audioSettings.disableModWheel && isModWheelMsg) {
+          if (st.audioSettings.disableModWheel && status === 0xb0 && d1 === 1) {
             return;
           }
-          if (st.audioSettings.disablePitchBend && isPitchBendMsg) {
+          if (st.audioSettings.disablePitchBend && status === 0xe0) {
             return;
           }
 
-          // 3. MATCH CUSTOM MIDI MAPPINGS
-          const matchedMappings = st.midiMappings.filter((m) => {
-            if (st.audioSettings.disableModWheel && m.controlId === 'wheel:mod') return false;
-            if (st.audioSettings.disablePitchBend && m.controlId === 'wheel:pitch') return false;
-            if (m.channel !== 0 && m.channel !== ch) return false;
-            if (m.msgType === 'cc' && status === 0xb0 && m.number === d1) return true;
-            if (m.msgType === 'note' && status === 0x90 && d2 > 0 && m.number === d1) return true;
-            if (m.msgType === 'pb' && status === 0xe0) return true;
-            if (m.msgType === 'pc' && status === 0xc0 && m.number === d1) return true;
-            return false;
-          });
+          // 3. O(1) LOOKUP OF CUSTOM MIDI MAPPINGS
+          const matchedMappings = lookupMidiMappings(
+            st.midiMappingIndex,
+            status,
+            d1,
+            d2,
+            ch,
+            st.audioSettings.disableModWheel,
+            st.audioSettings.disablePitchBend
+          );
 
           if (matchedMappings.length > 0) {
             matchedMappings.forEach((m) => {
@@ -1239,22 +1368,22 @@ export default function App() {
                 const rawDown = directed >= 0.5;
                 const effectiveDown =
                   st.audioSettings.sustainPolarity === 'Inverted' ? !rawDown : rawDown;
-                handleToggleSustain(effectiveDown);
+                handlers.handleToggleSustain(effectiveDown);
               } else if (m.controlId === 'view:module-prev') {
                 if (m.behavior === 'relative' && deltaSteps !== 0) {
-                  stepModuleFocus(deltaSteps > 0 ? -1 : 1);
+                  handlers.stepModuleFocus(deltaSteps > 0 ? -1 : 1);
                 } else if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
-                  stepModuleFocus(-1);
+                  handlers.stepModuleFocus(-1);
                 }
               } else if (m.controlId === 'view:module-next') {
                 if (m.behavior === 'relative' && deltaSteps !== 0) {
-                  stepModuleFocus(deltaSteps > 0 ? 1 : -1);
+                  handlers.stepModuleFocus(deltaSteps > 0 ? 1 : -1);
                 } else if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
-                  stepModuleFocus(1);
+                  handlers.stepModuleFocus(1);
                 }
               } else if (m.controlId === 'view:module-full') {
                 if (isTrigger || m.msgType === 'note' || m.msgType === 'pc') {
-                  toggleFullPanelView();
+                  handlers.toggleFullPanelView();
                 }
               } else if (
                 m.controlId === 'view:module-org' ||
@@ -1298,16 +1427,20 @@ export default function App() {
               }
             });
 
-            const firstName = MIDI_CONTROL_BY_ID[matchedMappings[0].controlId]?.label ?? matchedMappings[0].controlId;
-            const summary =
-              status === 0xb0
-                ? `CC ${d1} = ${d2}`
-                : status === 0xe0
-                  ? `PitchBend ${((d2 << 7) | d1) - 8192}`
-                  : status === 0xc0
-                    ? `PC #${d1}`
-                    : `Note ${d1} (${d2})`;
-            pushLog(devName, ch, summary, firstName);
+            if (st.activeModal === 'debug') {
+              const firstName =
+                MIDI_CONTROL_BY_ID[matchedMappings[0].controlId]?.label ??
+                matchedMappings[0].controlId;
+              const summary =
+                status === 0xb0
+                  ? `CC ${d1} = ${d2}`
+                  : status === 0xe0
+                    ? `PitchBend ${((d2 << 7) | d1) - 8192}`
+                    : status === 0xc0
+                      ? `PC #${d1}`
+                      : `Note ${d1} (${d2})`;
+              pushLog(devName, ch, summary, firstName);
+            }
 
             // If mapped to NoteOn, do not double-trigger keybed note
             if (status === 0x90) return;
@@ -1322,16 +1455,20 @@ export default function App() {
           if (!chAccepted) return;
 
           if (status === 0x90 && d2 > 0) {
-            handleNoteOn(d1, d2, ch);
-            pushLog(devName, ch, `NoteOn ${d1} v=${d2}`);
+            handlers.handleNoteOn(d1, d2, ch);
+            if (st.activeModal === 'debug') {
+              pushLog(devName, ch, `NoteOn ${d1} v=${d2}`);
+            }
           } else if (status === 0x80 || (status === 0x90 && d2 === 0)) {
-            handleNoteOff(d1, ch);
+            handlers.handleNoteOff(d1, ch);
           } else if (status === 0xb0 && d1 === 64 && matchedMappings.length === 0) {
             const rawDown = d2 >= 64;
             const effectiveDown =
               st.audioSettings.sustainPolarity === 'Inverted' ? !rawDown : rawDown;
-            handleToggleSustain(effectiveDown);
-            pushLog(devName, ch, `Sustain ${effectiveDown ? 'ON' : 'OFF'}`, 'Sustain Pedal');
+            handlers.handleToggleSustain(effectiveDown);
+            if (st.activeModal === 'debug') {
+              pushLog(devName, ch, `Sustain ${effectiveDown ? 'ON' : 'OFF'}`, 'Sustain Pedal');
+            }
           } else if (
             status === 0xc0 &&
             st.audioSettings.acceptProgramChange &&
@@ -1340,13 +1477,15 @@ export default function App() {
           ) {
             const target = st.programs[d1 % st.programs.length];
             if (target) {
-              handlePanic();
+              handlers.handlePanic();
               setSelectedProgramId(target.id);
               setProgram(cloneProgram(target));
               setParamHint(`MIDI PC #${d1}: ${target.id} · ${target.name}`);
-              pushLog(devName, ch, `PC #${d1}`, target.name);
+              if (st.activeModal === 'debug') {
+                pushLog(devName, ch, `PC #${d1}`, target.name);
+              }
             }
-          } else if (status === 0xb0 && matchedMappings.length === 0) {
+          } else if (status === 0xb0 && matchedMappings.length === 0 && st.activeModal === 'debug') {
             pushLog(devName, ch, `CC ${d1} = ${d2}`);
           }
     };
@@ -1508,6 +1647,10 @@ export default function App() {
 
     return () => {
       disposed = true;
+      if (logFlushTimer !== null) {
+        window.clearTimeout(logFlushTimer);
+        logFlushTimer = null;
+      }
       for (const t of nativeRetryTimers) {
         window.clearTimeout(t);
       }
@@ -1519,16 +1662,7 @@ export default function App() {
         });
       }
     };
-  }, [
-    midiRefreshToken,
-    handleNoteOn,
-    handleNoteOff,
-    handleToggleSustain,
-    handlePanic,
-    handleUpsertMidiMapping,
-    stepModuleFocus,
-    toggleFullPanelView,
-  ]);
+  }, [midiRefreshToken]);
 
   const persistPrograms = useCallback((nextPrograms: StageProgram[]) => {
     try {
@@ -1699,16 +1833,23 @@ export default function App() {
     if (patch.level !== undefined) {
       engineRef.current?.setLayerLevel(id, patch.level);
     }
-    setProgram((prev) => ({
-      ...prev,
-      layers: {
-        ...prev.layers,
-        [id]: {
-          ...prev.layers[id],
-          ...patch,
+    setProgram((prev) => {
+      const next: StageProgram = {
+        ...prev,
+        layers: {
+          ...prev.layers,
+          [id]: {
+            ...prev.layers[id],
+            ...patch,
+          },
         },
-      },
-    }));
+      };
+      programRef.current = next;
+      if (patch.enabled !== undefined || patch.zone !== undefined || patch.octave !== undefined) {
+        engineRef.current?.updateProgram(next);
+      }
+      return next;
+    });
   }, []);
 
   const handleUpdateOrgan = useCallback((id: 'organA' | 'organB', patch: Partial<OrganParams>) => {
@@ -2113,26 +2254,39 @@ export default function App() {
   );
 
   const autoMatchNs4pSamples = useCallback(
-    async (refs: string[]) => {
-      if (refs.length === 0 || libraryEntriesRef.current.length === 0) return;
+    async (refs: string[]): Promise<{ piano: string | null; synth: string | null }> => {
+      if (refs.length === 0 || libraryEntriesRef.current.length === 0) {
+        return { piano: null, synth: null };
+      }
       const { pianoEntry, synthEntry } = matchLibraryEntriesForNs4p(
         refs,
         libraryEntriesRef.current
       );
+      let matchedPiano: string | null = null;
+      let matchedSynth: string | null = null;
       const tasks: Promise<void>[] = [];
       if (pianoEntry) {
         tasks.push(
-          loadSampleEntryIntoSlot(pianoEntry, 'pianoA').catch(() => undefined)
+          loadSampleEntryIntoSlot(pianoEntry, 'pianoA')
+            .then(() => {
+              matchedPiano = pianoEntry.name;
+            })
+            .catch(() => undefined)
         );
       }
       if (synthEntry) {
         tasks.push(
-          loadSampleEntryIntoSlot(synthEntry, 'synthA').catch(() => undefined)
+          loadSampleEntryIntoSlot(synthEntry, 'synthA')
+            .then(() => {
+              matchedSynth = synthEntry.name;
+            })
+            .catch(() => undefined)
         );
       }
       if (tasks.length > 0) {
         await Promise.all(tasks);
       }
+      return { piano: matchedPiano, synth: matchedSynth };
     },
     [loadSampleEntryIntoSlot]
   );
@@ -2144,6 +2298,59 @@ export default function App() {
       setParamHint(`${layerId.toUpperCase()} · Slot descarregado`);
     },
     [handleUpdateLayer]
+  );
+
+  const handleImportPatch = useCallback(
+    (patch: StageProgram, refs?: string[]) => {
+      handlePanic();
+      ALL_LAYER_IDS.forEach((lid) => {
+        engineRef.current?.sampleLibrary.clearChannel(lid);
+      });
+      const cloned = cloneProgram(patch);
+      // Ensure every layer defaults to full 88-key range unless explicitly set
+      for (const lid of ALL_LAYER_IDS) {
+        if (!cloned.layers[lid].zone) {
+          cloned.layers[lid].zone = 'All';
+        }
+      }
+      setPrograms((prev) => {
+        const exists = prev.some((p) => p.id === cloned.id);
+        const next = exists ? prev.map((p) => (p.id === cloned.id ? cloned : p)) : [...prev, cloned];
+        persistPrograms(next);
+        return next;
+      });
+      programRef.current = cloned;
+      engineRef.current?.updateProgram(cloned);
+      setSelectedProgramId(cloned.id);
+      setProgram(cloned);
+      const firstEnabled = ALL_LAYER_IDS.find((lid) => cloned.layers[lid]?.enabled);
+      if (firstEnabled) {
+        fxFocusLayerRef.current = firstEnabled;
+        setFxFocusLayer(firstEnabled);
+        if (firstEnabled === 'organA' || firstEnabled === 'organB') setActiveOrganLayer(firstEnabled);
+        else if (firstEnabled === 'pianoA' || firstEnabled === 'pianoB') setActivePianoLayer(firstEnabled);
+        else setActiveSynthLayer(firstEnabled);
+      }
+      setActiveModal('none');
+      setParamHint(`NS4P · ${cloned.name} carregado`);
+
+      const inferredRefs =
+        refs && refs.length > 0
+          ? refs
+          : cloned.layers.pianoA.customInstrument?.format === 'ns4p' ||
+              cloned.layers.synthA.customInstrument?.format === 'ns4p'
+            ? [cloned.name]
+            : [];
+      if (inferredRefs.length > 0) {
+        void autoMatchNs4pSamples(inferredRefs).then((matched) => {
+          const labels = [matched.piano, matched.synth].filter(Boolean);
+          if (labels.length > 0) {
+            setParamHint(`NS4P · ${cloned.name} (${labels.join(' + ')})`);
+          }
+        });
+      }
+    },
+    [autoMatchNs4pSamples, handlePanic, persistPrograms]
   );
 
   const handleSelectLibraryEntry = useCallback(
@@ -2165,17 +2372,15 @@ export default function App() {
         if (entry.format === 'ns4p') {
           const file = await readInternalLibraryEntryFile(entry);
           const bytes = new Uint8Array(await file.arrayBuffer());
-          const refs = extractNs4pSampleReferences(bytes, file.name);
-          const parsedProgram = parseNs4pBytesToProgram(bytes, file.name, 0);
-          const cloned = cloneProgram(parsedProgram);
-          programRef.current = cloned;
-          engineRef.current?.updateProgram(cloned);
-          setProgram(cloned);
-          setSelectedProgramId(cloned.id);
-          setParamHint(`NS4P · ${cloned.name} carregado`);
-          if (refs.length > 0) {
-            void autoMatchNs4pSamples(refs);
+          if (bytes.length === 0) {
+            throw new Error(`O arquivo "${entry.fileName}" está vazio (0 bytes).`);
           }
+          const { program: parsedProgram, refs } = await parseNs4pBytesToProgramAsync(
+            bytes,
+            file.name,
+            0
+          );
+          handleImportPatch(parsedProgram, refs);
           return;
         }
 
@@ -2196,32 +2401,8 @@ export default function App() {
         setLibraryLoadingId(null);
       }
     },
-    [autoMatchNs4pSamples, handleUpdateLayer, handleUpdateOrgan, loadSampleEntryIntoSlot]
+    [handleImportPatch, handleUpdateLayer, handleUpdateOrgan, loadSampleEntryIntoSlot]
   );
-
-  const handleImportPatch = (patch: StageProgram, refs?: string[]) => {
-    handlePanic();
-    const cloned = cloneProgram(patch);
-    setPrograms((prev) => {
-      const exists = prev.some((p) => p.id === cloned.id);
-      const next = exists ? prev.map((p) => (p.id === cloned.id ? cloned : p)) : [...prev, cloned];
-      persistPrograms(next);
-      return next;
-    });
-    setSelectedProgramId(cloned.id);
-    setProgram(cloned);
-    setActiveModal('none');
-    const inferredRefs =
-      refs && refs.length > 0
-        ? refs
-        : cloned.layers.pianoA.customInstrument?.format === 'ns4p' ||
-            cloned.layers.synthA.customInstrument?.format === 'ns4p'
-          ? [cloned.name]
-          : [];
-    if (inferredRefs.length > 0) {
-      void autoMatchNs4pSamples(inferredRefs);
-    }
-  };
 
   const handleImportBank = (patches: StageProgram[]) => {
     if (patches.length === 0) return;
@@ -2399,6 +2580,96 @@ export default function App() {
     setParamHint(`${layerId.toUpperCase()}: ${preset.name} (${preset.format.toUpperCase()})`);
   };
 
+  const handleOpenExternalImport = useCallback(() => {
+    setActiveModal('sonido');
+  }, []);
+
+  const handleClosePresetGrid = useCallback(() => {
+    setShowPresetGrid(false);
+  }, []);
+
+  const handleWebFilesSelectedCb = useCallback(
+    (files: FileList) => {
+      void handleWebLibraryFiles(files);
+    },
+    [handleWebLibraryFiles]
+  );
+
+  const handleImportFilesCb = useCallback(
+    (files: FileList | File[], cat: LibraryCategoryId, sub: string) => {
+      void handleImportLibraryFiles(files, cat, sub);
+    },
+    [handleImportLibraryFiles]
+  );
+
+  const handlePickDesktopFilesCb = useCallback(
+    (cat: LibraryCategoryId, sub: string) => {
+      void handlePickDesktopLibraryFiles(cat, sub);
+    },
+    [handlePickDesktopLibraryFiles]
+  );
+
+  const handleRemoveEntryCb = useCallback(
+    (entry: InternalLibraryEntry) => {
+      void handleRemoveLibraryEntry(entry);
+    },
+    [handleRemoveLibraryEntry]
+  );
+
+  const handleRefreshLibraryCb = useCallback(() => {
+    void handleRefreshLibrary();
+  }, [handleRefreshLibrary]);
+
+  const handleSelectEntryCb = useCallback(
+    (entry: InternalLibraryEntry, slot?: LayerId) => {
+      void handleSelectLibraryEntry(entry, slot);
+    },
+    [handleSelectLibraryEntry]
+  );
+
+  const libraryBrowserNode = useMemo(
+    () => (
+      <InternalLibraryBrowser
+        program={program}
+        entries={libraryEntries}
+        folderLabel={libraryFolderLabel}
+        isScanning={libraryScanning}
+        loadingEntryId={libraryLoadingId}
+        errorMsg={libraryError}
+        onLinkFolder={handleLinkLibraryFolder}
+        onWebFilesSelected={handleWebFilesSelectedCb}
+        onImportFiles={handleImportFilesCb}
+        onPickDesktopFiles={handlePickDesktopFilesCb}
+        onOpenDesktopFolder={handleOpenDesktopLibraryFolder}
+        onRemoveEntry={handleRemoveEntryCb}
+        onRefreshLibrary={handleRefreshLibraryCb}
+        onSelectEntry={handleSelectEntryCb}
+        onUnloadSlot={handleUnloadLibrarySlot}
+        onOpenExternalImport={handleOpenExternalImport}
+        onClose={handleClosePresetGrid}
+      />
+    ),
+    [
+      program,
+      libraryEntries,
+      libraryFolderLabel,
+      libraryScanning,
+      libraryLoadingId,
+      libraryError,
+      handleLinkLibraryFolder,
+      handleWebFilesSelectedCb,
+      handleImportFilesCb,
+      handlePickDesktopFilesCb,
+      handleOpenDesktopLibraryFolder,
+      handleRemoveEntryCb,
+      handleRefreshLibraryCb,
+      handleSelectEntryCb,
+      handleUnloadLibrarySlot,
+      handleOpenExternalImport,
+      handleClosePresetGrid,
+    ]
+  );
+
   return (
     <div className="h-[100dvh] w-screen flex flex-col bg-[#0D0F13] text-[#EEF2F6] overflow-hidden">
       <TopBar
@@ -2455,7 +2726,6 @@ export default function App() {
           fxFocusLayer={fxFocusLayer}
           transposeSemitones={transposeSemitones}
           subscribeActiveNotes={subscribeActiveNotes}
-          sustainDown={sustainDown}
           onSelectOrganLayer={setActiveOrganLayer}
           onSelectPianoLayer={setActivePianoLayer}
           onSelectSynthLayer={setActiveSynthLayer}
@@ -2467,7 +2737,7 @@ export default function App() {
           onSelectBayFocus={handleSelectBayFocus}
           onStepModule={stepModuleFocus}
           onChangeZoomFactor={handleChangeZoomFactor}
-          onParamHint={setParamHint}
+          onParamHint={handlePanelParamHint}
           onPanic={handlePanic}
           onChangeScene={handleChangeScene}
           onChangeBpm={handleChangeBpm}
@@ -2502,27 +2772,7 @@ export default function App() {
           showKeybed={showKeybed}
           drawerTab={drawerTab}
           onChangeDrawerTab={setDrawerTab}
-          libraryBrowserNode={
-            <InternalLibraryBrowser
-              program={program}
-              entries={libraryEntries}
-              folderLabel={libraryFolderLabel}
-              isScanning={libraryScanning}
-              loadingEntryId={libraryLoadingId}
-              errorMsg={libraryError}
-              onLinkFolder={handleLinkLibraryFolder}
-              onWebFilesSelected={(files) => void handleWebLibraryFiles(files)}
-              onImportFiles={(files, cat, sub) => void handleImportLibraryFiles(files, cat, sub)}
-              onPickDesktopFiles={(cat, sub) => void handlePickDesktopLibraryFiles(cat, sub)}
-              onOpenDesktopFolder={handleOpenDesktopLibraryFolder}
-              onRemoveEntry={(entry) => void handleRemoveLibraryEntry(entry)}
-              onRefreshLibrary={() => void handleRefreshLibrary()}
-              onSelectEntry={(entry, slot) => void handleSelectLibraryEntry(entry, slot)}
-              onUnloadSlot={handleUnloadLibrarySlot}
-              onOpenExternalImport={() => setActiveModal('sonido')}
-              onClose={() => setShowPresetGrid(false)}
-            />
-          }
+          libraryBrowserNode={libraryBrowserNode}
           onToggleExpanded={handleTogglePresetGrid}
           onToggleKeybed={handleToggleKeybed}
           onSelectProgram={handleSelectProgram}

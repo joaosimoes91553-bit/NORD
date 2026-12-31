@@ -156,18 +156,17 @@ input[type='range'].stage-slider::-webkit-slider-thumb {
   border: 1px solid #06090e;
 }
 
-.nd-knob-sprite {
-  filter: brightness(0.97);
-}
 .nd-knob-hit:hover .nd-knob-sprite {
-  filter: brightness(1.09);
+  filter: brightness(1.08);
 }
 
-.nd-btn-sprite {
-  filter: brightness(0.96);
-}
 .nd-btn-hit:hover .nd-btn-sprite:not(.is-down) {
-  filter: brightness(1.08);
+  filter: brightness(1.07);
+}
+
+.nd-lowperf .nd-knob-hit:hover .nd-knob-sprite,
+.nd-lowperf .nd-btn-hit:hover .nd-btn-sprite {
+  filter: none;
 }
 
 /* Mobile & Tablet touch optimizations (same PC layout, desktop untouched) */

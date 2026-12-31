@@ -6,7 +6,7 @@
  */
 
 const STARTUP_POLL_INTERVAL_MS = 1000;
-const STEADY_POLL_INTERVAL_MS = 2000;
+const STEADY_POLL_INTERVAL_MS = 5000;
 const STARTUP_FAST_WINDOW_MS = 15000;
 
 function loadMidiLib() {

@@ -6,7 +6,7 @@ import { renderDemoWav } from '../audio/StageAudioEngine';
 
 interface Ns4ToolkitPanelProps {
   program: StageProgram;
-  onImportPatch: (patch: StageProgram) => void;
+  onImportPatch: (patch: StageProgram, refs?: string[]) => void;
   onImportBank?: (patches: StageProgram[]) => void;
 }
 
@@ -24,6 +24,28 @@ export const Ns4ToolkitPanel: React.FC<Ns4ToolkitPanelProps> = ({
   const [renderingWav, setRenderingWav] = useState(false);
   const [demoWavUrl, setDemoWavUrl] = useState<string | null>(null);
   const [bankImportedNotice, setBankImportedNotice] = useState<string | null>(null);
+
+  const extractPatchRefs = (patch: StageProgram, extraStrings?: string[]): string[] => {
+    const out = new Set<string>();
+    if (patch.name?.trim().length >= 3) out.add(patch.name.trim());
+    const descMatch = patch.description?.match(/refs:\s*([^)]+)/i);
+    if (descMatch) {
+      descMatch[1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 3)
+        .forEach((s) => out.add(s));
+    }
+    if (extraStrings) {
+      for (const s of extraStrings) {
+        const clean = s.replace(/\.(npno|nsmp4?|sf2|sf3|sfz)$/i, '').trim();
+        if (clean.length >= 3 && !/^(CBIN|4n4p|ns4p|nsp4|s4pr)$/i.test(clean)) {
+          out.add(clean);
+        }
+      }
+    }
+    return Array.from(out).slice(0, 24);
+  };
 
   const handleFile = async (file: File) => {
     setInspectError(null);
@@ -285,7 +307,7 @@ export const Ns4ToolkitPanel: React.FC<Ns4ToolkitPanelProps> = ({
                           </div>
                           <button
                             type="button"
-                            onClick={() => onImportPatch(prog)}
+                            onClick={() => onImportPatch(prog, extractPatchRefs(prog))}
                             className="px-2.5 py-1 text-[11px] font-medium bg-[#8F1922] hover:bg-[#BE1F2A] text-white rounded shrink-0 cursor-pointer"
                           >
                             Carregar
@@ -309,7 +331,12 @@ export const Ns4ToolkitPanel: React.FC<Ns4ToolkitPanelProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onImportPatch(inspection.parsedPatch!)}
+                      onClick={() =>
+                        onImportPatch(
+                          inspection.parsedPatch!,
+                          extractPatchRefs(inspection.parsedPatch!, inspection.extractedStrings)
+                        )
+                      }
                       className="px-3 py-1.5 text-xs font-medium bg-[#D92632] text-white rounded shrink-0 cursor-pointer"
                     >
                       Load Patch

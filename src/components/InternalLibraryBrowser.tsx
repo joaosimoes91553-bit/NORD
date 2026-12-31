@@ -14,7 +14,7 @@ import {
   AlertCircle,
   Music2,
 } from 'lucide-react';
-import { LayerId, StageProgram } from '../types/synth';
+import { ALL_LAYER_IDS, LayerId, StageProgram } from '../types/synth';
 import {
   InternalLibraryEntry,
   LIBRARY_CATEGORY_TREE,
@@ -117,7 +117,7 @@ function getSlotLabel(program: StageProgram, layerId: LayerId): { name: string; 
   return { name: 'Vazio', format: '', occupied: false };
 }
 
-export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
+const InternalLibraryBrowserInner: React.FC<InternalLibraryBrowserProps> = ({
   program,
   entries,
   folderLabel,
@@ -213,7 +213,14 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
   );
 
   const getLoadedBadges = (entry: InternalLibraryEntry): LayerId[] => {
-    if (entry.format === 'ns4p') return [];
+    if (entry.format === 'ns4p') {
+      const normalizedEntry = entry.name.toLowerCase().trim();
+      const normalizedProg = program.name.toLowerCase().trim();
+      if (normalizedEntry && normalizedProg && normalizedEntry === normalizedProg) {
+        return ALL_LAYER_IDS.filter((lid) => program.layers[lid]?.enabled).slice(0, 2);
+      }
+      return [];
+    }
     const sec: 'piano' | 'organ' | 'synth' =
       entry.sectionEngine === 'organ'
         ? 'organ'
@@ -813,3 +820,5 @@ export const InternalLibraryBrowser: React.FC<InternalLibraryBrowserProps> = ({
     </div>
   );
 };
+
+export const InternalLibraryBrowser = React.memo(InternalLibraryBrowserInner);

@@ -87,7 +87,7 @@ function createBaseLayers(): Record<LayerId, LayerConfig> {
       level: 0.65,
       pan: 0.12,
       octave: 1,
-      zone: 'Zone3-4',
+      zone: 'All',
       outputBus: '1-2',
       organ: {
         model: 'Vox',

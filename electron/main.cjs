@@ -292,10 +292,29 @@ if (!gotSingleInstanceLock) {
     registerAppProtocol();
     startAsioBridge();
 
+    let midiFlushPending = false;
+    const pendingMidiMsgs = [];
+    const flushPendingMidi = () => {
+      midiFlushPending = false;
+      if (pendingMidiMsgs.length === 0 || !mainWindow || mainWindow.isDestroyed()) {
+        pendingMidiMsgs.length = 0;
+        return;
+      }
+      if (pendingMidiMsgs.length === 1) {
+        mainWindow.webContents.send('native-midi:message', pendingMidiMsgs[0]);
+      } else {
+        mainWindow.webContents.send('native-midi:messages', pendingMidiMsgs.slice());
+      }
+      pendingMidiMsgs.length = 0;
+    };
+
     nativeMidiService = createNativeMidiService({
       onMessage: (deviceName, data) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('native-midi:message', { deviceName, data });
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        pendingMidiMsgs.push({ deviceName, data });
+        if (!midiFlushPending) {
+          midiFlushPending = true;
+          queueMicrotask(flushPendingMidi);
         }
       },
       onPortsChanged: (status) => {
